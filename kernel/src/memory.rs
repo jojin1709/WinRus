@@ -138,6 +138,15 @@ pub fn init_frame_allocator(regions: &MemoryRegions) {
     }
 }
 
+pub fn total_frames() -> usize {
+    crate::serial::with_disabled(|| unsafe {
+        (*addr_of_mut!(FRAME_ALLOCATOR))
+            .as_ref()
+            .map(|a| a.total_frames)
+            .unwrap_or(0)
+    })
+}
+
 pub fn alloc_frame() -> Option<PhysFrame<Size4KiB>> {
     crate::serial::with_disabled(|| unsafe {
         (*addr_of_mut!(FRAME_ALLOCATOR))

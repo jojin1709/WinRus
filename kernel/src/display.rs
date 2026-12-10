@@ -1,16 +1,17 @@
-//! Milestone 4: framebuffer graphics.
+//! Milestone 4/5: framebuffer graphics device.
 //!
 //! Double buffering: everything draws into a heap-allocated back buffer;
-//! `present()` copies only the dirty rectangle (rows span) to the real
-//! BootInfo framebuffer, so updates never flicker and only what changed
-//! is copied. The text console and mouse cursor draw into the same back
-//! buffer (cursor save/restore therefore can never damage the scene
-//! underneath — restoring copies back-buffer pixels, and a text update
-//! hides the cursor, draws, then re-saves and redraws it).
+//! `present()` copies only the dirty rectangle to the real BootInfo
+//! framebuffer (no flicker, only changed rows copied). A cached copy of
+//! the wallpaper lives in `wallpaper` so the window manager can
+//! recompose the desktop by memcpy + window drawing.
 //!
-//! Primitives: filled/outlined rectangles, vertical/horizontal gradients,
-//! Bresenham lines, discs, alpha-blended pixels, font8x8 text with
-//! transparent background, and palette sprites with '.' = transparent.
+//! Primitives: filled/outlined rectangles, alpha-blended rectangles and
+//! pixels, vertical/horizontal gradients, Bresenham lines, discs,
+//! font8x8 text with transparent background, palette sprites with
+//! '.' = transparent. The mouse cursor (fixed-point position with
+//! save/restore on the back buffer) also lives here; the window manager
+//! (`wm.rs`) owns windows, taskbar and start menu.
 
 use alloc::vec::Vec;
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
@@ -22,7 +23,6 @@ pub type Color = (u8, u8, u8);
 pub const WHITE: Color = (255, 255, 255);
 pub const BLACK: Color = (0, 0, 0);
 pub const RED: Color = (255, 96, 96);
-pub const GREEN: Color = (120, 255, 140);
 
 // Original WinRus theme (no Microsoft assets anywhere).
 const THEME_SKY_TOP: Color = (18, 12, 54);
@@ -32,12 +32,6 @@ const THEME_SUN: Color = (255, 176, 66);
 const THEME_MOUNT_FAR: Color = (28, 52, 84);
 const THEME_MOUNT_MID: Color = (18, 38, 62);
 const THEME_MOUNT_NEAR: Color = (10, 24, 40);
-const THEME_PANEL_L: Color = (26, 34, 52);
-const THEME_PANEL_R: Color = (14, 76, 92);
-const THEME_PAPER: Color = (240, 244, 255);
-const THEME_MINT: Color = (120, 255, 190);
-const THEME_CORAL: Color = (255, 110, 90);
-const THEME_DIM: Color = (170, 182, 205);
 
 const CURSOR_W: usize = 13;
 const CURSOR_H: usize = 13;
@@ -57,7 +51,7 @@ const CURSOR_BITMAP: [&str; CURSOR_H] = [
     "#............",
 ];
 
-fn glyph_for(c: char) -> [u8; 8] {
+pub fn glyph_for(c: char) -> [u8; 8] {
     font8x8::BASIC_UNICODE
         .iter()
         .find(|entry| entry.0 == c)
@@ -91,17 +85,13 @@ fn isqrt(n: u32) -> u32 {
 pub struct Display {
     front: &'static mut [u8],
     back: Vec<u8>,
+    wallpaper: Vec<u8>,
     width: usize,
     height: usize,
     stride: usize,
     bpp: usize,
     format: PixelFormat,
     dirty: Option<(usize, usize, usize, usize)>, // x, y, w, h
-    scale: usize,
-    cols: usize,
-    rows: usize, // usable text rows (total - 2 reserved status rows)
-    col: usize,
-    row: usize,
     mouse_x_e8: i32, // fixed-point cursor position (8.8)
     mouse_y_e8: i32,
     cursor_saved: [u8; CURSOR_H * CURSOR_W * 4],
@@ -112,30 +102,16 @@ static mut DISPLAY: Option<Display> = None;
 
 impl Display {
     pub fn new(front: &'static mut [u8], info: FrameBufferInfo) -> Self {
-        let scale = if info.width >= 900 {
-            3
-        } else if info.width >= 480 {
-            2
-        } else {
-            1
-        };
-        let cell = 8 * scale;
-        let total_rows = (info.height / cell).max(3);
-        let byte_len = info.byte_len;
         Display {
             front,
-            back: alloc::vec![0u8; byte_len],
+            back: alloc::vec![0u8; info.byte_len],
+            wallpaper: Vec::new(),
             width: info.width,
             height: info.height,
             stride: info.stride,
             bpp: info.bytes_per_pixel,
             format: info.pixel_format,
             dirty: None,
-            scale,
-            cols: (info.width / cell).max(1),
-            rows: total_rows - 2,
-            col: 0,
-            row: 0,
             mouse_x_e8: (info.width as i32 / 2) << 8,
             mouse_y_e8: (info.height as i32 / 2) << 8,
             cursor_saved: [0; CURSOR_H * CURSOR_W * 4],
@@ -145,6 +121,37 @@ impl Display {
 
     pub fn dimensions(&self) -> (usize, usize) {
         (self.width, self.height)
+    }
+
+    pub fn cache_wallpaper(&mut self) {
+        self.wallpaper = self.back.clone();
+    }
+
+    pub fn restore_wallpaper_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
+        if self.wallpaper.len() != self.back.len() {
+            return;
+        }
+        let x_end = (x + w).min(self.width);
+        let y_end = (y + h).min(self.height);
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let row_bytes = (x_end - x) * self.bpp;
+        for row in y..y_end {
+            let off = (row * self.stride + x) * self.bpp;
+            if off + row_bytes <= self.back.len() {
+                self.back[off..off + row_bytes].copy_from_slice(&self.wallpaper[off..off + row_bytes]);
+            }
+        }
+        self.mark_dirty(x, y, x_end - x, y_end - y);
+    }
+
+    pub fn restore_wallpaper(&mut self) {
+        if self.wallpaper.len() == self.back.len() {
+            self.back.copy_from_slice(&self.wallpaper);
+            self.mark_dirty(0, 0, self.width, self.height);
+        }
+        self.cursor_drawn = false;
     }
 
     fn mark_dirty(&mut self, x: usize, y: usize, w: usize, h: usize) {
@@ -164,8 +171,7 @@ impl Display {
         });
     }
 
-    /// Copy the dirty rectangle from back to front buffer (the only
-    /// pixels the display hardware ever sees change).
+    /// Copy only the dirty rectangle from back to front buffer.
     pub fn present(&mut self) {
         let Some((x, y, w, h)) = self.dirty.take() else {
             return;
@@ -174,8 +180,8 @@ impl Display {
         for row in y..y + h {
             let off = (row * self.stride + x) * self.bpp;
             if off + row_bytes <= self.back.len() && off + row_bytes <= self.front.len() {
-                let (src, dst) = (off, off);
-                self.front[dst..dst + row_bytes].copy_from_slice(&self.back[src..src + row_bytes]);
+                let copy_len = row_bytes.min(self.back.len() - off).min(self.front.len() - off);
+                self.front[off..off + copy_len].copy_from_slice(&self.back[off..off + copy_len]);
             }
         }
     }
@@ -261,6 +267,20 @@ impl Display {
                 self.put_pixel(xx, yy, color);
             }
         }
+        self.mark_dirty(x, y, x_end - x, y_end - y);
+    }
+
+    pub fn blend_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color, alpha: u8) {
+        let x_end = (x + w).min(self.width);
+        let y_end = (y + h).min(self.height);
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        for yy in y..y_end {
+            for xx in x..x_end {
+                self.blend_pixel(xx, yy, color, alpha);
+            }
+        }
     }
 
     pub fn gradient_rect_v(&mut self, x: usize, y: usize, w: usize, h: usize, top: Color, bottom: Color) {
@@ -274,6 +294,7 @@ impl Display {
         }
     }
 
+    #[allow(dead_code)] // primitive retained for later milestones (panel used it in M4)
     pub fn gradient_rect_h(&mut self, x: usize, y: usize, w: usize, h: usize, left: Color, right: Color) {
         for dx in 0..w {
             let col_color = (
@@ -335,14 +356,25 @@ impl Display {
                 let row_bits = glyph[gy];
                 for gx in 0..8usize {
                     if row_bits & (1 << gx) != 0 {
-                        self.fill_rect(
-                            x + i * 8 * scale + gx * scale,
-                            y + gy * scale,
-                            scale,
-                            scale,
-                            color,
-                        );
+                        self.fill_rect(x + i * 8 * scale + gx * scale, y + gy * scale, scale, scale, color);
                     }
+                }
+            }
+        }
+    }
+
+    /// One console-style glyph cell, optionally with an opaque background.
+    pub fn draw_cell_px(&mut self, x: usize, y: usize, c: char, color: Color, scale: usize, bg: Option<Color>) {
+        let scale = scale.max(1);
+        if let Some(bg) = bg {
+            self.fill_rect(x, y, 8 * scale, 8 * scale, bg);
+        }
+        let glyph = glyph_for(c);
+        for gy in 0..8usize {
+            let row_bits = glyph[gy];
+            for gx in 0..8usize {
+                if row_bits & (1 << gx) != 0 {
+                    self.fill_rect(x + gx * scale, y + gy * scale, scale, scale, color);
                 }
             }
         }
@@ -354,8 +386,8 @@ impl Display {
         for (ry, row) in rows.iter().enumerate() {
             for (rx, ch) in row.bytes().enumerate() {
                 let color: Color = match ch {
-                    b'R' => THEME_CORAL,
-                    b'W' => THEME_PAPER,
+                    b'R' => (255, 110, 90),
+                    b'W' => (240, 244, 255),
                     b'B' => (80, 180, 255),
                     b'O' => THEME_SUN,
                     b'G' => (150, 160, 175),
@@ -366,144 +398,13 @@ impl Display {
         }
     }
 
-    // --------------------------------------------------------- text console
-
-    pub fn clear_screen(&mut self) {
-        for byte in self.back.iter_mut() {
-            *byte = 0;
-        }
-        self.mark_dirty(0, 0, self.width, self.height);
-        self.col = 0;
-        self.row = 0;
-        self.cursor_drawn = false;
-    }
-
-    fn draw_cell(&mut self, col: usize, row: usize, c: char, color: Color) {
-        let cell = 8 * self.scale;
-        let x0 = col * cell;
-        let y0 = row * cell;
-        self.fill_rect(x0, y0, cell, cell, BLACK);
-        let glyph = glyph_for(c);
-        for gy in 0..8usize {
-            let row_bits = glyph[gy];
-            for gx in 0..8usize {
-                if row_bits & (1 << gx) != 0 {
-                    self.fill_rect(
-                        x0 + gx * self.scale,
-                        y0 + gy * self.scale,
-                        self.scale,
-                        self.scale,
-                        color,
-                    );
-                }
-            }
-        }
-    }
-
-    fn scroll_up(&mut self) {
-        // Text area only; reserved status rows never scroll.
-        let cell = 8 * self.scale;
-        let shift = cell * self.stride * self.bpp;
-        let text_bytes = self.rows * shift;
-        if shift < text_bytes && text_bytes <= self.back.len() {
-            self.back.copy_within(shift..text_bytes, 0);
-            for byte in &mut self.back[text_bytes - shift..text_bytes] {
-                *byte = 0;
-            }
-            self.mark_dirty(0, 0, self.width, self.rows * cell);
-        }
-        self.row = self.rows.saturating_sub(1);
-    }
-
-    fn newline(&mut self) {
-        self.col = 0;
-        self.row += 1;
-        if self.row >= self.rows {
-            self.scroll_up();
-        }
-    }
-
-    pub fn write_char(&mut self, c: char) {
-        let was_drawn = self.hide_cursor();
-        self.write_char_raw(c);
-        self.show_cursor(was_drawn);
-    }
-
-    fn write_char_raw(&mut self, c: char) {
-        match c {
-            '\n' => self.newline(),
-            '\r' => {}
-            _ => {
-                if self.col >= self.cols {
-                    self.newline();
-                }
-                self.draw_cell(self.col, self.row, c, WHITE);
-                self.col += 1;
-                if self.col >= self.cols {
-                    self.newline();
-                }
-            }
-        }
-    }
-
-    pub fn write_str(&mut self, s: &str) {
-        let was_drawn = self.hide_cursor();
-        for c in s.chars() {
-            self.write_char_raw(c);
-        }
-        self.show_cursor(was_drawn);
-    }
-
-    pub fn backspace(&mut self) {
-        let was_drawn = self.hide_cursor();
-        self.backspace_raw();
-        self.show_cursor(was_drawn);
-    }
-
-    fn backspace_raw(&mut self) {
-        if self.col > 0 {
-            self.col -= 1;
-        } else if self.row > 0 {
-            self.row -= 1;
-            self.col = self.cols - 1;
-        } else {
-            return;
-        }
-        self.draw_cell(self.col, self.row, ' ', WHITE);
-    }
-
-    fn write_status_raw(&mut self, row: usize, msg: &str, color: Color) {
-        let cell = 8 * self.scale;
-        self.fill_rect(0, row * cell, self.width, cell, BLACK);
-        for (i, c) in msg.chars().enumerate() {
-            if i >= self.cols {
-                break;
-            }
-            self.draw_cell(i, row, c, color);
-        }
-    }
-
-    /// Persistent status line (first reserved bottom row), cleared first.
-    pub fn write_status(&mut self, msg: &str, color: Color) {
-        let was_drawn = self.hide_cursor();
-        self.write_status_raw(self.rows, msg, color);
-        self.show_cursor(was_drawn);
-    }
-
-    /// Transient event line (second reserved bottom row), cleared first.
-    pub fn write_event(&mut self, msg: &str, color: Color) {
-        let was_drawn = self.hide_cursor();
-        self.write_status_raw(self.rows + 1, msg, color);
-        self.show_cursor(was_drawn);
-    }
-
     // ---------------------------------------------------------- mouse cursor
 
-    fn cursor_pos(&self) -> (usize, usize) {
+    pub fn cursor_pos(&self) -> (usize, usize) {
         ((self.mouse_x_e8 >> 8).max(0) as usize, (self.mouse_y_e8 >> 8).max(0) as usize)
     }
 
-    fn hide_cursor(&mut self) -> bool {
+    pub fn hide_cursor(&mut self) -> bool {
         let was_drawn = self.cursor_drawn;
         if was_drawn {
             self.cursor_restore();
@@ -511,7 +412,7 @@ impl Display {
         was_drawn
     }
 
-    fn show_cursor(&mut self, was_drawn: bool) {
+    pub fn show_cursor(&mut self, was_drawn: bool) {
         if was_drawn {
             self.mouse_draw();
         }
@@ -604,14 +505,14 @@ impl Display {
         peaks[peaks.len() - 1].1
     }
 
-    /// Original procedural wallpaper + graphics demo panel (drawn into
-    /// the back buffer; call `present()` afterwards).
+    /// Original procedural wallpaper (no demo panel any more — the
+    /// desktop is wallpaper + windows + taskbar). Cache it with
+    /// `cache_wallpaper()` right after drawing.
     pub fn draw_wallpaper_scene(&mut self) {
         let w = self.width as i32;
         let h = self.height as i32;
         let horizon = h * 62 / 100;
 
-        // Sky and ground gradients.
         self.gradient_rect_v(0, 0, self.width, horizon as usize, THEME_SKY_TOP, THEME_SKY_MID);
         self.gradient_rect_v(0, horizon as usize, self.width, (h - horizon) as usize, THEME_SKY_MID, THEME_GROUND);
 
@@ -645,7 +546,6 @@ impl Display {
                 }
             }
         }
-
         self.disc(sx, sy, 58, THEME_SUN);
 
         // Mountain layers (ridgelines filled down to just below horizon).
@@ -672,47 +572,6 @@ impl Display {
                 }
             }
         }
-
-        // Demo panel: gradient + outline + transparent-background text.
-        let (px, py, pw, ph) = (40usize, (h - 212) as usize, 620usize, 142usize);
-        self.gradient_rect_h(px, py, pw, ph, THEME_PANEL_L, THEME_PANEL_R);
-        self.outline_rect(px, py, pw, ph, THEME_SUN, 2);
-        self.draw_text(px + 22, py + 16, "WinRus", THEME_PAPER, 4);
-        self.draw_text(px + 22, py + 60, "Framebuffer Graphics", THEME_MINT, 2);
-        self.draw_text(px + 22, py + 92, "double-buffered - dirty-rect present", THEME_DIM, 1);
-        self.draw_text(px + 22, py + 110, "rects - gradients - lines - images - text", THEME_DIM, 1);
-
-        // Shape samples: nested rectangles, gradient swatch, zigzag line.
-        let (sx, sy) = (px + 440, py + 18);
-        self.outline_rect(sx, sy, 56, 56, THEME_CORAL, 2);
-        self.outline_rect(sx + 11, sy + 11, 34, 34, THEME_SUN, 2);
-        self.fill_rect(sx + 21, sy + 21, 14, 14, THEME_MINT);
-        self.gradient_rect_v(sx, sy + 86, 56, 38, THEME_SKY_TOP, THEME_SUN);
-        self.outline_rect(sx, sy + 86, 56, 38, THEME_PAPER, 1);
-        self.line((sx + 76) as i32, (sy + 104) as i32, (sx + 98) as i32, (sy + 24) as i32, THEME_MINT);
-        self.line((sx + 98) as i32, (sy + 24) as i32, (sx + 120) as i32, (sy + 104) as i32, THEME_MINT);
-        self.line((sx + 120) as i32, (sy + 104) as i32, (sx + 142) as i32, (sy + 24) as i32, THEME_CORAL);
-
-        // Original sprite (rocket; '.' = transparent).
-        const ROCKET: [&str; 13] = [
-            ".......RR",
-            "......RWWR",
-            ".....RWWBWR",
-            "....RWWBBWWR",
-            "....RWWBBWWR",
-            "....RWWWWWR",
-            "...RRWWWWRR",
-            "..RR.WW.OWO.RR",
-            "..R...OWO...R",
-            ".....OOO...",
-            "......O.O..",
-            ".......O...",
-            "...........",
-        ];
-        self.blit_sprite(px + pw - 120, py + 88, &ROCKET, 3);
-
-        // Top-right badge (transparent background text over the sky).
-        self.draw_text(self.width - 184, 20, "WINRUS OS", THEME_PAPER, 2);
     }
 }
 
@@ -731,20 +590,13 @@ pub fn with_display<R>(f: impl FnOnce(&mut Display) -> R) -> Option<R> {
     crate::serial::with_disabled(|| unsafe { (*addr_of_mut!(DISPLAY)).as_mut().map(f) })
 }
 
-pub fn present() {
-    let _ = with_display(|d| d.present());
-}
-
-pub fn status(msg: &str, color: Color) {
-    let _ = with_display(|d| {
-        d.write_status(msg, color);
-        d.present();
-    });
-}
-
+/// Exception/panic banner: opaque dark strip + red text, then present.
+/// (Replaces the old bottom status rows, which the taskbar now owns.)
 pub fn banner(msg: &str) {
     let _ = with_display(|d| {
-        d.write_event(msg, RED);
+        let w = (msg.len() * 16 + 32).min(d.width.saturating_sub(24));
+        d.fill_rect(12, 12, w, 36, (26, 6, 8));
+        d.draw_text(22, 22, msg, RED, 2);
         d.present();
     });
 }

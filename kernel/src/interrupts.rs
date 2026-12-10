@@ -164,6 +164,24 @@ extern "x86-interrupt" fn mouse_irq_handler(_frame: InterruptStackFrame) {
     pic::end_of_interrupt(MOUSE_IRQ);
 }
 
+pub static mut RTC_PENDING: bool = false;
+
+extern "x86-interrupt" fn rtc_irq_handler(_frame: InterruptStackFrame) {
+    let _ = crate::rtc::read_reg(0x0C); // reading Reg C acknowledges the interrupt
+    unsafe {
+        *core::ptr::addr_of_mut!(RTC_PENDING) = true;
+    }
+    pic::end_of_interrupt(8);
+}
+
+pub fn take_rtc_tick() -> bool {
+    crate::serial::with_disabled(|| unsafe {
+        let v = *core::ptr::addr_of!(RTC_PENDING);
+        *core::ptr::addr_of_mut!(RTC_PENDING) = false;
+        v
+    })
+}
+
 pub fn init_idt() {
     unsafe {
         let idt = &mut *addr_of_mut!(IDT);
@@ -196,6 +214,7 @@ pub fn init_idt() {
         idt[MOUSE_VECTOR].set_handler_fn(mouse_irq_handler);
         idt[39].set_handler_fn(spurious7_handler); // IRQ7 spurious
         idt[47].set_handler_fn(spurious15_handler); // IRQ15 spurious
+        idt[40].set_handler_fn(rtc_irq_handler); // IRQ8 = RTC update interrupt
 
         let idt_static: &'static InterruptDescriptorTable = &*addr_of!(IDT);
         idt_static.load();

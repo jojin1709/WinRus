@@ -23,7 +23,9 @@ mod keyboard;
 mod memory;
 mod mouse;
 mod ps2;
+mod rtc;
 mod serial;
+mod wm;
 
 use bootloader_api::config::Mapping;
 use bootloader_api::{entry_point, BootInfo, BootloaderConfig};
@@ -46,7 +48,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
     serial_println!("WinRus");
-    serial_println!("Milestone 4: framebuffer graphics (double-buffered)");
+    serial_println!("Milestone 5: window manager, taskbar, start menu");
 
     let Some(framebuffer) = boot_info.framebuffer.take() else {
         serial_println!("ERROR: BootInfo contains no framebuffer - halting (not faking success)");
@@ -94,31 +96,37 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // buffer, then one full present puts the scene on screen.
     display::init(fb_buffer, fb_info);
     display::with_display(|d| {
-        d.clear_screen();
         d.draw_wallpaper_scene();
-        d.write_str("WinRus\n");
-        d.write_str("Milestone 4: framebuffer graphics\n");
-        d.write_str("Type here. Backspace + Enter work. Move mouse, watch clicks below.\n");
-        d.mouse_draw();
-        d.present();
+        d.cache_wallpaper();
     });
-    display::status("HEAP OK: alloc/free/reuse tests pass", display::GREEN);
+    wm::init();
+    wm::compose_all();
 
     interrupts::pic::remap_all_masked();
     ps2::init();
+    rtc::init();
 
     interrupts::pic::set_irq_enabled(interrupts::KEYBOARD_IRQ, true);
     interrupts::pic::set_irq_enabled(interrupts::MOUSE_IRQ, true);
+    interrupts::pic::set_irq_enabled(8, true); // RTC update interrupt
     cpu_interrupts::enable();
     let (master_mask, slave_mask) = interrupts::pic::masks();
     serial_println!(
         "PIC masks: master=0x{master_mask:02X} slave=0x{slave_mask:02X} (expect master 0xF9 = IRQ1+cascade on, slave 0xEF = IRQ12 on)"
     );
-    serial_println!("READY: interrupts on (IRQ1 keyboard, IRQ12 mouse). Type / move mouse / click!");
-    display::status("READY: type, move mouse, click", display::GREEN);
+    serial_println!("READY: interrupts on (IRQ1 keyboard, IRQ12 mouse, RTC clock). Type / move mouse / click!");
 
+    let mut last_minute = rtc::read().min;
     loop {
         x86_64::instructions::hlt();
+        if interrupts::take_rtc_tick() {
+            let now = rtc::read();
+            wm::tick_second();
+            if now.min != last_minute {
+                last_minute = now.min;
+                serial_println!("RTC {:02}:{:02}:{:02}", now.hour, now.min, now.sec);
+            }
+        }
     }
 }
 

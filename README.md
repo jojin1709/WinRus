@@ -64,7 +64,7 @@ with `winget download` into `tools\winget-download\` and silent-installed
 2. **Interrupts, keyboard, mouse** — ✅ done (see below)
 3. **Memory management** — ✅ done (see below)
 4. **Framebuffer graphics** — ✅ done (see below)
-5. Window manager, taskbar, start menu — not started
+5. **Window manager, taskbar, start menu** — ✅ done (see below)
 6. Filesystem, file explorer, notepad, terminal — not started
 
 ## Milestone 1: proof
@@ -196,6 +196,41 @@ zigzag lines, rocket sprite, transparent-background labels) in an
 original indigo/teal/amber theme — no Microsoft assets. Verified by
 screendump pixel checks (exact theme colors, 930 distinct sampled
 colors) and the full M2/M3 regression suites above.
+
+## Milestone 5: proof
+
+```bat
+cargo run            :: interactive window: drag/resize/min/max/close windows,
+                     :: start menu (Text/About/Clock/Restart/Shut Down), live clock
+cargo run -- test5   :: automated proof: closed-loop mouse drives every WM action,
+                     :: Restart reboots, Shut Down exits QEMU -> proof5.ppm
+cargo run -- test2   :: M2/M3 regression (keys, mouse, clicks, MEMTEST at boot)
+cargo run -- testexc :: F10 page fault / F11 double fault handlers still pass
+```
+
+`kernel/src/wm.rs`: z-ordered windows (drag by title bar, resize from
+right/bottom edges, minimize/maximize/restore/close buttons, click to
+raise+focus), glass title bars and taskbar (alpha-blended over the
+wallpaper, original indigo/teal/amber theme + four-diamond logo).
+Taskbar: Start button, one button per open window (click toggles
+minimize/restore/focus), hardware-clock time (CMOS RTC, updated by the
+once-per-second update-ended IRQ8; caret blink rides the same tick).
+Start menu: Text Window / About / Clock / Restart / Shut Down — every
+item works: Restart pulses the keyboard-controller reset, Shut Down
+writes the ACPI PM1a_CNT S5 request (with QEMU debug-exit fallback).
+The old top-left debug text and demo panel are gone; typing goes into
+the Text window (grid + caret, redraws only changed cells), About shows
+real RTC + frame-allocator stats, Clock shows live hardware time.
+Structural changes recompose (wallpaper cache memcpy + windows +
+taskbar + cursor); cursor/text/clock updates present only dirty rects.
+Verified end-to-end by `test5` (13/13 steps): icon open, drag to
+`(540,200)`, maximize `1280x680@0,0`, minimize, taskbar restore, close,
+menu Clock, resize to `550x320@470,170`, Restart (second full boot in
+serial log), Shut Down (QEMU process exits). No new crates in M5.
+
+Known limits (plainly): desktop icons open on single click; no
+double-click-to-maximize; right-click has no menu (by design, nothing
+dead is shown); display lists are scanned linearly (fine at this scale).
 
 ## Layout
 

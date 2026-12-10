@@ -150,12 +150,109 @@ fn run_fault_boot(qemu: &str, bios_path: &str, cwd: &Path, key: &str, ppm_name: 
     pass
 }
 
+fn last_cursor(log: &str) -> Option<(i32, i32)> {
+    let p = log.rfind("cursor=(")?;
+    let rest = &log[p + "cursor=(".len()..];
+    let mut nums = rest.split(|c: char| !(c.is_ascii_digit() || c == '-'));
+    let x: i32 = nums.next()?.parse().ok()?;
+    let y: i32 = nums.next()?.parse().ok()?;
+    Some((x, y))
+}
+
+fn move_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32) {
+    // Seed: no cursor= line exists until the guest moves once - probe first.
+    let seeded = std::fs::read_to_string(log_path)
+        .map(|s| last_cursor(&s).is_some())
+        .unwrap_or(false);
+    if !seeded {
+        let _ = writeln!(stdin, "mouse_move 10 0");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(600));
+    }
+    // One delta at a time, synchronized on the *predicted* destination:
+    // after sending, wait until the logged cursor reaches that exact
+    // spot (guest clamps to [0,1266]x[0,706] for 1280x720) before the
+    // next delta. This prevents stale-read overshoot when the guest
+    // lags behind queued input.
+    for _ in 0..40 {
+        let text = std::fs::read_to_string(log_path).unwrap_or_default();
+        let Some((cx, cy)) = last_cursor(&text) else {
+            sleep(Duration::from_millis(200));
+            continue;
+        };
+        let (dx, dy) = (x - cx, y - cy);
+        if dx.abs() <= 2 && dy.abs() <= 2 {
+            break;
+        }
+        let (ex, ey) = ((cx + dx).clamp(0, 1266), (cy + dy).clamp(0, 706));
+        let _ = writeln!(stdin, "mouse_move {dx} {dy}");
+        let _ = stdin.flush();
+        // Guest recompose per packet can take seconds under TCG load;
+        // wait up to 20s for the predicted position before re-delta-ing.
+        for _ in 0..200 {
+            sleep(Duration::from_millis(100));
+            let text = std::fs::read_to_string(log_path).unwrap_or_default();
+            if let Some((lx, ly)) = last_cursor(&text) {
+                if (lx - ex).abs() <= 2 && (ly - ey).abs() <= 2 {
+                    break;
+                }
+            }
+        }
+        sleep(Duration::from_millis(120));
+    }
+    sleep(Duration::from_millis(250));
+}
+
+fn click_at(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32) {
+    move_to(stdin, log_path, x, y);
+    let _ = writeln!(stdin, "mouse_button 1");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(350));
+    let _ = writeln!(stdin, "mouse_button 0");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(350));
+}
+
+fn drag_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x1: i32, y1: i32, x2: i32, y2: i32) {
+    move_to(stdin, log_path, x1, y1);
+    let _ = writeln!(stdin, "mouse_button 1");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(300));
+    move_to(stdin, log_path, x2, y2);
+    let _ = writeln!(stdin, "mouse_button 0");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(400));
+}
+
+fn wait_ready_count(log_path: &Path, want: usize, timeout_secs: u64) -> bool {
+    for _ in 0..(timeout_secs * 5) {
+        let text = std::fs::read_to_string(log_path).unwrap_or_default();
+        if text.matches("READY:").count() >= want {
+            return true;
+        }
+        sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+fn log_has(log_path: &Path, needle: &str) -> bool {
+    std::fs::read_to_string(log_path)
+        .map(|s| s.contains(needle))
+        .unwrap_or(false)
+}
+
+fn check_step(name: &str, pass: bool) -> bool {
+    eprintln!("STEP {name}: {}", if pass { "PASS" } else { "FAIL" });
+    let _ = std::io::stderr().flush();
+    pass
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -166,7 +263,7 @@ fn main() {
             exit(2);
         }
         Some("-h") | Some("--help") => {
-            println!("Usage: {prog} [dev|test2|testfix|testexc|screenshot]");
+            println!("Usage: {prog} [dev|test2|testfix|testexc|test5|screenshot]");
             println!("  dev (default) - open QEMU window, keep it open for keyboard/mouse testing");
             println!("  test2         - automated proof over QMP: inject keys/mouse, screendump proof2.ppm");
             println!("  screenshot    - headless boot + screendump proof.ppm");
@@ -328,6 +425,150 @@ fn main() {
             if pf { "PASS" } else { "FAIL" },
             if df { "PASS" } else { "FAIL" }
         );
+        return;
+    }
+
+    // --------------------------------------------------------- test5 mode
+    if mode.as_deref() == Some("test5") {
+        // Layout constants mirrored from kernel/src/wm.rs (1280x720):
+        // taskbar y=680 (start btn center 64,700; window btn i center
+        // 216+i*176,700), start menu y=400 items h=32 at +56+i*34
+        // (centers: Text 472, About 506, Clock 540, Restart 608,
+        // Shutdown 642; x center 158), icons Text (56,70) About (56,170),
+        // About default rect (420,140,520x360) title_h=30 buttons at
+        // right-112/-76/-40 (w34 h20 y+5), Clock default (470,170,460x260).
+        let ppm = cwd.join("proof5.ppm");
+        let ppm_arg = ppm.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        let _ = std::fs::remove_file(&ppm);
+        println!("test5: window-manager proof over HMP with closed-loop mouse -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        // QEMU stdout (monitor echo spam) goes to a log file so STEP
+        // lines stay readable on the terminal.
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .arg("-drive").arg(format!("format=raw,file={bios_path}"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 40));
+        sleep(Duration::from_millis(600));
+        for k in ["h", "e", "l", "l", "o"] {
+            let _ = writeln!(stdin, "sendkey {k}");
+            let _ = stdin.flush();
+            sleep(Duration::from_millis(320));
+        }
+        sleep(Duration::from_millis(400));
+        all &= check_step("typing reaches Text window", log_has(&slog, "KEY 'h'"));
+        click_at(&mut stdin, &slog, 56, 170); // About desktop icon
+        all &= check_step("About icon opens About window", log_has(&slog, "WM open id=") && log_has(&slog, "kind=About"));
+        drag_to(&mut stdin, &slog, 680, 155, 800, 215);
+        all &= check_step("drag About by title bar", log_has(&slog, "WM drag-end"));
+        click_at(&mut stdin, &slog, 1001, 215); // maximize (rect now 540,200,520x360)
+        all &= check_step("maximize About", log_has(&slog, "WM maximize"));
+        click_at(&mut stdin, &slog, 1185, 15); // minimize (maximized title bar)
+        all &= check_step("minimize About", log_has(&slog, "WM minimize"));
+        click_at(&mut stdin, &slog, 392, 700); // taskbar About button (index 1)
+        all &= check_step("taskbar button restores/unminimizes", log_has(&slog, "WM unminimize"));
+        click_at(&mut stdin, &slog, 1257, 15); // close (still maximized)
+        all &= check_step("close About", log_has(&slog, "WM close"));
+        click_at(&mut stdin, &slog, 64, 700); // Start button
+        all &= check_step("start menu opens", log_has(&slog, "WM start-menu open"));
+        click_at(&mut stdin, &slog, 158, 540); // Clock item
+        all &= check_step("Clock window opens from menu", log_has(&slog, "kind=Clock"));
+        drag_to(&mut stdin, &slog, 926, 426, 1016, 486); // resize Clock corner
+        all &= check_step(
+            "resize Clock window",
+            log_has(&slog, "WM resize-end") && log_has(&slog, "550x320"),
+        );
+        let _ = writeln!(stdin, "screendump {ppm_arg}");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(900));
+        click_at(&mut stdin, &slog, 64, 700); // Start
+        click_at(&mut stdin, &slog, 158, 608); // Restart item
+        let rebooted = wait_ready_count(&slog, 2, 40);
+        all &= check_step("Restart really reboots (READY x2)", rebooted);
+        sleep(Duration::from_millis(1500));
+        click_at(&mut stdin, &slog, 64, 700); // Start (post-restart)
+        click_at(&mut stdin, &slog, 158, 642); // Shut Down item
+        let mut exited = false;
+        for _ in 0..30 {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => sleep(Duration::from_millis(500)),
+                Err(_) => break,
+            }
+        }
+        all &= check_step("Shut down really exits QEMU", exited);
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        println!("--- serial proof lines (WM/RTC/MEMTEST) ---");
+        if let Ok(text) = std::fs::read_to_string(&slog) {
+            for line in text.lines() {
+                if line.contains("WM ") || line.contains("RTC") || line.contains("MEMTEST overall") {
+                    println!("{line}");
+                }
+            }
+        }
+        println!(
+            "test5 summary: {} (proof5.ppm exists={})",
+            if all { "ALL PASS" } else { "FAILURES PRESENT" },
+            ppm.exists()
+        );
+        return;
+    }
+
+    // ------------------------------------------------------ testwrap mode
+    if mode.as_deref() == Some("testwrap") {
+        let ppm = cwd.join("proof-wrap.ppm");
+        let ppm_arg = ppm.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        let _ = std::fs::remove_file(&ppm);
+        println!("testwrap: word-wrap-at-spaces proof (smaller font) -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let _ = wait_for_ready(&slog);
+        sleep(Duration::from_millis(500));
+        let sentence = "the quick brown fox jumps over the lazy dog and runs far away from home";
+        for ch in sentence.chars() {
+            let key = if ch == ' ' { "spc".to_string() } else { ch.to_string() };
+            let _ = writeln!(stdin, "sendkey {key}");
+            let _ = stdin.flush();
+            sleep(Duration::from_millis(90));
+        }
+        sleep(Duration::from_millis(600));
+        send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        print_serial_log(&slog);
+        println!("qemu status={status} proof-wrap.ppm exists={}", ppm.exists());
         return;
     }
 
