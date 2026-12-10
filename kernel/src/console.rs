@@ -41,6 +41,7 @@ pub struct Console {
     format: PixelFormat,
     scale: usize,
     cols: usize,
+    /// Usable text rows (total rows - 2 reserved status rows at the bottom).
     rows: usize,
     col: usize,
     row: usize,
@@ -70,6 +71,7 @@ impl Console {
             1
         };
         let cell = 8 * scale;
+        let total_rows = (info.height / cell).max(3);
         Console {
             buffer,
             width: info.width,
@@ -79,7 +81,7 @@ impl Console {
             format: info.pixel_format,
             scale,
             cols: (info.width / cell).max(1),
-            rows: (info.height / cell).max(1),
+            rows: total_rows - 2,
             col: 0,
             row: 0,
             mouse_x: info.width / 2,
@@ -169,12 +171,14 @@ impl Console {
     }
 
     fn scroll_up(&mut self) {
+        // Shift only the text area; the two reserved status rows at the
+        // bottom are never scrolled over.
         let cell = 8 * self.scale;
         let shift = cell * self.stride * self.bpp;
-        let len = self.buffer.len();
-        if shift < len {
-            self.buffer.copy_within(shift..len, 0);
-            for byte in &mut self.buffer[len - shift..] {
+        let text_bytes = self.rows * shift;
+        if shift < text_bytes && text_bytes <= self.buffer.len() {
+            self.buffer.copy_within(shift..text_bytes, 0);
+            for byte in &mut self.buffer[text_bytes - shift..text_bytes] {
                 *byte = 0;
             }
         }
@@ -190,6 +194,15 @@ impl Console {
     }
 
     pub fn write_char(&mut self, c: char) {
+        // Hide the cursor first: text is drawn over the restored
+        // background, then the cursor is re-saved and redrawn on top.
+        // This keeps typed text intact when the cursor sits over it.
+        let was_drawn = self.hide_cursor();
+        self.write_char_raw(c);
+        self.show_cursor(was_drawn);
+    }
+
+    fn write_char_raw(&mut self, c: char) {
         match c {
             '\n' => self.newline(),
             '\r' => {}
@@ -210,12 +223,20 @@ impl Console {
     }
 
     pub fn write_str(&mut self, s: &str) {
+        let was_drawn = self.hide_cursor();
         for c in s.chars() {
-            self.write_char(c);
+            self.write_char_raw(c);
         }
+        self.show_cursor(was_drawn);
     }
 
     pub fn backspace(&mut self) {
+        let was_drawn = self.hide_cursor();
+        self.backspace_raw();
+        self.show_cursor(was_drawn);
+    }
+
+    fn backspace_raw(&mut self) {
         if self.col > 0 {
             self.col -= 1;
         } else if self.row > 0 {
@@ -227,9 +248,26 @@ impl Console {
         self.draw_cell(self.col, self.row, ' ', WHITE);
     }
 
-    /// Write a status line on the last text row (does not move the cursor).
+    /// Write the persistent status line (first reserved row at the
+    /// bottom). The whole line is cleared first, so no remnants of any
+    /// previous message can show through.
     pub fn write_status(&mut self, msg: &str, color: Color) {
-        let row = self.rows - 1;
+        let was_drawn = self.hide_cursor();
+        self.write_status_raw(self.rows, msg, color);
+        self.show_cursor(was_drawn);
+    }
+
+    /// Write the transient event line (second reserved row, for clicks
+    /// and alerts). Also cleared first; never touches the status line.
+    pub fn write_event(&mut self, msg: &str, color: Color) {
+        let was_drawn = self.hide_cursor();
+        self.write_status_raw(self.rows + 1, msg, color);
+        self.show_cursor(was_drawn);
+    }
+
+    fn write_status_raw(&mut self, row: usize, msg: &str, color: Color) {
+        let cell = 8 * self.scale;
+        self.fill_rect(0, row * cell, self.width, cell, BLACK);
         for (i, c) in msg.chars().enumerate() {
             if i >= self.cols {
                 break;
@@ -239,6 +277,20 @@ impl Console {
     }
 
     // ---------------------------------------------------------- mouse cursor
+
+    fn hide_cursor(&mut self) -> bool {
+        let was_drawn = self.cursor_drawn;
+        if was_drawn {
+            self.cursor_restore();
+        }
+        was_drawn
+    }
+
+    fn show_cursor(&mut self, was_drawn: bool) {
+        if was_drawn {
+            self.mouse_draw();
+        }
+    }
 
     fn cursor_save(&mut self) {
         if self.bpp > 4 {
@@ -320,7 +372,7 @@ pub fn with_console<R>(f: impl FnOnce(&mut Console) -> R) -> Option<R> {
 }
 
 pub fn banner(msg: &str) {
-    let _ = with_console(|c| c.write_status(msg, RED));
+    let _ = with_console(|c| c.write_event(msg, RED));
 }
 
 pub fn status(msg: &str, color: Color) {

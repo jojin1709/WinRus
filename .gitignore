@@ -3,7 +3,6 @@
 /tools/
 
 # Proof / run artifacts
-proof.ppm
-proof2.ppm
+proof*.ppm
 winrus-serial.log
 *.log

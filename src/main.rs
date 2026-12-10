@@ -106,12 +106,56 @@ fn send_line(stdin: &mut std::process::ChildStdin, line: &str, wait_ms: u64) {
     sleep(Duration::from_millis(wait_ms));
 }
 
+/// One headless fault-test boot: wait READY, send one key (F10/F11),
+/// screendump, quit, then check the serial log for the expected handler line.
+fn run_fault_boot(qemu: &str, bios_path: &str, cwd: &Path, key: &str, ppm_name: &str, expect: &str) -> bool {
+    let ppm = cwd.join(ppm_name);
+    let ppm_arg = ppm.display().to_string().replace('\\', "/");
+    let slog = cwd.join("winrus-serial.log");
+    let _ = std::fs::remove_file(&slog);
+    let _ = std::fs::remove_file(&ppm);
+    println!("fault-test({key}): booting {qemu}");
+    let serial_arg = format!("file:{}", slog.display());
+    let mut child = spawn_qemu(
+        qemu,
+        bios_path,
+        &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+        true,
+    );
+    let mut stdin = child.stdin.take().expect("qemu stdin");
+    let ready = wait_for_ready(&slog);
+    sleep(Duration::from_millis(500));
+    let _ = writeln!(stdin, "sendkey {key}");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(2500));
+    let _ = writeln!(stdin, "screendump {ppm_arg}");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(800));
+    let _ = writeln!(stdin, "quit");
+    let _ = stdin.flush();
+    drop(stdin);
+    let _ = child.wait();
+    let log = std::fs::read_to_string(&slog).unwrap_or_default();
+    for line in log.lines() {
+        if line.contains("EXCEPTION") || line.contains("DOUBLE") || line.contains("TEST") || line.contains("NOTE:") {
+            println!("{line}");
+        }
+    }
+    let pass = ready && log.contains(expect);
+    println!(
+        "fault-test({key}): expect '{expect}' -> {} (screendump {})",
+        if pass { "PASS" } else { "FAIL" },
+        ppm.display()
+    );
+    pass
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -122,7 +166,7 @@ fn main() {
             exit(2);
         }
         Some("-h") | Some("--help") => {
-            println!("Usage: {prog} [dev|test2|screenshot]");
+            println!("Usage: {prog} [dev|test2|testfix|testexc|screenshot]");
             println!("  dev (default) - open QEMU window, keep it open for keyboard/mouse testing");
             println!("  test2         - automated proof over QMP: inject keys/mouse, screendump proof2.ppm");
             println!("  screenshot    - headless boot + screendump proof.ppm");
@@ -219,6 +263,70 @@ fn main() {
             "qemu status={status} proof2.ppm exists={} size={}",
             ppm.exists(),
             std::fs::metadata(&ppm).map(|m| m.len()).unwrap_or(0)
+        );
+        return;
+    }
+
+    // --------------------------------------------------------- testfix mode
+    if mode.as_deref() == Some("testfix") {
+        let ppm = cwd.join("proof-fix.ppm");
+        let ppm_arg = ppm.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        let _ = std::fs::remove_file(&ppm);
+        println!("testfix: punctuation keys + cursor-over-text proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        if wait_for_ready(&slog) {
+            println!("kernel READY seen; typing punctuation, then moving cursor over the text and away");
+        }
+        sleep(Duration::from_millis(500));
+        for k in [
+            "0", "5", "9",
+            "minus", "equal", "bracket_left", "bracket_right", "semicolon", "apostrophe",
+            "grave", "backslash", "comma", "dot", "slash",
+            "shift-1", "shift-2", "shift-minus", "shift-equal", "shift-backslash",
+        ] {
+            let _ = writeln!(stdin, "sendkey {k}");
+            let _ = stdin.flush();
+            sleep(Duration::from_millis(320));
+        }
+        sleep(Duration::from_millis(300));
+        // Cursor from center (640,360) onto the typed text (~80,60), then away.
+        let _ = writeln!(stdin, "mouse_move -560 -300");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(700));
+        let _ = writeln!(stdin, "mouse_move 300 250");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(600));
+        send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        print_serial_log(&slog);
+        println!(
+            "qemu status={status} proof-fix.ppm exists={} size={}",
+            ppm.exists(),
+            std::fs::metadata(&ppm).map(|m| m.len()).unwrap_or(0)
+        );
+        return;
+    }
+
+    // --------------------------------------------------------- testexc mode
+    if mode.as_deref() == Some("testexc") {
+        println!("testexc: deliberate page fault (F10) then stack overflow (F11)");
+        let pf = run_fault_boot(&qemu, bios_path, &cwd, "f10", "proof-pf.ppm", "EXCEPTION PAGE FAULT");
+        let df = run_fault_boot(&qemu, bios_path, &cwd, "f11", "proof-df.ppm", "DOUBLE FAULT");
+        println!(
+            "testexc summary: page-fault={} double-fault={}",
+            if pf { "PASS" } else { "FAIL" },
+            if df { "PASS" } else { "FAIL" }
         );
         return;
     }

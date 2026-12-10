@@ -88,6 +88,46 @@ extern "x86-interrupt" fn page_fault_handler(
     }
 }
 
+// ------------------------------------------------------- fault test hooks
+
+/// Deliberate page-fault trigger (F10): reads a canonical but certainly
+/// unmapped address. The #PF handler must print EXCEPTION PAGE FAULT with
+/// the CR2 value and halt (never silently reboot).
+pub fn trigger_page_fault_test() -> ! {
+    serial_println!("TEST: reading unmapped address 0x00007FFFFFFFFFF000 on purpose");
+    let addr = 0x0000_7fff_ffff_f000u64;
+    let byte = unsafe { core::ptr::read_volatile(addr as *const u8) };
+    serial_println!("TEST INCONCLUSIVE: read returned {byte} (address was mapped)");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+#[inline(never)]
+#[allow(unconditional_recursion)] // deliberate: this IS the stack-overflow test
+fn overflow_frame(depth: u32) -> u32 {
+    let mut buf = [0u8; 4096];
+    unsafe {
+        core::ptr::write_volatile(buf.as_mut_ptr(), (depth & 0xFF) as u8);
+        core::ptr::write_volatile(buf.as_mut_ptr().add(2048), 1);
+        core::ptr::write_volatile(buf.as_mut_ptr().add(4095), 2);
+    }
+    let below = overflow_frame(depth + 1);
+    let here = unsafe { core::ptr::read_volatile(buf.as_ptr()) } as u32;
+    here.wrapping_add(below)
+}
+
+/// Deliberate stack-overflow trigger (F11): 4 KiB frames until the stack
+/// runs into unmapped memory; the #PF on an exhausted stack escalates to
+/// a double fault, which must be taken on the IST stack and reported.
+pub fn trigger_stack_overflow_test() -> ! {
+    serial_println!("TEST: overflowing the stack on purpose (expect DOUBLE FAULT on IST stack)");
+    let _ = overflow_frame(0);
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
 // -------------------------------------------------------------------- IRQs
 
 pub const KEYBOARD_IRQ: u8 = 1;

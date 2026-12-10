@@ -51,6 +51,10 @@ with `winget download` into `tools\winget-download\` and silent-installed
 - `font8x8` (kernel, added Milestone 2, approved; `default-features=false`
   + `unicode` so it stays `no_std`) — 8x8 bitmap font for the framebuffer
   text console. Milestone 1 used embedded glyphs; general text now uses it.
+- `linked_list_allocator` 0.10 (kernel, added Milestone 3, announced before
+  adding) — `LockedHeap` global allocator for the kernel heap. (0.5 was
+  tried first and fails on current nightly: its `spin 0.4` dependency uses
+  the removed `const_fn` feature, hence 0.10.)
 - Nothing else. PIC, PS/2 controller/keyboard/mouse, and the console are
   hand-written Rust (+ port I/O via the `x86_64` crate).
 
@@ -58,7 +62,7 @@ with `winget download` into `tools\winget-download\` and silent-installed
 
 1. **Boot and print "WinRus"** — ✅ done (see below)
 2. **Interrupts, keyboard, mouse** — ✅ done (see below)
-3. Memory management — not started
+3. **Memory management** — ✅ done (see below)
 4. Framebuffer graphics — not started
 5. Window manager, taskbar, start menu — not started
 6. Filesystem, file explorer, notepad, terminal — not started
@@ -128,6 +132,46 @@ mouse cursor can be partially overwritten when the cursor next moves
 Layout additions (Milestone 2): `kernel/src/{console,gdt,interrupts,
 keyboard,mouse,ps2,serial}.rs`. Host-only test harness:
 `tools/mouse_window_test.ps1` (gitignored, like `tools/` itself).
+
+## Pre-M3 fixes + Milestone 3: proof
+
+```bat
+cargo run              :: interactive window (M3 kernel; heap tests run at boot)
+cargo run -- test2     :: keyboard/mouse regression + boot MEMTEST lines in serial log
+cargo run -- testfix   :: punctuation keys + cursor-over-text proof -> proof-fix.ppm
+cargo run -- testexc   :: F10 page fault + F11 stack overflow -> proof-pf.ppm / proof-df.ppm
+```
+
+Fixes verified before M3:
+- **Punctuation/digits**: full set-2 map checked against QEMU's
+  `translate_table` (`hw/input/ps2.c`) and by injection — `- _ = + [ ] { }
+  ; : ' " \ | , . / ?` and digits `0-9` with shifted `! @ # $ % ^ & * ( )`
+  all produce the right characters (serial `KEY` lines + screendump). Note:
+  set-2 digit codes are 16 1E 26 25 2E 36 3D 3E 46 45 for 1-0, minus is
+  `0x4E`, backslash `0x5D`. HMP `sendkey grave` emits no guest event in
+  QEMU 11.1 (harness quirk); the kernel maps `0x0E` to grave/`~` per the
+  QEMU table, so a physical grave key works in the window.
+- **Cursor vs text**: text drawing hides the cursor (restores saved
+  background), draws, then re-saves + redraws the cursor — typed text is
+  intact after the cursor passes over it (screendump proof).
+- **Fault handlers**: F10 triggers a deliberate page fault
+  (`EXCEPTION PAGE FAULT cr2=0x7ffffffff000`, halts); F11 overflows the
+  stack and the double fault is taken on the IST stack
+  (`EXCEPTION DOUBLE FAULT`, halts). No silent reboots.
+
+Milestone 3 (memory): physical frame allocator built from BootInfo
+`Usable` regions (31,184 frames / 121 MiB in QEMU's 128 MiB), heap of
+1 MiB at `0xFFFF_9000_0000_0000` mapped via an offset page table
+(bootloader `physical_memory` mapping at `0xFFFF_8000_0000_0000`), global
+allocator = `linked_list_allocator::LockedHeap`. Boot self-tests
+(`MEMTEST ... PASS` on serial + `HEAP OK` status line): frame
+free+reuse returns the same frame (LIFO), `Box` alloc/write/read/drop,
+`Vec` grows to 10,000 verified elements, `String` build/mutate, heap
+free+realloc reuses the same block address.
+Note: kernel stack is 256 KiB and the allocator struct is built in-place
+in its static (a by-value 66 KiB struct on an 80 KiB stack triple-faulted
+silently in the first M3 attempt — caught by the reboot loop in serial
+log, fixed, and GDT/IDT now load before memory init).
 
 ## Layout
 

@@ -20,17 +20,22 @@ enum KeyAction {
 
 fn map_make(code: u8, shift: bool) -> KeyAction {
     let c = match code {
+        // Digit row + minus/backslash codes verified against QEMU's
+        // set2->set1 translate_table (hw/input/ps2.c): e.g. set2 0x4E is
+        // the '-' key (set1 0x0C), set2 0x45 is '0', set2 0x5D is '\\'.
         0x16 => if shift { '!' } else { '1' },
         0x1E => if shift { '@' } else { '2' },
         0x26 => if shift { '#' } else { '3' },
         0x25 => if shift { '$' } else { '4' },
-        0x3E => if shift { '%' } else { '5' },
-        0x3D => if shift { '^' } else { '6' },
-        0x3F => if shift { '&' } else { '7' },
-        0x46 => if shift { '*' } else { '8' },
-        0x45 => if shift { '(' } else { '9' },
-        0x4E => if shift { ')' } else { '0' },
+        0x2E => if shift { '%' } else { '5' },
+        0x36 => if shift { '^' } else { '6' },
+        0x3D => if shift { '&' } else { '7' },
+        0x3E => if shift { '*' } else { '8' },
+        0x46 => if shift { '(' } else { '9' },
+        0x45 => if shift { ')' } else { '0' },
+        0x4E => if shift { '_' } else { '-' },
         0x55 => if shift { '+' } else { '=' },
+        0x5D => if shift { '|' } else { '\\' },
         0x66 => return KeyAction::Backspace,
         0x0D => ' ',
         0x15 => 'q', 0x1D => 'w', 0x24 => 'e', 0x2D => 'r', 0x2C => 't',
@@ -87,6 +92,15 @@ pub fn on_scancode(code: u8) {
         unsafe { *core::ptr::addr_of_mut!(SHIFT) = true };
         return;
     }
+    // Deliberate fault triggers for the exception-handler proof (F10/F11).
+    if code == 0x09 {
+        serial_println!("KEY F10 -> triggering deliberate PAGE FAULT test");
+        crate::interrupts::trigger_page_fault_test();
+    }
+    if code == 0x78 {
+        serial_println!("KEY F11 -> triggering deliberate STACK OVERFLOW test");
+        crate::interrupts::trigger_stack_overflow_test();
+    }
     let shift = unsafe { *core::ptr::addr_of!(SHIFT) };
     match map_make(code, shift) {
         KeyAction::Char(ch) => {
@@ -101,6 +115,8 @@ pub fn on_scancode(code: u8) {
             serial_println!("KEY ENTER (set2 make 0x{code:02X})");
             console::with_console(|con| con.write_char('\n'));
         }
-        KeyAction::None => {}
+        KeyAction::None => {
+            serial_println!("KEY UNMAPPED make=0x{code:02X}");
+        }
     }
 }
