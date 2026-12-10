@@ -46,14 +46,18 @@ with `winget download` into `tools\winget-download\` and silent-installed
   this crate is Rust and is the standard choice.
 - `bootloader_api` (kernel) — entry-point macro + `BootInfo` passed by the
   bootloader. Comes from the same project as `bootloader`.
-- Nothing else yet. The `x86_64` crate will be added at Milestone 2 for
-  interrupts/port I/O wrappers. Serial/VGA/QEMU-exit in Milestone 1 are
-  implemented directly (port I/O asm + volatile VGA writes).
+- `x86_64` (kernel, added Milestone 2, approved) — IDT/GDT/TSS structures,
+  segment loading, port I/O, interrupt enable/disable primitives.
+- `font8x8` (kernel, added Milestone 2, approved; `default-features=false`
+  + `unicode` so it stays `no_std`) — 8x8 bitmap font for the framebuffer
+  text console. Milestone 1 used embedded glyphs; general text now uses it.
+- Nothing else. PIC, PS/2 controller/keyboard/mouse, and the console are
+  hand-written Rust (+ port I/O via the `x86_64` crate).
 
 ## Milestones
 
 1. **Boot and print "WinRus"** — ✅ done (see below)
-2. Interrupts, keyboard, mouse — not started
+2. **Interrupts, keyboard, mouse** — ✅ done (see below)
 3. Memory management — not started
 4. Framebuffer graphics — not started
 5. Window manager, taskbar, start menu — not started
@@ -90,6 +94,40 @@ x=352..903 y=312..407 — renders as "WinRus" (see `proof.ppm` /
 `target/.../build/winrus-*/out/bios.img` (+ `uefi.img`, built but not yet
 run — UEFI needs OVMF firmware, not installed here; the darwinite QEMU
 copy was not used for this).
+
+## Milestone 2: proof
+
+```bat
+cargo run              :: interactive QEMU window (stays open); type, move mouse, click
+cargo run -- test2     :: automated proof (headless): injects input, dumps proof2.ppm
+```
+
+Kernel: GDT+TSS (double-fault IST stack), full IDT (every exception reports
+to serial + screen and halts — no silent reboots), 8259 PIC remapped to
+vectors 32–47, PS/2 keyboard (scancode set 2, translation off; typed echo,
+backspace, enter, shift) and PS/2 mouse (3-byte packets, cursor with
+save/restore, left/right/middle click detection on the status line).
+
+Verified (`cargo run -- test2`, QEMU 11.1.0 headless, HMP injection after
+the kernel READY line): typed `hello` ⏎ `wi` `x` ⌫ `n` → screen `hello` /
+`win`; mouse `MOUSE dx=127 dy=120 cursor=(767,480)`, `CLICK LEFT press/
+release`, `CLICK RIGHT press/release`, final cursor `(740,430)`,
+`KEY 'z'` after mouse input. Screendump: `proof2.ppm`.
+
+Hard-won details (verified against QEMU `hw/input/pckbd.c` source):
+controller config is `0x07` — bit1 is `KBD_MODE_MOUSE_INT`, bit4/5 are
+*disable* keyboard/mouse port, bit6 is translation. Mouse data-ready is
+status **bit 5**, keyboard is bit 0. Slave-PIC IRQs also need the master
+cascade (IRQ2) unmasked.
+
+Known limits (plainly): extended keys (arrows/F-keys) are consumed and
+logged but not acted on; the set-2 `-` key is unmapped; typing under the
+mouse cursor can be partially overwritten when the cursor next moves
+(no damage model beyond save/restore yet); no heap before Milestone 3.
+
+Layout additions (Milestone 2): `kernel/src/{console,gdt,interrupts,
+keyboard,mouse,ps2,serial}.rs`. Host-only test harness:
+`tools/mouse_window_test.ps1` (gitignored, like `tools/` itself).
 
 ## Layout
 

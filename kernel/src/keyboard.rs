@@ -1,0 +1,106 @@
+//! PS/2 keyboard handling for scancode set 2 (controller translation OFF,
+//! see ps2.rs). Set 2: a key press is one make code; a release is the
+//! prefix 0xF0 followed by the same make code. Extended keys are prefixed
+//! with 0xE0 (ignored in Milestone 2, but consumed correctly).
+//! Only make (press) events echo to the screen; held-key auto-repeat
+//! arrives as repeated make codes from the device.
+
+use crate::{console, serial_println};
+
+static mut SHIFT: bool = false;
+static mut EXTENDED: bool = false;
+static mut BREAK_NEXT: bool = false;
+
+enum KeyAction {
+    Char(char),
+    Backspace,
+    Enter,
+    None,
+}
+
+fn map_make(code: u8, shift: bool) -> KeyAction {
+    let c = match code {
+        0x16 => if shift { '!' } else { '1' },
+        0x1E => if shift { '@' } else { '2' },
+        0x26 => if shift { '#' } else { '3' },
+        0x25 => if shift { '$' } else { '4' },
+        0x3E => if shift { '%' } else { '5' },
+        0x3D => if shift { '^' } else { '6' },
+        0x3F => if shift { '&' } else { '7' },
+        0x46 => if shift { '*' } else { '8' },
+        0x45 => if shift { '(' } else { '9' },
+        0x4E => if shift { ')' } else { '0' },
+        0x55 => if shift { '+' } else { '=' },
+        0x66 => return KeyAction::Backspace,
+        0x0D => ' ',
+        0x15 => 'q', 0x1D => 'w', 0x24 => 'e', 0x2D => 'r', 0x2C => 't',
+        0x35 => 'y', 0x3C => 'u', 0x43 => 'i', 0x44 => 'o', 0x4D => 'p',
+        0x54 => if shift { '{' } else { '[' },
+        0x5B => if shift { '}' } else { ']' },
+        0x5A => return KeyAction::Enter,
+        0x1C => 'a', 0x1B => 's', 0x23 => 'd', 0x2B => 'f', 0x34 => 'g',
+        0x33 => 'h', 0x3B => 'j', 0x42 => 'k', 0x4B => 'l',
+        0x4C => if shift { ':' } else { ';' },
+        0x52 => if shift { '"' } else { '\'' },
+        0x0E => if shift { '~' } else { '`' },
+        0x1A => 'z', 0x22 => 'x', 0x21 => 'c', 0x2A => 'v', 0x32 => 'b',
+        0x31 => 'n', 0x3A => 'm',
+        0x41 => if shift { '<' } else { ',' },
+        0x49 => if shift { '>' } else { '.' },
+        0x4A => if shift { '?' } else { '/' },
+        0x29 => ' ',
+        _ => return KeyAction::None,
+    };
+    if shift && c.is_ascii_lowercase() {
+        KeyAction::Char(c.to_ascii_uppercase())
+    } else {
+        KeyAction::Char(c)
+    }
+}
+
+pub fn on_scancode(code: u8) {
+    if code == 0xE0 {
+        unsafe { *core::ptr::addr_of_mut!(EXTENDED) = true };
+        return;
+    }
+    if code == 0xF0 {
+        unsafe { *core::ptr::addr_of_mut!(BREAK_NEXT) = true };
+        return;
+    }
+    let extended = unsafe { *core::ptr::addr_of!(EXTENDED) };
+    let is_break = unsafe { *core::ptr::addr_of!(BREAK_NEXT) };
+    unsafe {
+        *core::ptr::addr_of_mut!(EXTENDED) = false;
+        *core::ptr::addr_of_mut!(BREAK_NEXT) = false;
+    }
+    if extended {
+        serial_println!("KEY extended code 0x{code:02X} (ignored in Milestone 2)");
+        return;
+    }
+    if is_break {
+        if code == 0x12 || code == 0x59 {
+            unsafe { *core::ptr::addr_of_mut!(SHIFT) = false };
+        }
+        return;
+    }
+    if code == 0x12 || code == 0x59 {
+        unsafe { *core::ptr::addr_of_mut!(SHIFT) = true };
+        return;
+    }
+    let shift = unsafe { *core::ptr::addr_of!(SHIFT) };
+    match map_make(code, shift) {
+        KeyAction::Char(ch) => {
+            serial_println!("KEY '{ch}' (set2 make 0x{code:02X})");
+            console::with_console(|con| con.write_char(ch));
+        }
+        KeyAction::Backspace => {
+            serial_println!("KEY BACKSPACE (set2 make 0x{code:02X})");
+            console::with_console(|con| con.backspace());
+        }
+        KeyAction::Enter => {
+            serial_println!("KEY ENTER (set2 make 0x{code:02X})");
+            console::with_console(|con| con.write_char('\n'));
+        }
+        KeyAction::None => {}
+    }
+}
