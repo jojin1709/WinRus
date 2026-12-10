@@ -259,28 +259,114 @@ impl Display {
     pub fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
         let x_end = (x + w).min(self.width);
         let y_end = (y + h).min(self.height);
-        if x >= self.width || y >= self.height {
+        if x >= self.width || y >= self.height || x_end <= x || y_end <= y {
             return;
         }
-        for yy in y..y_end {
-            for xx in x..x_end {
-                self.put_pixel(xx, yy, color);
+        let (r, g, b) = color;
+        match self.format {
+            PixelFormat::Bgr if self.bpp >= 3 => {
+                for yy in y..y_end {
+                    let mut idx = (yy * self.stride + x) * self.bpp;
+                    let end = (yy * self.stride + x_end) * self.bpp;
+                    while idx < end {
+                        self.back[idx] = b;
+                        self.back[idx + 1] = g;
+                        self.back[idx + 2] = r;
+                        idx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::Rgb if self.bpp >= 3 => {
+                for yy in y..y_end {
+                    let mut idx = (yy * self.stride + x) * self.bpp;
+                    let end = (yy * self.stride + x_end) * self.bpp;
+                    while idx < end {
+                        self.back[idx] = r;
+                        self.back[idx + 1] = g;
+                        self.back[idx + 2] = b;
+                        idx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::U8 => {
+                let v = ((r as u16 + g as u16 + b as u16) / 3) as u8;
+                for yy in y..y_end {
+                    let s = (yy * self.stride + x) * self.bpp;
+                    let e = (yy * self.stride + x_end) * self.bpp;
+                    self.back[s..e].fill(v);
+                }
+            }
+            _ => {
+                for yy in y..y_end {
+                    for xx in x..x_end {
+                        self.put_pixel(xx, yy, color);
+                    }
+                }
             }
         }
         self.mark_dirty(x, y, x_end - x, y_end - y);
     }
 
     pub fn blend_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color, alpha: u8) {
-        let x_end = (x + w).min(self.width);
-        let y_end = (y + h).min(self.height);
-        if x >= self.width || y >= self.height {
+        if alpha == 255 {
+            self.fill_rect(x, y, w, h, color);
             return;
         }
-        for yy in y..y_end {
-            for xx in x..x_end {
-                self.blend_pixel(xx, yy, color, alpha);
+        if alpha == 0 {
+            return;
+        }
+        let x_end = (x + w).min(self.width);
+        let y_end = (y + h).min(self.height);
+        if x >= self.width || y >= self.height || x_end <= x || y_end <= y {
+            return;
+        }
+        let (fr, fg, fb) = color;
+        let a = alpha as u32;
+        let ia = 255 - a;
+        match self.format {
+            PixelFormat::Bgr if self.bpp >= 3 => {
+                for yy in y..y_end {
+                    let mut idx = (yy * self.stride + x) * self.bpp;
+                    let end = (yy * self.stride + x_end) * self.bpp;
+                    while idx < end {
+                        self.back[idx] = ((fb as u32 * a + self.back[idx] as u32 * ia) / 255) as u8;
+                        self.back[idx + 1] = ((fg as u32 * a + self.back[idx + 1] as u32 * ia) / 255) as u8;
+                        self.back[idx + 2] = ((fr as u32 * a + self.back[idx + 2] as u32 * ia) / 255) as u8;
+                        idx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::Rgb if self.bpp >= 3 => {
+                for yy in y..y_end {
+                    let mut idx = (yy * self.stride + x) * self.bpp;
+                    let end = (yy * self.stride + x_end) * self.bpp;
+                    while idx < end {
+                        self.back[idx] = ((fr as u32 * a + self.back[idx] as u32 * ia) / 255) as u8;
+                        self.back[idx + 1] = ((fg as u32 * a + self.back[idx + 1] as u32 * ia) / 255) as u8;
+                        self.back[idx + 2] = ((fb as u32 * a + self.back[idx + 2] as u32 * ia) / 255) as u8;
+                        idx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::U8 => {
+                let fv = ((fr as u16 + fg as u16 + fb as u16) / 3) as u8;
+                for yy in y..y_end {
+                    let s = (yy * self.stride + x) * self.bpp;
+                    let e = (yy * self.stride + x_end) * self.bpp;
+                    for byte in &mut self.back[s..e] {
+                        *byte = ((fv as u32 * a + *byte as u32 * ia) / 255) as u8;
+                    }
+                }
+            }
+            _ => {
+                for yy in y..y_end {
+                    for xx in x..x_end {
+                        self.blend_pixel(xx, yy, color, alpha);
+                    }
+                }
             }
         }
+        self.mark_dirty(x, y, x_end - x, y_end - y);
     }
 
     pub fn gradient_rect_v(&mut self, x: usize, y: usize, w: usize, h: usize, top: Color, bottom: Color) {

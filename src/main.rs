@@ -62,6 +62,12 @@ fn spawn_qemu(qemu: &str, bios_path: &str, extra: &[&str], piped_stdin: bool) ->
         cmd.arg(a);
     }
     cmd.arg("-drive").arg(format!("format=raw,file={bios_path}"));
+    // Persistent virtual hard disk (primary IDE master) in every mode.
+    let disk = env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("winrus-disk.img");
+    cmd.arg("-drive")
+        .arg(format!("format=raw,file={},if=ide,index=1", disk.display()));
     if piped_stdin {
         cmd.stdin(Stdio::piped());
     }
@@ -211,6 +217,7 @@ fn click_at(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i3
     let _ = writeln!(stdin, "mouse_button 0");
     let _ = stdin.flush();
     sleep(Duration::from_millis(350));
+    wait_idle(log_path);
 }
 
 fn drag_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x1: i32, y1: i32, x2: i32, y2: i32) {
@@ -222,6 +229,7 @@ fn drag_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x1: i32, y1: i
     let _ = writeln!(stdin, "mouse_button 0");
     let _ = stdin.flush();
     sleep(Duration::from_millis(400));
+    wait_idle(log_path);
 }
 
 fn wait_ready_count(log_path: &Path, want: usize, timeout_secs: u64) -> bool {
@@ -235,16 +243,94 @@ fn wait_ready_count(log_path: &Path, want: usize, timeout_secs: u64) -> bool {
     false
 }
 
-fn log_has(log_path: &Path, needle: &str) -> bool {
-    std::fs::read_to_string(log_path)
-        .map(|s| s.contains(needle))
-        .unwrap_or(false)
-}
-
 fn check_step(name: &str, pass: bool) -> bool {
     eprintln!("STEP {name}: {}", if pass { "PASS" } else { "FAIL" });
     let _ = std::io::stderr().flush();
     pass
+}
+
+/// Create the persistent virtual disk (16 MiB zero-filled) iff missing.
+/// An existing image is NEVER touched: files survive rebuilds, Restart
+/// and Shut down because this file is the disk.
+fn ensure_disk_image() -> PathBuf {
+    let path = env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("winrus-disk.img");
+    if !path.exists() {
+        match std::fs::File::create(&path) {
+            Ok(f) => {
+                let _ = f.set_len(16 * 1024 * 1024);
+                println!("created new disk image {} (16 MiB, blank - kernel will format on first boot)", path.display());
+            }
+            Err(e) => eprintln!("warning: could not create disk image {}: {e}", path.display()),
+        }
+    }
+    path
+}
+
+fn wait_log_contains(log_path: &Path, needle: &str) -> bool {
+    for _ in 0..75 {
+        if std::fs::read_to_string(log_path)
+            .map(|s| s.contains(needle))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+fn wait_idle(log_path: &Path) {
+    // Wait until the guest stops producing serial output (it has caught
+    // up with queued input/actions) - max ~6s.
+    let mut last_len = std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+    let mut stable = 0;
+    for _ in 0..30 {
+        sleep(Duration::from_millis(200));
+        let len = std::fs::metadata(log_path).map(|m| m.len()).unwrap_or(0);
+        if len == last_len {
+            stable += 1;
+            if stable >= 3 {
+                break;
+            }
+        } else {
+            stable = 0;
+            last_len = len;
+        }
+    }
+}
+
+fn type_text(stdin: &mut std::process::ChildStdin, log_path: &Path, s: &str) {
+    // Synchronized typing: wait for the kernel's KEY log line for each
+    // char before sending the next, so queued keys can never be
+    // overtaken by later mouse commands (separate device queues).
+    for ch in s.chars() {
+        let key = match ch {
+            ' ' => "spc".to_string(),
+            '.' => "dot".to_string(),
+            '/' => "slash".to_string(),
+            '-' => "minus".to_string(),
+            'A'..='Z' => format!("shift-{}", ch.to_ascii_lowercase()),
+            _ => ch.to_string(),
+        };
+        let needle = format!("KEY '{ch}'");
+        let before = std::fs::read_to_string(log_path)
+            .map(|t| t.matches(&needle).count())
+            .unwrap_or(0);
+        let _ = writeln!(stdin, "sendkey {key}");
+        let _ = stdin.flush();
+        for _ in 0..30 {
+            sleep(Duration::from_millis(200));
+            let now = std::fs::read_to_string(log_path)
+                .map(|t| t.matches(&needle).count())
+                .unwrap_or(0);
+            if now > before {
+                break;
+            }
+        }
+    }
+    sleep(Duration::from_millis(300));
 }
 
 fn main() {
@@ -252,7 +338,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -275,6 +361,7 @@ fn main() {
         }
     }
 
+    let _disk_path = ensure_disk_image();
     let bios_path = env!("BIOS_PATH");
     let qemu = match find_qemu() {
         Some(q) => q,
@@ -297,7 +384,12 @@ fn main() {
         println!("Opening QEMU window with: {qemu}");
         println!("Image: {bios_path}");
         println!("Close the QEMU window or press Ctrl+C here to stop. Serial output appears below.");
-        let mut child = spawn_qemu(&qemu, bios_path, &["-serial", "stdio"], false);
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", "stdio", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
+            false,
+        );
         let status = child.wait().expect("failed to wait on qemu");
         println!("--- QEMU exited ({status}) ---");
         return;
@@ -453,6 +545,7 @@ fn main() {
             .arg("-display").arg("none")
             .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
             .arg("-drive").arg(format!("format=raw,file={bios_path}"))
+            .arg("-drive").arg(format!("format=raw,file={},if=ide,index=1", cwd.join("winrus-disk.img").display()))
             .stdin(std::process::Stdio::piped())
             .stdout(qemu_stdout)
             .spawn()
@@ -473,38 +566,38 @@ fn main() {
             sleep(Duration::from_millis(320));
         }
         sleep(Duration::from_millis(400));
-        all &= check_step("typing reaches Text window", log_has(&slog, "KEY 'h'"));
+        all &= check_step("typing reaches Text window", wait_log_contains(&slog, "KEY 'h'"));
         click_at(&mut stdin, &slog, 56, 170); // About desktop icon
-        all &= check_step("About icon opens About window", log_has(&slog, "WM open id=") && log_has(&slog, "kind=About"));
+        all &= check_step("About icon opens About window", wait_log_contains(&slog, "WM open id=") && wait_log_contains(&slog, "kind=About"));
         drag_to(&mut stdin, &slog, 680, 155, 800, 215);
-        all &= check_step("drag About by title bar", log_has(&slog, "WM drag-end"));
+        all &= check_step("drag About by title bar", wait_log_contains(&slog, "WM drag-end"));
         click_at(&mut stdin, &slog, 1001, 215); // maximize (rect now 540,200,520x360)
-        all &= check_step("maximize About", log_has(&slog, "WM maximize"));
+        all &= check_step("maximize About", wait_log_contains(&slog, "WM maximize"));
         click_at(&mut stdin, &slog, 1185, 15); // minimize (maximized title bar)
-        all &= check_step("minimize About", log_has(&slog, "WM minimize"));
+        all &= check_step("minimize About", wait_log_contains(&slog, "WM minimize"));
         click_at(&mut stdin, &slog, 392, 700); // taskbar About button (index 1)
-        all &= check_step("taskbar button restores/unminimizes", log_has(&slog, "WM unminimize"));
+        all &= check_step("taskbar button restores/unminimizes", wait_log_contains(&slog, "WM unminimize"));
         click_at(&mut stdin, &slog, 1257, 15); // close (still maximized)
-        all &= check_step("close About", log_has(&slog, "WM close"));
+        all &= check_step("close About", wait_log_contains(&slog, "WM close"));
         click_at(&mut stdin, &slog, 64, 700); // Start button
-        all &= check_step("start menu opens", log_has(&slog, "WM start-menu open"));
-        click_at(&mut stdin, &slog, 158, 540); // Clock item
-        all &= check_step("Clock window opens from menu", log_has(&slog, "kind=Clock"));
+        all &= check_step("start menu opens", wait_log_contains(&slog, "WM start-menu open"));
+        click_at(&mut stdin, &slog, 158, 544); // Clock item (menu 336px: y=336+56+4*34+16)
+        all &= check_step("Clock window opens from menu", wait_log_contains(&slog, "kind=Clock"));
         drag_to(&mut stdin, &slog, 926, 426, 1016, 486); // resize Clock corner
         all &= check_step(
             "resize Clock window",
-            log_has(&slog, "WM resize-end") && log_has(&slog, "550x320"),
+            wait_log_contains(&slog, "WM resize-end") && wait_log_contains(&slog, "550x320"),
         );
         let _ = writeln!(stdin, "screendump {ppm_arg}");
         let _ = stdin.flush();
         sleep(Duration::from_millis(900));
         click_at(&mut stdin, &slog, 64, 700); // Start
-        click_at(&mut stdin, &slog, 158, 608); // Restart item
+        click_at(&mut stdin, &slog, 158, 612); // Restart item
         let rebooted = wait_ready_count(&slog, 2, 40);
         all &= check_step("Restart really reboots (READY x2)", rebooted);
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, 700); // Start (post-restart)
-        click_at(&mut stdin, &slog, 158, 642); // Shut Down item
+        click_at(&mut stdin, &slog, 158, 646); // Shut Down item
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -569,6 +662,159 @@ fn main() {
         let status = child.wait().expect("failed to wait on qemu");
         print_serial_log(&slog);
         println!("qemu status={status} proof-wrap.ppm exists={}", ppm.exists());
+        return;
+    }
+
+    // --------------------------------------------------------- test6 mode
+    if mode.as_deref() == Some("test6") {
+        // Layout (mirrors kernel/src/wm.rs at 1280x720): taskbar y=680,
+        // start btn center (64,700), taskbar window btns x=216+i*176,
+        // start menu y=336 h=336 items h=32 at +56+i*34 (centers:
+        // Text 408, Terminal 442, Files 476, About 510, Clock 544,
+        // Restart 612, Shut Down 646; x center 158), Explorer default
+        // (140,90,620x440) buttons y=168 centers x=200/312/424/536/648,
+        // Notepad default (240,110,640x420) Save center (288,161),
+        // close center (857,125).
+        let ppm_a = cwd.join("proof6-a.ppm");
+        let ppm_b = cwd.join("proof6-b.ppm");
+        let ppm_a_arg = ppm_a.display().to_string().replace('\\', "/");
+        let ppm_b_arg = ppm_b.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test6: filesystem persistence proof (mkdir -> notepad save -> Restart -> cat -> Shutdown) -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .arg("-drive").arg(format!("format=raw,file={bios_path}"))
+            .arg("-drive").arg(format!("format=raw,file={},if=ide,index=1", cwd.join("winrus-disk.img").display()))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY (disk attached)", wait_ready_count(&slog, 1, 40));
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, 700); // Start
+        click_at(&mut stdin, &slog, 158, 442); // Terminal item
+        all &= check_step("Terminal opens from start menu", wait_log_contains(&slog, "kind=Terminal"));
+        type_text(&mut stdin, &slog, "mkdir docs");
+        send_line(&mut stdin, "sendkey ret", 600);
+        all &= check_step("terminal mkdir docs", wait_log_contains(&slog, "TERM$ mkdir docs"));
+        type_text(&mut stdin, &slog, "ls");
+        send_line(&mut stdin, "sendkey ret", 600);
+        all &= check_step("terminal ls shows docs/", wait_log_contains(&slog, "TERM-OUT docs/"));
+        click_at(&mut stdin, &slog, 64, 700); // Start
+        click_at(&mut stdin, &slog, 158, 476); // Files (Explorer) item
+        all &= check_step("Explorer opens from start menu", wait_log_contains(&slog, "kind=Explorer"));
+        click_at(&mut stdin, &slog, 424, 168); // New File button
+        type_text(&mut stdin, &slog, "note.txt");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step(
+            "explorer New File creates + opens Notepad",
+            wait_log_contains(&slog, "FS create /note.txt") && wait_log_contains(&slog, "kind=Notepad"),
+        );
+        type_text(&mut stdin, &slog, "survives reboot");
+        all &= check_step("notepad typing received", wait_log_contains(&slog, "KEY 'v'"));
+        click_at(&mut stdin, &slog, 288, 161); // Save button
+        all &= check_step("notepad Save writes file", wait_log_contains(&slog, "FS write /note.txt"));
+        click_at(&mut stdin, &slog, 857, 125); // close Notepad (title-bar X)
+        all &= check_step("close Notepad", wait_log_contains(&slog, "WM close"));
+        click_at(&mut stdin, &slog, 392, 700); // taskbar Terminal button (index 1)
+        all &= check_step("taskbar focuses Terminal", wait_log_contains(&slog, "WM focus id=2"));
+        type_text(&mut stdin, &slog, "cat note.txt");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("terminal cat shows saved content", wait_log_contains(&slog, "TERM-OUT survives reboot"));
+        send_line(&mut stdin, &format!("screendump {ppm_a_arg}"), 900);
+        // Restart (reboot) - files must survive.
+        click_at(&mut stdin, &slog, 64, 700);
+        click_at(&mut stdin, &slog, 158, 612); // Restart item
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 40));
+        sleep(Duration::from_millis(1500));
+        click_at(&mut stdin, &slog, 64, 700);
+        click_at(&mut stdin, &slog, 158, 442); // Terminal again (fresh WM after reboot)
+        type_text(&mut stdin, &slog, "cat note.txt");
+        send_line(&mut stdin, "sendkey ret", 700);
+        let after_reboot = {
+            let text = std::fs::read_to_string(&slog).unwrap_or_default();
+            let mut parts = text.splitn(3, "READY:");
+            let _ = parts.next();
+            let _ = parts.next();
+            match parts.next() {
+                Some(tail) => tail.contains("TERM-OUT survives reboot"),
+                None => false,
+            }
+        };
+        all &= check_step("cat after reboot still reads saved file", after_reboot);
+        type_text(&mut stdin, &slog, "ls");
+        send_line(&mut stdin, "sendkey ret", 700);
+        let after_reboot_ls = {
+            let text = std::fs::read_to_string(&slog).unwrap_or_default();
+            let mut parts = text.splitn(3, "READY:");
+            let _ = parts.next();
+            let _ = parts.next();
+            match parts.next() {
+                Some(tail) => tail.contains("TERM-OUT note.txt"),
+                None => false,
+            }
+        };
+        all &= check_step("ls after reboot still lists note.txt", after_reboot_ls);
+        send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
+        // Shut down - file must also survive power-off (same disk image).
+        click_at(&mut stdin, &slog, 64, 700);
+        click_at(&mut stdin, &slog, 158, 646); // Shut Down item
+        let mut exited = false;
+        for _ in 0..30 {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    exited = true;
+                    break;
+                }
+                Ok(None) => sleep(Duration::from_millis(500)),
+                Err(_) => break,
+            }
+        }
+        all &= check_step("Shut down exits QEMU", exited);
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        // Host-side check: the saved name + content are in the disk image.
+        let img_ok = {
+            let disk = cwd.join("winrus-disk.img");
+            match std::fs::read(&disk) {
+                Ok(bytes) => {
+                    let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+                    has(b"note.txt") && has(b"survives reboot")
+                }
+                Err(_) => false,
+            }
+        };
+        all &= check_step("disk image on host contains note.txt + content after shutdown", img_ok);
+        println!("--- serial proof lines (TERM/FS/WM) ---");
+        if let Ok(text) = std::fs::read_to_string(&slog) {
+            for line in text.lines() {
+                if line.contains("TERM") || line.contains("FS ") || line.contains("WM ") || line.contains("MEMTEST overall") {
+                    println!("{line}");
+                }
+            }
+        }
+        println!(
+            "test6 summary: {} (proof6-a.ppm={} proof6-b.ppm={})",
+            if all { "ALL PASS" } else { "FAILURES PRESENT" },
+            ppm_a.exists(),
+            ppm_b.exists()
+        );
         return;
     }
 

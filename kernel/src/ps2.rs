@@ -98,6 +98,14 @@ unsafe fn mouse_write(byte: u8) -> bool {
     unsafe { expect("mouse", 0xFA) }
 }
 
+/// Send keyboard LED state (bit2 = Caps Lock) via 0xED + data byte.
+pub fn set_leds(caps: bool) {
+    unsafe {
+        kb_write(0xED);
+        kb_write(if caps { 0x04 } else { 0x00 });
+    }
+}
+
 pub fn init() {
     unsafe {
         // Disable both ports while configuring.

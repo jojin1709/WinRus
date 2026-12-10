@@ -6,3 +6,7 @@
 proof*.ppm
 winrus-serial.log
 *.log
+
+# Virtual hard disk (user files - survives rebuilds/reboots, never in git)
+winrus-disk.img
+qemu-stdout.log

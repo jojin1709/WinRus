@@ -15,11 +15,12 @@
 //! per-keystroke text updates redraw only the affected cells; the clock
 //! redraws only its own rectangle once per second.
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::ptr::addr_of_mut;
 
-use crate::display::{Color, Display, BLACK, WHITE};
+use crate::display::{Color, Display, BLACK, RED, WHITE};
 use crate::{memory, rtc, serial_println};
 
 pub const TASKBAR_H: i32 = 40;
@@ -44,10 +45,11 @@ const TASKBTN_X0: i32 = 132;
 const TASKBTN_STRIDE: i32 = 176;
 const TASKBTN_W: i32 = 168;
 const MENU_W: i32 = 300;
-const MENU_H: i32 = 272;
+const MENU_H: i32 = 336;
 const MENU_X: i32 = 8;
 const ICON_TEXT: (i32, i32, i32, i32) = (24, 24, 64, 100);
 const ICON_ABOUT: (i32, i32, i32, i32) = (24, 132, 64, 100);
+const ICON_FILES: (i32, i32, i32, i32) = (24, 240, 64, 100);
 
 fn menu_y(screen_h: i32) -> i32 {
     screen_h - TASKBAR_H - MENU_H - 8
@@ -64,11 +66,16 @@ pub enum WinKind {
     Text,
     About,
     Clock,
+    Explorer,
+    Notepad,
+    Terminal,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuAction {
     OpenText,
+    OpenTerminal,
+    OpenExplorer,
     OpenAbout,
     OpenClock,
     Separator,
@@ -76,8 +83,10 @@ enum MenuAction {
     Shutdown,
 }
 
-const MENU_ITEMS: [(&str, MenuAction); 6] = [
+const MENU_ITEMS: [(&str, MenuAction); 8] = [
     ("Text Window", MenuAction::OpenText),
+    ("Terminal", MenuAction::OpenTerminal),
+    ("Files", MenuAction::OpenExplorer),
     ("About WinRus", MenuAction::OpenAbout),
     ("Clock", MenuAction::OpenClock),
     ("", MenuAction::Separator),
@@ -85,10 +94,10 @@ const MENU_ITEMS: [(&str, MenuAction); 6] = [
     ("Shut Down", MenuAction::Shutdown),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Window {
     id: u32,
-    title: &'static str,
+    title: String,
     kind: WinKind,
     x: i32,
     y: i32,
@@ -105,10 +114,13 @@ impl Window {
             WinKind::Text => ("Text Window", 96, 72, 640, 420),
             WinKind::About => ("About WinRus", 420, 140, 520, 360),
             WinKind::Clock => ("Clock", 470, 170, 460, 260),
+            WinKind::Explorer => ("Files", 140, 90, 620, 440),
+            WinKind::Notepad => ("Notepad", 240, 110, 640, 420),
+            WinKind::Terminal => ("Terminal", 180, 120, 680, 420),
         };
         Window {
             id,
-            title,
+            title: String::from(title),
             kind,
             x,
             y,
@@ -151,6 +163,46 @@ pub struct WindowManager {
     text_col: usize,
     text_row: usize,
     caret_visible: bool,
+    // Explorer state.
+    explorer_dir: usize,
+    explorer_sel: Option<usize>,
+    explorer_scroll: usize,
+    explorer_prompt: Option<PromptKind>,
+    prompt_buf: Vec<char>,
+    confirm_delete: Option<usize>,
+    explorer_msg: String,
+    last_list_click: Option<(usize, u32)>, // (entry idx, tick count)
+    tick_count: u32,
+    // Notepad state.
+    notepad_path: Option<usize>,
+    notepad_path_str: String,
+    notepad_buf: Vec<char>,
+    notepad_caret: usize,
+    notepad_scroll_row: usize,
+    notepad_msg: String,
+    // Terminal state (own grid).
+    term_grid: Vec<char>,
+    term_cols: usize,
+    term_rows: usize,
+    term_col: usize,
+    term_row: usize,
+    term_client_w: i32,
+    term_client_h: i32,
+    term_cwd: usize,
+    term_cmd: Vec<char>,
+    term_caret: usize,
+    term_prompt_row: usize,
+    term_prompt_col: usize,
+    term_history: Vec<String>,
+    term_hist_idx: Option<usize>,
+    term_started: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PromptKind {
+    NewFolder,
+    NewFile,
+    Rename(usize),
 }
 
 static mut WM: Option<WindowManager> = None;
@@ -180,6 +232,36 @@ impl WindowManager {
             text_col: 0,
             text_row: 0,
             caret_visible: true,
+            explorer_dir: 0,
+            explorer_sel: None,
+            explorer_scroll: 0,
+            explorer_prompt: None,
+            prompt_buf: Vec::new(),
+            confirm_delete: None,
+            explorer_msg: String::new(),
+            last_list_click: None,
+            tick_count: 0,
+            notepad_path: None,
+            notepad_path_str: String::new(),
+            notepad_buf: Vec::new(),
+            notepad_caret: 0,
+            notepad_scroll_row: 0,
+            notepad_msg: String::new(),
+            term_grid: alloc::vec![' '; 42 * 24],
+            term_cols: 42,
+            term_rows: 24,
+            term_col: 0,
+            term_row: 0,
+            term_client_w: 680,
+            term_client_h: 420 - TITLE_H,
+            term_cwd: 0,
+            term_cmd: Vec::new(),
+            term_caret: 0,
+            term_prompt_row: 0,
+            term_prompt_col: 0,
+            term_history: Vec::new(),
+            term_hist_idx: None,
+            term_started: false,
         };
         let text = Window::new(wm.next_id, WinKind::Text);
         wm.next_id += 1;
@@ -192,7 +274,7 @@ impl WindowManager {
         self.windows.iter().position(|w| w.id == id)
     }
     fn text_window(&self) -> Option<Window> {
-        self.windows.iter().find(|w| w.kind == WinKind::Text).copied()
+        self.windows.iter().find(|w| w.kind == WinKind::Text).cloned()
     }
     fn raise(&mut self, idx: usize) {
         let win = self.windows.remove(idx);
@@ -303,7 +385,7 @@ fn draw_logo(d: &mut Display, x: i32, y: i32, size: i32) {
 }
 
 fn draw_desktop_icons(d: &mut Display) {
-    for (icon, label) in [(ICON_TEXT, "Text"), (ICON_ABOUT, "About")] {
+    for (icon, label) in [(ICON_TEXT, "Text"), (ICON_ABOUT, "About"), (ICON_FILES, "Files")] {
         let (x, y, _, _) = icon;
         d.blend_rect(x as usize + 4, y as usize, 56, 56, (24, 30, 46), 190);
         d.outline_rect(x as usize + 4, y as usize, 56, 56, (188, 198, 220), 1);
@@ -314,6 +396,13 @@ fn draw_desktop_icons(d: &mut Display) {
                 for i in 0..3 {
                     d.fill_rect((px + 4) as usize, (py + 8 + i * 7) as usize, 12, 2, DIM);
                 }
+            }
+            "Files" => {
+                let (fx, fy) = (x + 8, y + 16);
+                d.fill_rect((fx + 8) as usize, fy as usize, 20, 8, (255, 176, 66));
+                d.fill_rect(fx as usize, (fy + 6) as usize, 44, 28, (255, 176, 66));
+                d.fill_rect((fx + 4) as usize, (fy + 12) as usize, 36, 3, (120, 76, 20));
+                d.fill_rect((fx + 4) as usize, (fy + 20) as usize, 36, 3, (120, 76, 20));
             }
             _ => {
                 d.disc(x + 32, y + 28, 12, (120, 255, 190));
@@ -489,6 +578,9 @@ fn draw_taskbar(d: &mut Display, wm: &WindowManager) {
             WinKind::Text => (120, 255, 190),
             WinKind::About => (255, 176, 66),
             WinKind::Clock => (255, 110, 90),
+            WinKind::Explorer => (255, 176, 66),
+            WinKind::Notepad => (240, 244, 255),
+            WinKind::Terminal => (120, 255, 190),
         };
         d.fill_rect(bx + 8, by + 8, 12, 12, icon_color);
         let mut tbuf = [0u8; 16];
@@ -577,7 +669,7 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let (tx, ty, tw) = (win.x + 2, win.y + 2, win.w - 4);
     d.blend_rect(tx.max(0) as usize, ty.max(0) as usize, tw as usize, (TITLE_H - 4) as usize, if focused { GLASS_ACTIVE } else { GLASS_INACTIVE }, if focused { 200 } else { 165 });
     d.blend_rect(tx.max(0) as usize, ty.max(0) as usize, tw as usize, 2, WHITE, 70);
-    d.draw_text((win.x + 12) as usize, (win.y + 7) as usize, win.title, if focused { WHITE } else { (175, 180, 195) }, 2);
+    d.draw_text((win.x + 12) as usize, (win.y + 7) as usize, &win.title, if focused { WHITE } else { (175, 180, 195) }, 2);
     draw_title_buttons(d, win);
     // Client area.
     let (cx, cy, cw, ch) = win.client_rect();
@@ -586,13 +678,16 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::Text => draw_text_client(d, wm, win),
         WinKind::About => draw_about_content(d, wm, win),
         WinKind::Clock => draw_clock_content(d, win),
+        WinKind::Explorer => draw_explorer_content(d, wm, win),
+        WinKind::Notepad => draw_notepad_content(d, wm, win),
+        WinKind::Terminal => draw_term_grid(d, wm, win),
     }
 }
 
 fn compose(d: &mut Display, wm: &mut WindowManager) {
     d.restore_wallpaper();
     draw_desktop_icons(d);
-    let order: Vec<Window> = wm.windows.iter().filter(|w| !w.minimized).copied().collect();
+    let order: Vec<Window> = wm.windows.iter().filter(|w| !w.minimized).cloned().collect();
     for win in order.iter() {
         draw_window(d, wm, win);
     }
@@ -608,6 +703,10 @@ pub fn compose_all() {
     let _ = crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
         wm.sync_text_grid(d);
+        if let Some(tw) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() {
+            sync_term_grid(wm, &tw);
+            ensure_term_started(wm);
+        }
         compose(d, wm);
     });
 }
@@ -707,6 +806,14 @@ fn do_menu_action(d: &mut Display, wm: &mut WindowManager, action: MenuAction) {
     match action {
         MenuAction::OpenText => {
             open_or_focus(wm, WinKind::Text);
+        }
+        MenuAction::OpenTerminal => {
+            let id = open_or_focus(wm, WinKind::Terminal);
+            let _ = id;
+            ensure_term_started(wm);
+        }
+        MenuAction::OpenExplorer => {
+            open_or_focus(wm, WinKind::Explorer);
         }
         MenuAction::OpenAbout => {
             open_or_focus(wm, WinKind::About);
@@ -810,9 +917,14 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         compose(d, wm);
         return;
     }
+    if in_rect(x, y, ICON_FILES) {
+        open_or_focus(wm, WinKind::Explorer);
+        compose(d, wm);
+        return;
+    }
     // Windows, topmost first.
     for idx in (0..wm.windows.len()).rev() {
-        let win = wm.windows[idx];
+        let win = wm.windows[idx].clone();
         if win.minimized || !win.contains(x, y) {
             continue;
         }
@@ -834,7 +946,9 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
                 return;
             }
             if btn_hit(x0 + w0 - 112) {
-                wm.windows[idx].minimized = true;
+                if let Some(p) = wm.find_pos(id) {
+                    wm.windows[p].minimized = true;
+                }
                 serial_println!("WM minimize id={id}");
                 wm.focused = wm.windows.iter().rev().find(|w| !w.minimized).map(|w| w.id);
                 compose(d, wm);
@@ -860,6 +974,14 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
                 compose(d, wm);
                 return;
             }
+        }
+        if win.kind == WinKind::Explorer {
+            explorer_client_click(d, wm, id, x, y);
+            return;
+        }
+        if win.kind == WinKind::Notepad {
+            notepad_client_click(d, wm, x, y);
+            return;
         }
         // Client area: focus only (already raised above).
         compose(d, wm);
@@ -1037,86 +1159,1174 @@ fn grid_newline(wm: &mut WindowManager) -> bool {
 
 fn ensure_text_focused(d: &mut Display, wm: &mut WindowManager) -> Option<Window> {
     let pos = wm.windows.iter().position(|w| w.kind == WinKind::Text)?;
-    let win = wm.windows[pos];
+    let win = wm.windows[pos].clone();
     if wm.focused != Some(win.id) || win.minimized {
         wm.windows[pos].minimized = false;
         wm.focus_window(pos);
         compose(d, wm);
-        Some(wm.windows.iter().find(|w| w.kind == WinKind::Text).copied().unwrap())
+        Some(wm.windows.iter().find(|w| w.kind == WinKind::Text).cloned().unwrap())
     } else {
         Some(win)
     }
 }
 
-pub fn on_key_char(ch: char) {
+fn focused_kind(wm: &WindowManager) -> Option<WinKind> {
+    wm.focused
+        .and_then(|id| wm.windows.iter().find(|w| w.id == id).map(|w| w.kind))
+}
+
+pub fn on_key_char(ch: char, ctrl: bool) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
-        if wm.text_window().is_none() {
-            serial_println!("KEY dropped: no text window open");
+        let kind = focused_kind(wm);
+        if ctrl {
+            if ch == 's' && kind == Some(WinKind::Notepad) {
+                save_notepad(wm);
+                compose(d, wm);
+            } else if ch == 'c' && kind == Some(WinKind::Terminal) {
+                wm.term_cmd.clear();
+                wm.term_caret = 0;
+                if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() {
+                    redraw_term_cmdline(d, wm, &win);
+                    d.present();
+                }
+            }
             return;
         }
-        let _ = ensure_text_focused(d, wm);
-        let was = d.hide_cursor();
-        if ch == ' ' {
-            apply_space(d, wm);
-        } else {
-            apply_char(d, wm, ch);
+        match kind {
+            Some(WinKind::Explorer) => {
+                if wm.explorer_prompt.is_some() {
+                    let was = d.hide_cursor();
+                    wm.prompt_buf.push(ch);
+                    if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Explorer).cloned() {
+                        draw_explorer_prompt_bar(d, wm, &win);
+                    }
+                    d.show_cursor(was);
+                    d.present();
+                }
+            }
+            Some(WinKind::Notepad) => {
+                let was = d.hide_cursor();
+                notepad_insert_char(d, wm, ch);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Terminal) => {
+                let was = d.hide_cursor();
+                term_insert_char(d, wm, ch);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Text) | None => {
+                if wm.text_window().is_none() {
+                    serial_println!("KEY dropped: no text window open");
+                    return;
+                }
+                let _ = ensure_text_focused(d, wm);
+                let was = d.hide_cursor();
+                if ch == ' ' {
+                    apply_space(d, wm);
+                } else {
+                    apply_char(d, wm, ch);
+                }
+                d.show_cursor(was);
+                d.present();
+            }
+            _ => {}
         }
-        d.show_cursor(was);
-        d.present();
     });
 }
 
 pub fn on_key_backspace() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
-        let Some(win) = ensure_text_focused(d, wm) else {
-            serial_println!("KEY dropped: no text window open");
-            return;
-        };
-        let was = d.hide_cursor();
-        let (old_col, old_row) = (wm.text_col, wm.text_row);
-        let moved = if wm.text_col > 0 {
-            wm.text_col -= 1;
-            true
-        } else if wm.text_row > 0 {
-            wm.text_row -= 1;
-            wm.text_col = wm.grid_cols - 1;
-            true
-        } else {
-            false
-        };
-        if moved {
-            let idx = wm.text_row * wm.grid_cols + wm.text_col;
-            if idx < wm.grid.len() {
-                wm.grid[idx] = ' ';
+        match focused_kind(wm) {
+            Some(WinKind::Explorer) => {
+                if wm.explorer_prompt.is_some() {
+                    let was = d.hide_cursor();
+                    wm.prompt_buf.pop();
+                    if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Explorer).cloned() {
+                        draw_explorer_prompt_bar(d, wm, &win);
+                    }
+                    d.show_cursor(was);
+                    d.present();
+                }
             }
-            draw_cell_at(d, wm, &win, old_col, old_row, false);
-            draw_cell_at(d, wm, &win, wm.text_col, wm.text_row, false);
+            Some(WinKind::Notepad) => {
+                let was = d.hide_cursor();
+                notepad_backspace(d, wm);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Terminal) => {
+                let was = d.hide_cursor();
+                term_backspace(d, wm);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Text) | None => {
+                let Some(win) = ensure_text_focused(d, wm) else {
+                    serial_println!("KEY dropped: no text window open");
+                    return;
+                };
+                let was = d.hide_cursor();
+                let (old_col, old_row) = (wm.text_col, wm.text_row);
+                let moved = if wm.text_col > 0 {
+                    wm.text_col -= 1;
+                    true
+                } else if wm.text_row > 0 {
+                    wm.text_row -= 1;
+                    wm.text_col = wm.grid_cols - 1;
+                    true
+                } else {
+                    false
+                };
+                if moved {
+                    let idx = wm.text_row * wm.grid_cols + wm.text_col;
+                    if idx < wm.grid.len() {
+                        wm.grid[idx] = ' ';
+                    }
+                    draw_cell_at(d, wm, &win, old_col, old_row, false);
+                    draw_cell_at(d, wm, &win, wm.text_col, wm.text_row, false);
+                }
+                draw_caret_cell(d, wm, &win);
+                d.show_cursor(was);
+                d.present();
+            }
+            _ => {}
         }
-        draw_caret_cell(d, wm, &win);
-        d.show_cursor(was);
-        d.present();
     });
 }
 
 pub fn on_key_enter() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
-        let Some(win) = ensure_text_focused(d, wm) else {
-            serial_println!("KEY dropped: no text window open");
-            return;
-        };
-        let was = d.hide_cursor();
-        draw_cell_at(d, wm, &win, wm.text_col, wm.text_row, false);
-        let scrolled = grid_newline(wm);
-        if scrolled {
-            draw_text_client(d, wm, &win);
+        match focused_kind(wm) {
+            Some(WinKind::Explorer) => {
+                if wm.explorer_prompt.is_some() {
+                    explorer_prompt_confirm(d, wm);
+                }
+            }
+            Some(WinKind::Notepad) => {
+                let was = d.hide_cursor();
+                notepad_insert_char(d, wm, '\n');
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Terminal) => {
+                term_execute_enter(d, wm);
+            }
+            Some(WinKind::Text) | None => {
+                let Some(win) = ensure_text_focused(d, wm) else {
+                    serial_println!("KEY dropped: no text window open");
+                    return;
+                };
+                let was = d.hide_cursor();
+                draw_cell_at(d, wm, &win, wm.text_col, wm.text_row, false);
+                let scrolled = grid_newline(wm);
+                if scrolled {
+                    draw_text_client(d, wm, &win);
+                }
+                draw_caret_cell(d, wm, &win);
+                d.show_cursor(was);
+                d.present();
+            }
+            _ => {}
         }
-        draw_caret_cell(d, wm, &win);
+    });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+pub fn on_arrow(dir: Arrow) {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        match focused_kind(wm) {
+            Some(WinKind::Text) | None => {
+                let Some(win) = wm.text_window() else { return };
+                if win.minimized {
+                    return;
+                }
+                let was = d.hide_cursor();
+                let (oc, or) = (wm.text_col, wm.text_row);
+                match dir {
+                    Arrow::Left => {
+                        if wm.text_col > 0 {
+                            wm.text_col -= 1;
+                        } else if wm.text_row > 0 {
+                            wm.text_row -= 1;
+                            wm.text_col = wm.grid_cols - 1;
+                        }
+                    }
+                    Arrow::Right => {
+                        if wm.text_col + 1 < wm.grid_cols {
+                            wm.text_col += 1;
+                        } else if wm.text_row + 1 < wm.grid_rows {
+                            wm.text_row += 1;
+                            wm.text_col = 0;
+                        }
+                    }
+                    Arrow::Up => wm.text_row = wm.text_row.saturating_sub(1),
+                    Arrow::Down => {
+                        if wm.text_row + 1 < wm.grid_rows {
+                            wm.text_row += 1;
+                        }
+                    }
+                }
+                draw_cell_at(d, wm, &win, oc, or, false);
+                draw_caret_cell(d, wm, &win);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Notepad) => {
+                let was = d.hide_cursor();
+                notepad_arrow(d, wm, dir);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Terminal) => {
+                let was = d.hide_cursor();
+                match dir {
+                    Arrow::Left => {
+                        if wm.term_caret > 0 {
+                            wm.term_caret -= 1;
+                        }
+                    }
+                    Arrow::Right => {
+                        if wm.term_caret < wm.term_cmd.len() {
+                            wm.term_caret += 1;
+                        }
+                    }
+                    Arrow::Up | Arrow::Down => {
+                        if !wm.term_history.is_empty() {
+                            let len = wm.term_history.len();
+                            let idx = match (dir, wm.term_hist_idx) {
+                                (Arrow::Up, None) => len - 1,
+                                (Arrow::Up, Some(i)) => i.saturating_sub(1),
+                                (Arrow::Down, None) => len - 1,
+                                (Arrow::Down, Some(i)) => i + 1,
+                                _ => 0,
+                            };
+                            if idx >= len {
+                                wm.term_hist_idx = None;
+                                wm.term_cmd.clear();
+                                wm.term_caret = 0;
+                            } else {
+                                wm.term_hist_idx = Some(idx);
+                                wm.term_cmd = wm.term_history[idx].chars().collect();
+                                wm.term_caret = wm.term_cmd.len();
+                            }
+                        }
+                    }
+                }
+                if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() {
+                    redraw_term_cmdline(d, wm, &win);
+                }
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Explorer) => {
+                let n = crate::fs::list(wm.explorer_dir).len();
+                let max_scroll = n.saturating_sub(1);
+                match dir {
+                    Arrow::Up => wm.explorer_scroll = wm.explorer_scroll.saturating_sub(1),
+                    Arrow::Down => {
+                        if wm.explorer_scroll < max_scroll {
+                            wm.explorer_scroll += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                compose(d, wm);
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn on_delete_key() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        match focused_kind(wm) {
+            Some(WinKind::Text) | None => {
+                let Some(win) = wm.text_window() else { return };
+                let (col, row) = (wm.text_col, wm.text_row);
+                let cols = wm.grid_cols;
+                let start = row * cols + col;
+                let row_end = ((row + 1) * cols).min(wm.grid.len());
+                if start + 1 < row_end {
+                    for i in start..row_end - 1 {
+                        wm.grid[i] = wm.grid[i + 1];
+                    }
+                    wm.grid[row_end - 1] = ' ';
+                    let was = d.hide_cursor();
+                    for c in col..cols {
+                        draw_cell_at(d, wm, &win, c, row, false);
+                    }
+                    draw_caret_cell(d, wm, &win);
+                    d.show_cursor(was);
+                    d.present();
+                }
+            }
+            Some(WinKind::Notepad) => {
+                let was = d.hide_cursor();
+                notepad_delete(d, wm);
+                d.show_cursor(was);
+                d.present();
+            }
+            Some(WinKind::Terminal) => {
+                let was = d.hide_cursor();
+                term_delete(d, wm);
+                d.show_cursor(was);
+                d.present();
+            }
+            _ => {}
+        }
+    });
+}
+
+pub fn on_escape() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        if wm.explorer_prompt.is_some() {
+            wm.explorer_prompt = None;
+            wm.prompt_buf.clear();
+            wm.confirm_delete = None;
+            compose(d, wm);
+        } else if wm.start_open {
+            wm.start_open = false;
+            serial_println!("WM start-menu closed (Esc)");
+            compose(d, wm);
+        }
+    });
+}
+
+// ------------------------------------------------------- Milestone 6: files
+
+fn explorer_btn_rect(i: usize, win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 8 + (i as i32) * 112, cy + 32, 104, 28)
+}
+fn explorer_list_top(win: &Window) -> i32 {
+    win.client_rect().1 + 122
+}
+
+fn draw_explorer_prompt_bar(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, _) = win.client_rect();
+    let (bx, by, bw) = (cx + 8, cy + 66, cw - 16);
+    if let Some(kind) = wm.explorer_prompt {
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 26, (40, 48, 70));
+        let label = match kind {
+            PromptKind::NewFolder => "New folder name: ",
+            PromptKind::NewFile => "New file name: ",
+            PromptKind::Rename(_) => "Rename to: ",
+        };
+        let mut s = alloc::string::String::from(label);
+        s.extend(wm.prompt_buf.iter());
+        s.push('_');
+        d.draw_text((bx + 8) as usize, (by + 5) as usize, &s, PAPER, 2);
+    } else if let Some(idx) = wm.confirm_delete {
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 26, (90, 30, 26));
+        let name = crate::fs::entry_name(idx);
+        let msg = alloc::format!("Delete {}? Click Delete again to confirm.", name);
+        let max_chars = ((bw - 16) / 8).max(0) as usize;
+        let shown: String = msg.chars().take(max_chars).collect();
+        d.draw_text((bx + 8) as usize, (by + 9) as usize, &shown, (255, 210, 200), 1);
+    } else {
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 26, CLIENT_BG);
+    }
+}
+
+fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    if !crate::fs::is_mounted() {
+        d.draw_text((cx + 16) as usize, (cy + 16) as usize, "No disk attached (winrus-disk.img)", RED, 2);
+        return;
+    }
+    // Path bar.
+    d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, 26, (30, 36, 54));
+    let path = crate::fs::path_of(wm.explorer_dir);
+    d.draw_text((cx + 10) as usize, (cy + 5) as usize, &path, PAPER, 2);
+    // Buttons.
+    for (i, label) in ["Open", "New Folder", "New File", "Rename", "Delete"].iter().enumerate() {
+        let (bx, by, bw, bh) = explorer_btn_rect(i, win);
+        let armed = i == 4 && wm.confirm_delete.is_some();
+        d.fill_rect(bx as usize, by as usize, bw as usize, bh as usize, if armed { (150, 50, 44) } else { (52, 60, 80) });
+        d.outline_rect(bx as usize, by as usize, bw as usize, bh as usize, (130, 140, 170), 1);
+        d.draw_text((bx + 10) as usize, (by + 10) as usize, label, PAPER, 1);
+    }
+    draw_explorer_prompt_bar(d, wm, win);
+    if !wm.explorer_msg.is_empty() {
+        let max_chars = ((cw - 16) / 8).max(0) as usize;
+        let shown: String = wm.explorer_msg.chars().take(max_chars).collect();
+        d.draw_text((cx + 8) as usize, (cy + 100) as usize, &shown, DIM, 1);
+    }
+    // Entry list.
+    let entries = crate::fs::list(wm.explorer_dir);
+    let top = explorer_list_top(win);
+    if entries.is_empty() {
+        d.draw_text((cx + 16) as usize, top as usize, "(empty folder)", DIM, 2);
+        return;
+    }
+    let visible = (((cy + ch - 8) - top) / 22).max(0) as usize;
+    let start = wm.explorer_scroll.min(entries.len());
+    for (vi, (idx, name, is_dir, size)) in entries.iter().skip(start).take(visible.max(1)).enumerate() {
+        let ry = top + (vi as i32) * 22;
+        if wm.explorer_sel == Some(*idx) {
+            d.blend_rect((cx + 8) as usize, ry as usize, (cw - 16).max(0) as usize, 20, WHITE, 45);
+        }
+        if *is_dir {
+            d.fill_rect((cx + 12) as usize, (ry + 4) as usize, 18, 6, (255, 176, 66));
+            d.fill_rect((cx + 10) as usize, (ry + 8) as usize, 26, 10, (255, 176, 66));
+        } else {
+            d.outline_rect((cx + 12) as usize, (ry + 2) as usize, 16, 18, (120, 255, 190), 1);
+            d.fill_rect((cx + 15) as usize, (ry + 6) as usize, 10, 2, (120, 255, 190));
+            d.fill_rect((cx + 15) as usize, (ry + 11) as usize, 10, 2, (120, 255, 190));
+        }
+        d.draw_text((cx + 44) as usize, (ry + 2) as usize, name, PAPER, 2);
+        if !*is_dir {
+            let sz = alloc::format!("{} B", size);
+            let tw = (sz.len() * 8) as i32;
+            d.draw_text((cx + cw - 12 - tw).max(cx) as usize, (ry + 6) as usize, &sz, DIM, 1);
+        }
+    }
+}
+
+fn open_notepad_file(wm: &mut WindowManager, idx: usize) {
+    let mut buf: Vec<u8> = Vec::new();
+    match crate::fs::read_file(idx, &mut buf) {
+        Ok(()) => {
+            if buf.len() > 65536 {
+                wm.notepad_path = Some(idx);
+                wm.notepad_buf = Vec::new();
+                wm.notepad_caret = 0;
+                wm.notepad_scroll_row = 0;
+                wm.notepad_msg = alloc::string::String::from("File too large to edit (>64KiB)");
+            } else {
+                wm.notepad_path = Some(idx);
+                wm.notepad_buf = buf.iter().map(|&b| b as char).collect();
+                wm.notepad_caret = 0;
+                wm.notepad_scroll_row = 0;
+                wm.notepad_msg = String::new();
+            }
+        }
+        Err(e) => {
+            wm.notepad_msg = alloc::string::String::from(e);
+            return;
+        }
+    }
+    wm.notepad_path_str = crate::fs::path_of(idx);
+    let path_str = wm.notepad_path_str.clone();
+    if let Some(pos) = wm.windows.iter().position(|w| w.kind == WinKind::Notepad) {
+        wm.windows[pos].title = alloc::format!("Notepad - {}", path_str);
+        wm.focus_window(pos);
+    } else {
+        let id = open_or_focus(wm, WinKind::Notepad);
+        if let Some(pos) = wm.find_pos(id) {
+            wm.windows[pos].title = alloc::format!("Notepad - {}", path_str);
+        }
+    }
+    serial_println!("WM notepad open {}", path_str);
+}
+
+fn save_notepad(wm: &mut WindowManager) {
+    let Some(idx) = wm.notepad_path else {
+        wm.notepad_msg = alloc::string::String::from("No file open");
+        return;
+    };
+    if wm.notepad_buf.len() > 65536 {
+        wm.notepad_msg = alloc::string::String::from("Too large to save");
+        return;
+    }
+    let data: Vec<u8> = wm.notepad_buf.iter().map(|&c| c as u8).collect();
+    match crate::fs::write_file(idx, &data) {
+        Ok(()) => {
+            wm.notepad_msg = alloc::format!("Saved {} bytes", data.len());
+        }
+        Err(e) => {
+            wm.notepad_msg = alloc::string::String::from(e);
+        }
+    }
+}
+
+fn notepad_caret_rowcol(wm: &WindowManager) -> (usize, usize) {
+    let mut row = 0;
+    let mut col = 0;
+    for &c in wm.notepad_buf.iter().take(wm.notepad_caret.min(wm.notepad_buf.len())) {
+        if c == '\n' {
+            row += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    (row, col)
+}
+
+fn draw_notepad_text(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    let y0 = cy + 50;
+    d.fill_rect(cx.max(0) as usize, y0.max(0) as usize, cw.max(0) as usize, (ch - 50).max(0) as usize, CLIENT_BG);
+    let maxcols = (((cw - 20).max(16)) / 16) as usize;
+    let visible_rows = (((ch - 50) / 20).max(1)) as usize;
+    let mut row: i32 = 0;
+    let mut col: usize = 0;
+    for &c in wm.notepad_buf.iter() {
+        if c == '\n' {
+            row += 1;
+            col = 0;
+            continue;
+        }
+        let vr = row - wm.notepad_scroll_row as i32;
+        if vr >= 0 && (vr as usize) < visible_rows && col < maxcols {
+            d.draw_cell_px(
+                (cx + 10 + (col as i32) * 16) as usize,
+                (y0 + vr * 20) as usize,
+                c,
+                PAPER,
+                2,
+                None,
+            );
+        }
+        col += 1;
+    }
+    let (crow, ccol) = notepad_caret_rowcol(wm);
+    let vr = crow as i32 - wm.notepad_scroll_row as i32;
+    if vr >= 0 && (vr as usize) < visible_rows && ccol < maxcols {
+        d.fill_rect(
+            (cx + 10 + (ccol as i32) * 16) as usize,
+            (y0 + vr * 20 + 17) as usize,
+            14,
+            2,
+            ACCENT,
+        );
+    }
+}
+
+fn draw_notepad_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
+    let (cx, cy, cw, _) = win.client_rect();
+    d.fill_rect((cx + 8) as usize, (cy + 8) as usize, 80, 26, (52, 60, 80));
+    d.outline_rect((cx + 8) as usize, (cy + 8) as usize, 80, 26, (130, 140, 170), 1);
+    d.draw_text((cx + 24) as usize, (cy + 13) as usize, "Save", PAPER, 2);
+    if !wm.notepad_path_str.is_empty() {
+        d.draw_text((cx + 100) as usize, (cy + 16) as usize, &wm.notepad_path_str, DIM, 1);
+    }
+    if !wm.notepad_msg.is_empty() {
+        let tw = (wm.notepad_msg.len() * 8) as i32;
+        let max_chars = ((cw - 120) / 8).max(0) as usize;
+        let shown: String = wm.notepad_msg.chars().take(max_chars).collect();
+        let _ = tw;
+        d.draw_text((cx + cw - 8 - (shown.len() * 8) as i32).max(cx) as usize, (cy + 16) as usize, &shown, (255, 150, 140), 1);
+    }
+    d.fill_rect((cx + 8) as usize, (cy + 42) as usize, (cw - 16).max(0) as usize, 1, (70, 80, 100));
+    draw_notepad_text(d, wm, win);
+}
+
+fn notepad_ensure_visible(wm: &mut WindowManager, win: &Window) {
+    let (_, _, _, ch) = win.client_rect();
+    let visible = (((ch - 50) / 20).max(1)) as usize;
+    let (crow, _) = notepad_caret_rowcol(wm);
+    if crow < wm.notepad_scroll_row {
+        wm.notepad_scroll_row = crow;
+    } else if crow >= wm.notepad_scroll_row + visible {
+        wm.notepad_scroll_row = crow - visible + 1;
+    }
+}
+
+fn notepad_insert_char(d: &mut Display, wm: &mut WindowManager, ch: char) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Notepad).cloned() else { return };
+    let caret = wm.notepad_caret.min(wm.notepad_buf.len());
+    wm.notepad_buf.insert(caret, ch);
+    wm.notepad_caret = caret + 1;
+    notepad_ensure_visible(wm, &win);
+    draw_notepad_text(d, wm, &win);
+}
+
+fn notepad_backspace(d: &mut Display, wm: &mut WindowManager) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Notepad).cloned() else { return };
+    if wm.notepad_caret == 0 {
+        return;
+    }
+    let caret = wm.notepad_caret.min(wm.notepad_buf.len());
+    wm.notepad_buf.remove(caret - 1);
+    wm.notepad_caret = caret - 1;
+    notepad_ensure_visible(wm, &win);
+    draw_notepad_text(d, wm, &win);
+}
+
+fn notepad_delete(d: &mut Display, wm: &mut WindowManager) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Notepad).cloned() else { return };
+    if wm.notepad_caret < wm.notepad_buf.len() {
+        wm.notepad_buf.remove(wm.notepad_caret);
+        draw_notepad_text(d, wm, &win);
+    }
+}
+
+fn notepad_arrow(d: &mut Display, wm: &mut WindowManager, dir: Arrow) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Notepad).cloned() else { return };
+    let len = wm.notepad_buf.len();
+    let caret = wm.notepad_caret.min(len);
+    let (row, col) = notepad_caret_rowcol(wm);
+    let new_caret = match dir {
+        Arrow::Left => caret.saturating_sub(1),
+        Arrow::Right => (caret + 1).min(len),
+        Arrow::Up | Arrow::Down => {
+            // Find line start of current row, then target row start + col.
+            let mut line_start = caret;
+            while line_start > 0 && wm.notepad_buf[line_start - 1] != '\n' {
+                line_start -= 1;
+            }
+            if dir == Arrow::Up {
+                if row == 0 {
+                    caret
+                } else {
+                    // Previous line: scan back over its newline, then to its start.
+                    let s = line_start - 1; // index of '\n'
+                    let mut start = s;
+                    while start > 0 && wm.notepad_buf[start - 1] != '\n' {
+                        start -= 1;
+                    }
+                    let target_row_len = s - start;
+                    start + col.min(target_row_len)
+                }
+            } else {
+                // Next line start = first index after next '\n' from caret.
+                let mut s = caret;
+                while s < len {
+                    if wm.notepad_buf[s] == '\n' {
+                        s += 1;
+                        break;
+                    }
+                    s += 1;
+                }
+                if s >= len {
+                    caret
+                } else {
+                    let start = s;
+                    let mut end = s;
+                    while end < len && wm.notepad_buf[end] != '\n' {
+                        end += 1;
+                    }
+                    start + col.min(end - start)
+                }
+            }
+        }
+    };
+    wm.notepad_caret = new_caret;
+    notepad_ensure_visible(wm, &win);
+    draw_notepad_text(d, wm, &win);
+}
+
+fn notepad_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Notepad).cloned() else { return };
+    let (cx, cy, _, _) = win.client_rect();
+    if in_rect(x, y, (cx + 8, cy + 8, 80, 26)) {
+        save_notepad(wm);
+    }
+    compose(d, wm);
+}
+
+// ------------------------------------------------------------- terminal grid
+
+fn sync_term_grid(wm: &mut WindowManager, win: &Window) {
+    let (_, _, cw, ch) = win.client_rect();
+    if cw == wm.term_client_w && ch == wm.term_client_h && !wm.term_grid.is_empty() {
+        return;
+    }
+    let cols = (((cw.max(16)) / CELL).max(1)) as usize;
+    let rows = (((ch.max(16)) / CELL).max(1)) as usize;
+    let mut new_grid = alloc::vec![' '; cols * rows];
+    for r in 0..rows.min(wm.term_rows) {
+        for c in 0..cols.min(wm.term_cols) {
+            new_grid[r * cols + c] = wm.term_grid[r * wm.term_cols + c];
+        }
+    }
+    wm.term_grid = new_grid;
+    wm.term_cols = cols;
+    wm.term_rows = rows;
+    wm.term_client_w = cw;
+    wm.term_client_h = ch;
+    wm.term_col = wm.term_col.min(cols - 1);
+    wm.term_row = wm.term_row.min(rows - 1);
+    wm.term_prompt_row = wm.term_prompt_row.min(rows - 1);
+    wm.term_prompt_col = wm.term_prompt_col.min(cols - 1);
+}
+
+fn term_scroll(wm: &mut WindowManager) {
+    let (cols, rows) = (wm.term_cols, wm.term_rows);
+    if rows == 0 || cols == 0 {
+        return;
+    }
+    for r in 1..rows {
+        for c in 0..cols {
+            let v = wm.term_grid[r * cols + c];
+            wm.term_grid[(r - 1) * cols + c] = v;
+        }
+    }
+    for c in 0..cols {
+        wm.term_grid[(rows - 1) * cols + c] = ' ';
+    }
+    wm.term_prompt_row = wm.term_prompt_row.saturating_sub(1);
+}
+
+fn term_newline(wm: &mut WindowManager) {
+    wm.term_col = 0;
+    wm.term_row += 1;
+    if wm.term_row >= wm.term_rows {
+        term_scroll(wm);
+        wm.term_row = wm.term_rows - 1;
+    }
+}
+
+fn term_putc(wm: &mut WindowManager, ch: char) {
+    if ch == '\n' {
+        term_newline(wm);
+        return;
+    }
+    if wm.term_col >= wm.term_cols {
+        term_newline(wm);
+    }
+    let idx = wm.term_row * wm.term_cols + wm.term_col;
+    if idx < wm.term_grid.len() {
+        wm.term_grid[idx] = ch;
+    }
+    wm.term_col += 1;
+    if wm.term_col >= wm.term_cols {
+        term_newline(wm);
+    }
+}
+
+fn term_write_str(wm: &mut WindowManager, s: &str) {
+    for c in s.chars() {
+        term_putc(wm, c);
+    }
+}
+
+fn term_print_line(wm: &mut WindowManager, line: &str) {
+    term_write_str(wm, line);
+    term_newline(wm);
+}
+
+fn term_prompt(wm: &mut WindowManager) {
+    let path = crate::fs::path_of(wm.term_cwd);
+    let prompt = alloc::format!("winrus@pc:{}$ ", path);
+    wm.term_prompt_row = wm.term_row;
+    wm.term_prompt_col = wm.term_col;
+    term_write_str(wm, &prompt);
+    wm.term_prompt_row = wm.term_row.min(wm.term_rows - 1);
+    // prompt_col stays at the column where the prompt started; if the
+    // prompt wrapped, recompute from the linear cursor minus its length.
+    let prompt_len = prompt.chars().count();
+    let total = wm.term_row * wm.term_cols + wm.term_col;
+    let start = total.saturating_sub(prompt_len);
+    wm.term_prompt_row = start / wm.term_cols;
+    wm.term_prompt_col = start % wm.term_cols;
+    wm.term_cmd.clear();
+    wm.term_caret = 0;
+}
+
+fn ensure_term_started(wm: &mut WindowManager) {
+    if wm.term_started {
+        return;
+    }
+    wm.term_started = true;
+    term_print_line(wm, "WinRus terminal - type 'help'");
+    term_prompt(wm);
+}
+
+fn term_caret_pos(wm: &WindowManager) -> (usize, usize) {
+    let total = wm.term_prompt_row * wm.term_cols + wm.term_prompt_col + wm.term_caret;
+    (total / wm.term_cols, total % wm.term_cols)
+}
+
+fn draw_term_caret(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, _, _) = win.client_rect();
+    let (r, c) = term_caret_pos(wm);
+    if r >= wm.term_rows || c >= wm.term_cols {
+        return;
+    }
+    let idx = r * wm.term_cols + c;
+    let ch = if idx < wm.term_grid.len() { wm.term_grid[idx] } else { ' ' };
+    let bg = if wm.caret_visible { (84, 64, 24) } else { TEXT_BG };
+    d.draw_cell_px(
+        (cx as usize) + c * CELL as usize,
+        (cy as usize) + r * CELL as usize,
+        ch,
+        PAPER,
+        2,
+        Some(bg),
+    );
+}
+
+fn draw_term_grid(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, _, _) = win.client_rect();
+    for r in 0..wm.term_rows {
+        for c in 0..wm.term_cols {
+            let ch = wm.term_grid[r * wm.term_cols + c];
+            d.draw_cell_px(
+                (cx as usize) + c * CELL as usize,
+                (cy as usize) + r * CELL as usize,
+                ch,
+                PAPER,
+                2,
+                Some(TEXT_BG),
+            );
+        }
+    }
+    draw_term_caret(d, wm, win);
+}
+
+fn redraw_term_cmdline(d: &mut Display, wm: &mut WindowManager, win: &Window) {
+    // Ensure the prompt+cmdline segment fits in the grid (scroll if a
+    // very long line pushed past the last row).
+    while wm.term_prompt_row + (wm.term_prompt_col + wm.term_cmd.len()) / wm.term_cols >= wm.term_rows {
+        term_scroll(wm);
+    }
+    let (cx, cy, _, _) = win.client_rect();
+    let start_idx = wm.term_prompt_row * wm.term_cols + wm.term_prompt_col;
+    // Redraw from prompt start to end-of-line of the last segment row.
+    let end_total = wm.term_prompt_col + wm.term_cmd.len();
+    let last_row = wm.term_prompt_row + end_total / wm.term_cols;
+    let last_row = last_row.min(wm.term_rows - 1);
+    for r in wm.term_prompt_row..=last_row {
+        for c in 0..wm.term_cols {
+            if r == wm.term_prompt_row && c < wm.term_prompt_col {
+                continue;
+            }
+            let idx = r * wm.term_cols + c;
+            let off = idx.saturating_sub(start_idx);
+            let ch = if off < wm.term_cmd.len() {
+                wm.term_cmd[off]
+            } else if idx < wm.term_grid.len() {
+                wm.term_grid[idx]
+            } else {
+                ' '
+            };
+            // Cells before the prompt keep the prompt text already in
+            // the grid; cells from prompt on show cmdline or cleared.
+            let draw_ch = if idx >= start_idx {
+                ch
+            } else if idx < wm.term_grid.len() {
+                wm.term_grid[idx]
+            } else {
+                ' '
+            };
+            d.draw_cell_px(
+                (cx as usize) + c * CELL as usize,
+                (cy as usize) + r * CELL as usize,
+                draw_ch,
+                PAPER,
+                2,
+                Some(TEXT_BG),
+            );
+        }
+    }
+    draw_term_caret(d, wm, win);
+}
+
+fn term_insert_char(d: &mut Display, wm: &mut WindowManager, ch: char) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
+    let caret = wm.term_caret.min(wm.term_cmd.len());
+    wm.term_cmd.insert(caret, ch);
+    wm.term_caret = caret + 1;
+    redraw_term_cmdline(d, wm, &win);
+}
+
+fn term_backspace(d: &mut Display, wm: &mut WindowManager) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
+    if wm.term_caret == 0 {
+        return;
+    }
+    let caret = wm.term_caret.min(wm.term_cmd.len());
+    wm.term_cmd.remove(caret - 1);
+    wm.term_caret = caret - 1;
+    redraw_term_cmdline(d, wm, &win);
+}
+
+fn term_delete(d: &mut Display, wm: &mut WindowManager) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
+    if wm.term_caret < wm.term_cmd.len() {
+        wm.term_cmd.remove(wm.term_caret);
+        redraw_term_cmdline(d, wm, &win);
+    }
+}
+
+fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
+    let mut parts = cmd.splitn(2, ' ');
+    let name = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+    match name {
+        "" => Vec::new(),
+        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm echo clear reboot shutdown".into()],
+        "ls" => {
+            let target = if arg.is_empty() {
+                wm.term_cwd
+            } else {
+                match crate::fs::resolve(arg, wm.term_cwd) {
+                    Some(i) => i,
+                    None => return alloc::vec![alloc::format!("ls: cannot access '{arg}'")],
+                }
+            };
+            if crate::fs::is_dir(target) {
+                crate::fs::list(target)
+                    .iter()
+                    .map(|(_, n, is_dir, size)| {
+                        if *is_dir {
+                            alloc::format!("{n}/")
+                        } else {
+                            alloc::format!("{n} {size}b")
+                        }
+                    })
+                    .collect()
+            } else {
+                alloc::vec![alloc::format!("{} {}b", crate::fs::entry_name(target), crate::fs::entry_size(target))]
+            }
+        }
+        "cd" => {
+            if arg.is_empty() {
+                wm.term_cwd = 0;
+                Vec::new()
+            } else {
+                match crate::fs::resolve(arg, wm.term_cwd) {
+                    Some(i) if crate::fs::is_dir(i) => {
+                        wm.term_cwd = i;
+                        Vec::new()
+                    }
+                    Some(_) => alloc::vec!["cd: not a directory".into()],
+                    None => alloc::vec![alloc::format!("cd: no such directory: {arg}")],
+                }
+            }
+        }
+        "cat" => {
+            if arg.is_empty() {
+                return alloc::vec!["cat: missing operand".into()];
+            }
+            match crate::fs::resolve(arg, wm.term_cwd) {
+                Some(i) => {
+                    if crate::fs::is_dir(i) {
+                        alloc::vec!["cat: is a directory".into()]
+                    } else {
+                        let mut buf: Vec<u8> = Vec::new();
+                        match crate::fs::read_file(i, &mut buf) {
+                            Ok(()) => {
+                                if buf.len() > 65536 {
+                                    alloc::vec!["cat: file too large".into()]
+                                } else {
+                                    let s = String::from_utf8_lossy(&buf).into_owned();
+                                    let mut lines: Vec<String> = s.lines().map(|l| l.to_string()).collect();
+                                    if lines.is_empty() {
+                                        lines.push(String::new());
+                                    }
+                                    lines
+                                }
+                            }
+                            Err(e) => alloc::vec![alloc::format!("cat: {e}")],
+                        }
+                    }
+                }
+                None => alloc::vec![alloc::format!("cat: no such file: {arg}")],
+            }
+        }
+        "mkdir" => {
+            if arg.is_empty() {
+                alloc::vec!["mkdir: missing operand".into()]
+            } else {
+                match crate::fs::create(wm.term_cwd, arg, true) {
+                    Ok(_) => Vec::new(),
+                    Err(e) => alloc::vec![alloc::format!("mkdir: {e}")],
+                }
+            }
+        }
+        "rm" => match crate::fs::resolve(arg, wm.term_cwd) {
+            Some(i) => match crate::fs::delete(i) {
+                Ok(()) => Vec::new(),
+                Err(e) => alloc::vec![alloc::format!("rm: {e}")],
+            },
+            None => alloc::vec![alloc::format!("rm: no such file: {arg}")],
+        },
+        "echo" => alloc::vec![arg.to_string()],
+        "clear" | "reboot" | "shutdown" => Vec::new(), // handled by caller
+        other => alloc::vec![alloc::format!("unknown command: {other} (try 'help')")],
+    }
+}
+
+fn term_execute_enter(d: &mut Display, wm: &mut WindowManager) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
+    let was = d.hide_cursor();
+    term_newline(wm);
+    let cmd: String = wm.term_cmd.iter().collect();
+    serial_println!("TERM$ {}", cmd);
+    let trimmed = cmd.trim().to_string();
+    if !trimmed.is_empty() {
+        wm.term_history.push(trimmed.clone());
+    }
+    wm.term_hist_idx = None;
+    wm.term_cmd.clear();
+    wm.term_caret = 0;
+    if trimmed == "clear" {
+        for c in wm.term_grid.iter_mut() {
+            *c = ' ';
+        }
+        wm.term_col = 0;
+        wm.term_row = 0;
+    } else if trimmed == "reboot" {
         d.show_cursor(was);
         d.present();
-    });
+        do_restart();
+    } else if trimmed == "shutdown" {
+        d.show_cursor(was);
+        d.present();
+        do_shutdown();
+    } else {
+        let outs = exec_command(wm, &trimmed);
+        for line in &outs {
+            serial_println!("TERM-OUT {}", line);
+            term_print_line(wm, line);
+        }
+    }
+    term_prompt(wm);
+    draw_term_grid(d, wm, &win);
+    d.show_cursor(was);
+    d.present();
+}
+
+// ------------------------------------------------------------ explorer logic
+
+fn explorer_open_selected(d: &mut Display, wm: &mut WindowManager) {
+    let _ = d;
+    let Some(sel) = wm.explorer_sel else {
+        wm.explorer_msg = alloc::string::String::from("Nothing selected");
+        return;
+    };
+    if crate::fs::is_dir(sel) {
+        wm.explorer_dir = sel;
+        wm.explorer_sel = None;
+        wm.explorer_scroll = 0;
+        wm.confirm_delete = None;
+        wm.explorer_msg.clear();
+        let p = crate::fs::path_of(sel);
+        serial_println!("WM explorer cd {p}");
+    } else {
+        open_notepad_file(wm, sel);
+    }
+}
+
+fn explorer_client_click(d: &mut Display, wm: &mut WindowManager, _win_id: u32, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Explorer).cloned() else { return };
+    // Buttons row.
+    for i in 0..5 {
+        if in_rect(x, y, explorer_btn_rect(i, &win)) {
+            match i {
+                0 => explorer_open_selected(d, wm),
+                1 => {
+                    wm.explorer_prompt = Some(PromptKind::NewFolder);
+                    wm.prompt_buf.clear();
+                    wm.confirm_delete = None;
+                }
+                2 => {
+                    wm.explorer_prompt = Some(PromptKind::NewFile);
+                    wm.prompt_buf.clear();
+                    wm.confirm_delete = None;
+                }
+                3 => {
+                    if let Some(sel) = wm.explorer_sel {
+                        wm.explorer_prompt = Some(PromptKind::Rename(sel));
+                        wm.prompt_buf.clear();
+                        wm.confirm_delete = None;
+                    } else {
+                        wm.explorer_msg = alloc::string::String::from("Nothing selected");
+                    }
+                }
+                _ => {
+                    // Delete with confirmation.
+                    if let Some(sel) = wm.explorer_sel {
+                        if wm.confirm_delete == Some(sel) {
+                            match crate::fs::delete(sel) {
+                                Ok(()) => {
+                                    wm.explorer_msg = alloc::format!("Deleted {}", crate::fs::entry_name(sel));
+                                    wm.explorer_sel = None;
+                                }
+                                Err(e) => {
+                                    wm.explorer_msg = alloc::string::String::from(e);
+                                }
+                            }
+                            wm.confirm_delete = None;
+                        } else {
+                            wm.confirm_delete = Some(sel);
+                        }
+                    } else {
+                        wm.explorer_msg = alloc::string::String::from("Nothing selected");
+                    }
+                }
+            }
+            compose(d, wm);
+            return;
+        }
+    }
+    // List rows.
+    let top = explorer_list_top(&win);
+    if y >= top {
+        let vi = ((y - top) / 22).max(0) as usize;
+        let entries = crate::fs::list(wm.explorer_dir);
+        let idx = wm.explorer_scroll + vi;
+        if idx < entries.len() {
+            let (eidx, _name, is_dir, _) = entries[idx].clone();
+            let tick = wm.tick_count;
+            let dbl = wm
+                .last_list_click
+                .map(|(li, lt)| li == eidx && tick <= lt + 1)
+                .unwrap_or(false);
+            wm.last_list_click = Some((eidx, tick));
+            wm.explorer_sel = Some(eidx);
+            wm.confirm_delete = None;
+            if dbl {
+                if is_dir {
+                    wm.explorer_dir = eidx;
+                    wm.explorer_scroll = 0;
+                    wm.explorer_msg.clear();
+                    let p = crate::fs::path_of(eidx);
+                    serial_println!("WM explorer cd {p}");
+                } else {
+                    open_notepad_file(wm, eidx);
+                }
+            }
+        }
+    }
+    compose(d, wm);
+}
+
+fn explorer_prompt_confirm(d: &mut Display, wm: &mut WindowManager) {
+    let Some(kind) = wm.explorer_prompt.take() else { return };
+    let name: String = wm.prompt_buf.iter().collect();
+    wm.prompt_buf.clear();
+    match kind {
+        PromptKind::NewFolder => match crate::fs::create(wm.explorer_dir, &name, true) {
+            Ok(idx) => {
+                wm.explorer_msg = alloc::format!("Created folder {name}");
+                wm.explorer_sel = Some(idx);
+            }
+            Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+        },
+        PromptKind::NewFile => match crate::fs::create(wm.explorer_dir, &name, false) {
+            Ok(idx) => {
+                wm.explorer_msg = alloc::format!("Created {name}");
+                open_notepad_file(wm, idx);
+            }
+            Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+        },
+        PromptKind::Rename(idx) => match crate::fs::rename(idx, &name) {
+            Ok(()) => wm.explorer_msg = alloc::format!("Renamed to {name}"),
+            Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+        },
+    }
+    compose(d, wm);
+    let _ = d;
 }
 
 /// Once-per-second RTC tick: blink the text caret, redraw taskbar clock
@@ -1125,14 +2335,18 @@ pub fn tick_second() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
         let was = d.hide_cursor();
+        wm.tick_count = wm.tick_count.wrapping_add(1);
         wm.caret_visible = !wm.caret_visible;
         if let Some(win) = wm.text_window() {
             if !win.minimized {
                 draw_caret_cell(d, wm, &win);
             }
         }
+        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal && !w.minimized).cloned() {
+            redraw_term_cmdline(d, wm, &win);
+        }
         draw_taskbar_clock(d);
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).copied() {
+        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {
             let (cx, cy, cw, ch) = win.client_rect();
             d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
             draw_clock_content(d, &win);

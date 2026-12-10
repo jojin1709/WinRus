@@ -8,6 +8,8 @@
 use crate::{serial_println, wm};
 
 static mut SHIFT: bool = false;
+static mut CAPS: bool = false;
+static mut CTRL: bool = false;
 static mut EXTENDED: bool = false;
 static mut BREAK_NEXT: bool = false;
 
@@ -18,7 +20,7 @@ enum KeyAction {
     None,
 }
 
-fn map_make(code: u8, shift: bool) -> KeyAction {
+fn map_make(code: u8, shift: bool, caps: bool) -> KeyAction {
     let c = match code {
         // Digit row + minus/backslash codes verified against QEMU's
         // set2->set1 translate_table (hw/input/ps2.c): e.g. set2 0x4E is
@@ -56,7 +58,7 @@ fn map_make(code: u8, shift: bool) -> KeyAction {
         0x29 => ' ',
         _ => return KeyAction::None,
     };
-    if shift && c.is_ascii_lowercase() {
+    if (shift ^ caps) && c.is_ascii_lowercase() {
         KeyAction::Char(c.to_ascii_uppercase())
     } else {
         KeyAction::Char(c)
@@ -79,17 +81,51 @@ pub fn on_scancode(code: u8) {
         *core::ptr::addr_of_mut!(BREAK_NEXT) = false;
     }
     if extended {
-        serial_println!("KEY extended code 0x{code:02X} (ignored in Milestone 2)");
+        if code == 0x14 {
+            // Extended (right) Ctrl make/break.
+            unsafe { *core::ptr::addr_of_mut!(CTRL) = !is_break };
+            return;
+        }
+        if !is_break {
+            match code {
+                0x75 => { serial_println!("KEY ARROW UP"); wm::on_arrow(crate::wm::Arrow::Up); }
+                0x72 => { serial_println!("KEY ARROW DOWN"); wm::on_arrow(crate::wm::Arrow::Down); }
+                0x6B => { serial_println!("KEY ARROW LEFT"); wm::on_arrow(crate::wm::Arrow::Left); }
+                0x74 => { serial_println!("KEY ARROW RIGHT"); wm::on_arrow(crate::wm::Arrow::Right); }
+                0x71 => { serial_println!("KEY DELETE"); wm::on_delete_key(); }
+                _ => { serial_println!("KEY extended code 0x{code:02X} (ignored)"); }
+            }
+        }
         return;
     }
     if is_break {
         if code == 0x12 || code == 0x59 {
             unsafe { *core::ptr::addr_of_mut!(SHIFT) = false };
         }
+        if code == 0x14 {
+            unsafe { *core::ptr::addr_of_mut!(CTRL) = false };
+        }
         return;
     }
     if code == 0x12 || code == 0x59 {
         unsafe { *core::ptr::addr_of_mut!(SHIFT) = true };
+        return;
+    }
+    if code == 0x14 {
+        unsafe { *core::ptr::addr_of_mut!(CTRL) = true };
+        return;
+    }
+    if code == 0x58 {
+        let caps = unsafe { *core::ptr::addr_of!(CAPS) };
+        let caps = !caps;
+        unsafe { *core::ptr::addr_of_mut!(CAPS) = caps };
+        crate::ps2::set_leds(caps);
+        serial_println!("KEY CAPS {}", if caps { "on" } else { "off" });
+        return;
+    }
+    if code == 0x76 {
+        serial_println!("KEY ESC");
+        wm::on_escape();
         return;
     }
     // Deliberate fault triggers for the exception-handler proof (F10/F11).
@@ -102,10 +138,12 @@ pub fn on_scancode(code: u8) {
         crate::interrupts::trigger_stack_overflow_test();
     }
     let shift = unsafe { *core::ptr::addr_of!(SHIFT) };
-    match map_make(code, shift) {
+    let caps = unsafe { *core::ptr::addr_of!(CAPS) };
+    let ctrl = unsafe { *core::ptr::addr_of!(CTRL) };
+    match map_make(code, shift, caps) {
         KeyAction::Char(ch) => {
             serial_println!("KEY '{ch}' (set2 make 0x{code:02X})");
-            wm::on_key_char(ch);
+            wm::on_key_char(ch, ctrl);
         }
         KeyAction::Backspace => {
             serial_println!("KEY BACKSPACE (set2 make 0x{code:02X})");

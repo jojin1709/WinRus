@@ -65,7 +65,7 @@ with `winget download` into `tools\winget-download\` and silent-installed
 3. **Memory management** — ✅ done (see below)
 4. **Framebuffer graphics** — ✅ done (see below)
 5. **Window manager, taskbar, start menu** — ✅ done (see below)
-6. Filesystem, file explorer, notepad, terminal — not started
+6. **Filesystem, file explorer, notepad, terminal** — ✅ done (see below)
 
 ## Milestone 1: proof
 
@@ -231,6 +231,40 @@ serial log), Shut Down (QEMU process exits). No new crates in M5.
 Known limits (plainly): desktop icons open on single click; no
 double-click-to-maximize; right-click has no menu (by design, nothing
 dead is shown); display lists are scanned linearly (fine at this scale).
+
+## Milestone 6: proof
+
+```bat
+cargo run            :: interactive window (disk attached; files persist)
+cargo run -- test6   :: persistence proof: mkdir, explorer+notepad save,
+                     :: Restart, cat after reboot, Shutdown, host-side image check
+```
+
+Storage: `winrus-disk.img` (16 MiB, in this folder, gitignored) attached
+as the primary IDE slave; the boot image stays primary master. The
+runner creates the image only if missing (zero-filled) and never
+truncates it; `cargo build` never touches it — files survive rebuilds,
+Restart and Shut down. Hand-written ATA PIO driver (`ata.rs`) +
+WinRusFS (`fs.rs`): superblock, 128-entry directory table (root `/`),
+contiguous file extents, first-fit allocation, cached dir table written
+back on every change (with ATA flush). No new crates in M6.
+
+Apps (all share the same filesystem): **Files** explorer (path bar,
+Open/New Folder/New File/Rename/Delete with click-Delete-twice-to-
+confirm, double-click folders/files, arrow-key scrolling), **Notepad**
+(open/edit/save with Save button or Ctrl+S, caret + arrow/history-free
+line navigation), **Terminal** (`help ls cd cat mkdir rm echo clear
+reboot shutdown`, prompt shows cwd, command history with ↑/↓).
+Keyboard is focus-routed (Text grid / Explorer prompt / Notepad /
+Terminal); Shift, Caps Lock (with real LED packets), Ctrl combos and
+arrow/Delete/Esc keys all handled. Verified by `test6` 15/15 steps:
+`mkdir docs`, explorer creates `/note.txt`, Notepad saves
+`survives reboot`, Restart, `cat` after reboot still reads it, Shutdown
+exits QEMU, and the host confirms `note.txt` + content inside
+`winrus-disk.img`. Limits (plainly): names ≤23 chars, Notepad edits
+files ≤64 KiB (larger files are refused with a message, `cat` streams
+up to 64 KiB), contiguous extents (heavy delete fragmentation can
+report "disk full" earlier than raw capacity).
 
 ## Layout
 

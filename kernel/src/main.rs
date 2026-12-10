@@ -16,7 +16,9 @@
 
 extern crate alloc;
 
+mod ata;
 mod display;
+mod fs;
 mod gdt;
 mod interrupts;
 mod keyboard;
@@ -48,7 +50,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
     serial_println!("WinRus");
-    serial_println!("Milestone 5: window manager, taskbar, start menu");
+    serial_println!("Milestone 6: filesystem, explorer, notepad, terminal");
 
     let Some(framebuffer) = boot_info.framebuffer.take() else {
         serial_println!("ERROR: BootInfo contains no framebuffer - halting (not faking success)");
@@ -90,6 +92,8 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
             halt_forever();
         }
     }
+
+    fs::init();
 
     // Display (Milestone 4): the back buffer is heap-allocated, so this
     // comes after heap init. Wallpaper + welcome text draw into the back
