@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["kernel"]
+
+[package]
+name = "winrus"
+version = "0.1.0"
+edition = "2021"
+description = "WinRus OS - host tool that builds bootable disk images and runs them in QEMU. (Kernel lives in kernel/.)"
+build = "build.rs"
+
+[build-dependencies]
+kernel = { path = "kernel", artifact = "bin", target = "x86_64-unknown-none" }
+bootloader = "0.11.17"
+
+[profile.release]
+panic = "abort"

@@ -1,0 +1,8 @@
+[package]
+name = "kernel"
+version = "0.1.0"
+edition = "2021"
+description = "WinRus kernel (Milestone 1: boot and print WinRus)."
+
+[dependencies]
+bootloader_api = "0.11.17"

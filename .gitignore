@@ -1,0 +1,9 @@
+# Build artifacts and local tools - never commit
+/target/
+/tools/
+
+# Proof / run artifacts
+proof.ppm
+proof2.ppm
+winrus-serial.log
+*.log
