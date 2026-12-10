@@ -5,7 +5,7 @@
 //! Only make (press) events echo to the screen; held-key auto-repeat
 //! arrives as repeated make codes from the device.
 
-use crate::{console, serial_println};
+use crate::{display, serial_println};
 
 static mut SHIFT: bool = false;
 static mut EXTENDED: bool = false;
@@ -105,18 +105,19 @@ pub fn on_scancode(code: u8) {
     match map_make(code, shift) {
         KeyAction::Char(ch) => {
             serial_println!("KEY '{ch}' (set2 make 0x{code:02X})");
-            console::with_console(|con| con.write_char(ch));
+            display::with_display(|d| d.write_char(ch));
         }
         KeyAction::Backspace => {
             serial_println!("KEY BACKSPACE (set2 make 0x{code:02X})");
-            console::with_console(|con| con.backspace());
+            display::with_display(|d| d.backspace());
         }
         KeyAction::Enter => {
             serial_println!("KEY ENTER (set2 make 0x{code:02X})");
-            console::with_console(|con| con.write_char('\n'));
+            display::with_display(|d| d.write_char('\n'));
         }
         KeyAction::None => {
             serial_println!("KEY UNMAPPED make=0x{code:02X}");
         }
     }
+    display::present();
 }

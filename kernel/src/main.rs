@@ -1,12 +1,14 @@
 //! WinRus kernel.
 //!
-//! Milestone 1 (kept working): boots via the `bootloader` crate and prints
-//! "WinRus" into the BootInfo framebuffer.
-//! Milestone 2 (this file): GDT/TSS + full IDT (double-fault on a dedicated
-//! IST stack, all exceptions report and halt — no silent reboots), remapped
-//! PIC, PS/2 keyboard typed echo with backspace/enter, PS/2 mouse cursor
-//! with left/right click detection. Memory management owned by the kernel,
-//! windows and a filesystem are the later milestones and are not started.
+//! Milestones, all kept working and regression-tested each step:
+//! 1. Boot via the `bootloader` crate, print "WinRus" into the framebuffer.
+//! 2. GDT/TSS + full IDT (double-fault on IST, exceptions report + halt),
+//!    remapped PIC, PS/2 keyboard echo, PS/2 mouse cursor + clicks.
+//! 3. Frame allocator from BootInfo + paged kernel heap (Box/Vec/String).
+//! 4. Double-buffered framebuffer graphics: dirty-rect presents only,
+//!    rectangles/gradients/lines/images/transparent text, smooth cursor,
+//!    original procedural wallpaper + theme (see display.rs).
+//! Windows and a filesystem are later milestones and are not started.
 
 #![no_std]
 #![no_main]
@@ -14,7 +16,7 @@
 
 extern crate alloc;
 
-mod console;
+mod display;
 mod gdt;
 mod interrupts;
 mod keyboard;
@@ -44,25 +46,15 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
     serial_println!("WinRus");
-    serial_println!("Milestone 3: memory management (frame allocator + heap)");
+    serial_println!("Milestone 4: framebuffer graphics (double-buffered)");
 
-    // Framebuffer console first, so even early failures can be displayed.
     let Some(framebuffer) = boot_info.framebuffer.take() else {
         serial_println!("ERROR: BootInfo contains no framebuffer - halting (not faking success)");
         halt_forever();
     };
     let fb_info = framebuffer.info();
     let fb_buffer = framebuffer.into_buffer();
-    console::init(fb_buffer, fb_info);
-    console::with_console(|con| {
-        let (w, h) = con.dimensions();
-        con.clear_screen();
-        con.write_str("WinRus\n");
-        con.write_str("Milestone 3: memory management\n");
-        con.write_str("Type here. Backspace + Enter work. Move mouse, watch clicks below.\n");
-        serial_println!("console: framebuffer {w}x{h}, text ready");
-        con.mouse_draw();
-    });
+    serial_println!("framebuffer: {}x{} (display init after heap)", fb_info.width, fb_info.height);
 
     // Load GDT/IDT *before* memory init so any early fault is reported
     // by our handlers instead of silently triple-faulting.
@@ -76,28 +68,41 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Some(offset) => {
             match memory::init_heap(offset) {
                 Ok(()) => {
-                    serial_println!("heap ready: 1 MiB at 0xFFFF900000000000");
-                    if memory::run_memory_tests() {
-                        console::status("HEAP OK: alloc/free/reuse tests pass", console::GREEN);
-                    } else {
+                    serial_println!(
+                        "heap ready: {} MiB at 0xFFFF900000000000",
+                        memory::HEAP_PAGES * 4 / 1024
+                    );
+                    if !memory::run_memory_tests() {
                         serial_println!("ERROR: heap self-tests FAILED - halting");
-                        console::banner("HEAP TESTS FAILED");
                         halt_forever();
                     }
                 }
                 Err(e) => {
                     serial_println!("ERROR: heap init failed: {e} - halting");
-                    console::banner("HEAP INIT FAILED");
                     halt_forever();
                 }
             }
         }
         None => {
             serial_println!("ERROR: BootInfo has no physical_memory_offset (bootloader config) - halting");
-            console::banner("NO PHYS MEM OFFSET");
             halt_forever();
         }
     }
+
+    // Display (Milestone 4): the back buffer is heap-allocated, so this
+    // comes after heap init. Wallpaper + welcome text draw into the back
+    // buffer, then one full present puts the scene on screen.
+    display::init(fb_buffer, fb_info);
+    display::with_display(|d| {
+        d.clear_screen();
+        d.draw_wallpaper_scene();
+        d.write_str("WinRus\n");
+        d.write_str("Milestone 4: framebuffer graphics\n");
+        d.write_str("Type here. Backspace + Enter work. Move mouse, watch clicks below.\n");
+        d.mouse_draw();
+        d.present();
+    });
+    display::status("HEAP OK: alloc/free/reuse tests pass", display::GREEN);
 
     interrupts::pic::remap_all_masked();
     ps2::init();
@@ -110,7 +115,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         "PIC masks: master=0x{master_mask:02X} slave=0x{slave_mask:02X} (expect master 0xF9 = IRQ1+cascade on, slave 0xEF = IRQ12 on)"
     );
     serial_println!("READY: interrupts on (IRQ1 keyboard, IRQ12 mouse). Type / move mouse / click!");
-    console::status("READY: type, move mouse, click", console::GREEN);
+    display::status("READY: type, move mouse, click", display::GREEN);
 
     loop {
         x86_64::instructions::hlt();
@@ -130,6 +135,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
     serial_println!("PANIC: {info}");
-    console::banner("PANIC - see serial log");
+    display::banner("PANIC - see serial log");
     halt_forever()
 }

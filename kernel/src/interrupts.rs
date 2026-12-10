@@ -10,7 +10,7 @@ use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
 
 use crate::gdt::DOUBLE_FAULT_IST_INDEX;
-use crate::{console, keyboard, mouse, ps2, serial_println};
+use crate::{display, keyboard, mouse, ps2, serial_println};
 
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
@@ -21,7 +21,7 @@ fn report(name: &str, frame: InterruptStackFrame, code: Option<u64>) -> ! {
         frame.instruction_pointer.as_u64(),
         frame.stack_pointer.as_u64()
     );
-    console::banner(name);
+    display::banner(name);
     loop {
         x86_64::instructions::hlt();
     }
@@ -82,7 +82,7 @@ extern "x86-interrupt" fn page_fault_handler(
         frame.instruction_pointer.as_u64(),
         frame.stack_pointer.as_u64()
     );
-    console::banner("PAGE FAULT");
+    display::banner("PAGE FAULT");
     loop {
         x86_64::instructions::hlt();
     }

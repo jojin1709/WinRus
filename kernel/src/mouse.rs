@@ -3,7 +3,7 @@
 //! up so screen dy is negated). Moves the framebuffer cursor and logs
 //! movement + button transitions to serial and the status line.
 
-use crate::{console, serial_println};
+use crate::{display, serial_println};
 
 static mut PACKET: [u8; 3] = [0; 3];
 static mut PACKET_LEN: usize = 0;
@@ -19,7 +19,7 @@ fn handle_packet(b0: u8, b1: u8, b2: u8) {
     unsafe { *core::ptr::addr_of_mut!(BUTTONS) = buttons };
 
     if dx != 0 || dy != 0 {
-        let (x, y) = console::with_console(|con| con.mouse_move_rel(dx, dy))
+        let (x, y) = display::with_display(|d| d.mouse_move_rel(dx, dy))
             .unwrap_or((0, 0));
         serial_println!("MOUSE dx={dx} dy={dy} buttons=0b{buttons:03b} cursor=({x},{y})");
     }
@@ -35,10 +35,10 @@ fn handle_packet(b0: u8, b1: u8, b2: u8) {
             let was = prev & bit != 0;
             if now && !was {
                 serial_println!("MOUSE CLICK {long} press");
-                console::banner(press_text);
+                display::banner(press_text);
             } else if !now && was {
                 serial_println!("MOUSE CLICK {long} release");
-                console::banner(release_text);
+                display::banner(release_text);
             }
         }
     }
@@ -58,5 +58,6 @@ pub fn on_byte(byte: u8) {
         let p = unsafe { *core::ptr::addr_of!(PACKET) };
         unsafe { *core::ptr::addr_of_mut!(PACKET_LEN) = 0 };
         handle_packet(p[0], p[1], p[2]);
+        display::present();
     }
 }

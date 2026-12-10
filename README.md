@@ -63,7 +63,7 @@ with `winget download` into `tools\winget-download\` and silent-installed
 1. **Boot and print "WinRus"** — ✅ done (see below)
 2. **Interrupts, keyboard, mouse** — ✅ done (see below)
 3. **Memory management** — ✅ done (see below)
-4. Framebuffer graphics — not started
+4. **Framebuffer graphics** — ✅ done (see below)
 5. Window manager, taskbar, start menu — not started
 6. Filesystem, file explorer, notepad, terminal — not started
 
@@ -172,6 +172,30 @@ Note: kernel stack is 256 KiB and the allocator struct is built in-place
 in its static (a by-value 66 KiB struct on an 80 KiB stack triple-faulted
 silently in the first M3 attempt — caught by the reboot loop in serial
 log, fixed, and GDT/IDT now load before memory init).
+
+## Milestone 4: proof
+
+```bat
+cargo run              :: interactive window: wallpaper scene + typing + smooth cursor
+cargo run -- screenshot :: clean wallpaper screendump -> proof.ppm
+cargo run -- test2     :: full regression (heap tests at boot, keys, mouse, clicks)
+```
+
+`kernel/src/display.rs` owns the double buffer: everything draws into a
+heap back buffer (2,764,800 bytes for 1280×720×3), and `present()` copies
+only the dirty rectangle to the real framebuffer — no flicker, only
+changed rows are copied. Primitives: filled/outlined rectangles,
+vertical/horizontal gradients, Bresenham lines, discs, alpha-blended
+pixels, font8x8 text with transparent background, palette sprites with
+`.` transparent. The text console and mouse cursor draw into the same
+back buffer; the cursor uses 8.8 fixed-point sub-pixel accumulation and
+save/restore, so it never damages what is underneath. Scene: original
+procedural wallpaper (gradient sky, stars, glowing sun, three mountain
+ridges) plus a demo panel (gradient, nested rectangles, gradient swatch,
+zigzag lines, rocket sprite, transparent-background labels) in an
+original indigo/teal/amber theme — no Microsoft assets. Verified by
+screendump pixel checks (exact theme colors, 930 distinct sampled
+colors) and the full M2/M3 regression suites above.
 
 ## Layout
 
