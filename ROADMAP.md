@@ -1,0 +1,206 @@
+# WinRus Roadmap
+
+WinRus is a hobby x86_64 operating system in Rust, tested only in QEMU.
+Stages 1–6 are complete and merged. Each stage below is developed on
+its own branch (`stage<N>-<name>`), merged and pushed only after it is
+accepted. Completed milestones are listed first for reference.
+
+## Completed
+
+- [x] 1. Boot and print "WinRus" in the framebuffer.
+- [x] 2. Interrupts (full IDT + IST double-fault stack, remapped PIC),
+      PS/2 keyboard and mouse.
+- [x] 3. Memory management: frame allocator from the BootInfo map,
+      paging, kernel heap (`Box`/`Vec`/`String` work).
+- [x] 4. Framebuffer graphics: double buffering with dirty-rectangle
+      presents, rectangles/gradients/lines/images/transparent text,
+      original procedural wallpaper.
+- [x] 5. Window manager, glass taskbar with hardware clock, start menu
+      with working Restart/Shut Down.
+- [x] 6. Persistent filesystem (WinRusFS on a separate virtual disk),
+      file explorer, notepad and terminal sharing the same files.
+
+## Stage 7 — Smooth fonts, higher resolution, glass blur, rounded windows
+
+- [ ] Add a smooth (TrueType) font via a Rust rasterizer crate
+      (announced with licence before adding); keep a monospace face
+      for Text/Terminal grids.
+- [ ] Request a higher framebuffer resolution (1920x1080) from the
+      bootloader, with graceful fallback if the firmware mode is
+      unavailable; enlarge the heap to hold two full back buffers.
+- [ ] Glass blur: precomputed blurred wallpaper used under translucent
+      title bars, taskbar and start menu.
+- [ ] Rounded window corners (frame, title bar and client area) with
+      correct hit-testing behaviour preserved.
+- [ ] Hover effects: title-bar buttons, taskbar buttons and start-menu
+      items highlight on hover, redrawn only where changed.
+- [ ] Better icons: desktop, taskbar, explorer and app icons redrawn
+      with the graphics primitives (original artwork only).
+- [ ] Host test harness resolves click coordinates from the actual
+      framebuffer size reported at boot (no hard-coded 1280x720).
+- [ ] Regression: test2/test5/test6/testexc/testfix/testwrap still pass;
+      new screenshot proof of resolution, blur, rounding and hover.
+
+## Stage 8 — Two-column Start menu, search, tray, calendar, Show desktop
+
+- [ ] Two-column start menu: pinned/launch entries on the left,
+      places/system entries on the right.
+- [ ] Search box that filters the launch entries as you type
+      (keyboard focus moves to the box while the menu is open).
+- [ ] Pinned apps section (opens Text, Terminal, Files, About, Clock
+      windows — every entry functional).
+- [ ] System tray area in the taskbar (clock, status icons that
+      reflect real state only).
+- [ ] Calendar popup from the tray/clock showing the current month
+      (from the hardware clock, IST) with today highlighted.
+- [ ] "Show desktop" button at the taskbar edge: minimizes all windows;
+      clicking again restores them.
+- [ ] Regression + screenshot proof at the new resolution.
+
+## Stage 9 — Desktop interactions: right-click, double-click, drag icons, snapping, Alt+Tab
+
+- [ ] Desktop right-click menu with only working entries (open Files,
+      open Terminal, change wallpaper colour theme, About).
+- [ ] Double-click desktop icons to open; single-click selects.
+- [ ] Drag desktop icons to rearrange (positions persist for the
+      session; persistence to disk only if implemented honestly).
+- [ ] Window snapping: drag to left/right edge halves, top edge or
+      corner maximizes; unsnap restores the previous rect.
+- [ ] Alt+Tab switcher: hold Alt, Tab cycles windows, release selects;
+      also a clickable taskbar-thumbnail style strip if practical.
+- [ ] Regression + interaction proof (screendumps of snap/menu).
+
+## Stage 10 — Explorer upgrades and Recycle Bin
+
+- [ ] Explorer sidebar (Home/root, folders in current path, storage
+      summary) with working navigation.
+- [ ] Icon view in addition to details list (toggle button that works).
+- [ ] Copy/paste files and folders (clipboard in memory; paste creates
+      real copies on disk), cut maybe.
+- [ ] Multi-select (Ctrl/Shift click) for open/delete/copy groups.
+- [ ] Recycle Bin: delete moves entries to `/.recycle` with original
+      path recorded; Restore and Empty-bin actions that really work.
+- [ ] Regression + proof (create/copy/delete/restore across reboot).
+
+## Stage 11 — Control Panel, wallpapers/themes, Task Manager
+
+- [ ] Control Panel window with working sections only: Date & Time
+      (from RTC, IST display), Display (resolution info + wallpaper
+      selection among built-in procedural variants), System (memory/
+      frame stats, uptime tick count).
+- [ ] Wallpaper/theme switching stored on disk so it survives reboot
+      (theme colours + wallpaper variant selection).
+- [ ] Task Manager window: live list of open windows with focus/
+      minimize/close actions per row, memory stats from the allocator.
+- [ ] Regression + proof (theme change survives reboot).
+
+## Stage 12 — Calculator, Paint, image viewer, Minesweeper, login screen
+
+- [ ] Calculator: working arithmetic (+ - * /, digits, clear, equals),
+      keyboard input included.
+- [ ] Paint: freehand drawing on a canvas (mouse), colour palette,
+      clear; save/export the canvas as a file on disk in a defined
+      simple format that the image viewer can open.
+- [ ] Image viewer: opens image files saved by Paint (and any future
+      image files), fitted to the window.
+- [ ] Minesweeper: playable game (left reveal, right-click flag,
+      win/lose states, restart button).
+- [ ] Login screen at boot: user name + password checked against a
+      salted hash (e.g. SHA-256 based KDF implemented in-kernel,
+      stored on disk) — no password stored in plain text; wrong
+      password is rejected; a recovery path is documented.
+- [ ] Regression + proof (login gate, calculator result, paint save).
+
+## Stage 13 — User mode, syscalls, separate address spaces, scheduler
+
+- [ ] Ring 3 entry for user code (user stack, TSS RSP0 on interrupts).
+- [ ] System-call gate (int 0x80 or syscall/sysret) with a small,
+      documented ABI: write, read file, open/close, exit, yield.
+- [ ] Separate address spaces per process: own page tables built from
+      the frame allocator, user mappings isolated from kernel mappings.
+- [ ] ELF loader for user programs placed on disk (produced by the
+      Rust toolchain for `x86_64-unknown-none` style binaries).
+- [ ] Preemptive scheduler: timer-driven (PIT or RTC periodic)
+      round-robin between processes, keyboard focus follows the
+      foreground process/window.
+- [ ] Kernel windows host user programs; a crashed user program is
+      reported and terminated without taking the OS down.
+- [ ] Regression + proof (two user programs interleaving output).
+
+## Stage 14 — Load and run own Rust apps from disk
+
+- [ ] A small SDK/example apps built to the Stage 13 ABI, stored as
+      files on the WinRusFS disk.
+- [ ] Launcher: start an app by path from the Terminal and from Files
+      (double-click), with exit status reported back.
+- [ ] App lifecycle in the window manager: each running app gets a
+      window/taskbar button; closing the window terminates the app.
+- [ ] Documentation of the ABI so new apps can be written against it.
+- [ ] Regression + proof (run an app after reboot, from disk).
+
+## Stage 15 — Better filesystem and SATA
+
+- [ ] AHCI/SATA driver (PCI enumeration, port reset, IDENTIFY, DMA
+      or PIO transfers) so WinRus can use SATA disks in QEMU
+      (`-device ahci` + drive) in addition to IDE.
+- [ ] Filesystem v2: fragmented extents (extent list per file),
+      larger capacities, timestamps from the RTC stored per entry,
+      free-space accounting shown in Explorer/About.
+- [ ] `fsck`-style consistency check at boot (report only, no silent
+      repair that hides corruption).
+- [ ] Migration path from WinRusFS v1 disks (or a clear format prompt).
+- [ ] Regression + proof on both IDE and SATA-backed disks in QEMU.
+
+## Stage 16 — Networking and a simple text web browser
+
+- [ ] NIC driver for a QEMU-emulated NIC (e.g. e1000 or virtio-net):
+      link up, MAC configuration, frame send/receive.
+- [ ] Minimal network stack: ARP, IPv4, ICMP echo, UDP, TCP client.
+- [ ] DHCP client to obtain an address in QEMU's user-mode network.
+- [ ] Text web browser app: fetch `http://` pages (no TLS initially,
+      say so plainly), render stripped text with links, follow links
+      with keyboard/mouse.
+- [ ] Ping/echo diagnostics in the Terminal.
+- [ ] Regression + proof (browser renders a page served locally/QEMU
+      user-net host).
+
+## Stage 17 — Sound
+
+- [ ] Sound device driver for a QEMU-emulated device (AC'97 or
+      Intel HD Audio), PCM output via DMA/PIO as the device requires.
+- [ ] Simple beep/square-wave and WAV-file playback from disk through
+      a Sound app or terminal command.
+- [ ] Volume control that actually changes output level.
+- [ ] Regression + proof (audible in QEMU; documented as not
+      measurable from screendumps — serial/device logs as evidence).
+
+## Stage 18 — USB, UEFI, installer, real hardware
+
+- [ ] USB host controller support (xHCI preferred) with HID keyboard/
+      mouse devices in QEMU (`-device qemu-xhci` + usb-kbd/tablet).
+- [ ] UEFI boot path tested with OVMF in QEMU (the image is already
+      built; make it actually boot and pass the same test modes).
+- [ ] Installer: a bootable image that can copy WinRus to a target
+      disk in QEMU (and, only with explicit user confirmation, on
+      real hardware).
+- [ ] A short real-hardware checklist based on what was actually
+      tried (expected first targets: x86_64 PCs with BIOS/UEFI,
+      IDE/SATA storage), with failures reported honestly.
+- [ ] Release checklist: clean-clone build test, screenshots, and
+      the existing 6-stage + new-stage regression suites green.
+
+## Ground rules for every stage
+
+- Rust only; inline assembly only where the CPU requires it.
+- No Microsoft code, icons, wallpapers, sounds or logos — original
+  assets only, in a Windows 7-inspired style.
+- One stage at a time on its own branch. Merge and push only after
+  the stage is accepted. Update this file and `README.md` per stage.
+- Announce any new crate or font (with its licence) before adding it.
+- Never fake a feature or show a button that does nothing; say
+  plainly what could not be done.
+- Keep all previous test modes passing; add tests for new features.
+- Test only in QEMU; never write to real disks or USB drives without
+  asking first.
+- After each stage: show screenshots and proof, leave the QEMU
+  window open, then wait.
