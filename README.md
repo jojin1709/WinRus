@@ -1,233 +1,174 @@
-# WinRus
+<p align="center"><img src="assets/branding/winrus-icon.png" width="128" alt="WinRus icon"></p>
+<h1 align="center">WinRus</h1>
+<p align="center"><strong>A hobby x86_64 operating system in Rust</strong><br>A glassy desktop, window manager and persistent filesystem — booting in QEMU.</p>
+<p align="center">Developer: JOJIN JOHN (<a href="https://github.com/jojin1709">github.com/jojin1709</a>)</p>
+<p align="center"><img src="assets/branding/milestone-badge.svg" alt="Milestone 6 complete"> <img src="assets/branding/platform-badge.svg" alt="Windows x64, QEMU tested"> <img src="assets/branding/stack-badge.svg" alt="Rust, x86_64, BIOS boot"></p>
 
-Developer: JOJIN JOHN (github.com/jojin1709)
+WinRus is an operating system written from scratch in Rust — a new OS, not a rewrite of Microsoft's Windows. It boots via a Rust bootloader into a double-buffered framebuffer desktop with movable, resizable windows, a glass taskbar and start menu, and a small persistent filesystem on its own virtual disk. The kernel, drivers, window manager and applications are original Rust code (inline assembly only for CPU port I/O and `hlt`). The look borrows only the general idea of a Windows 7-era glass desktop; every colour, icon, logo and pixel of artwork is original.
 
-WinRus is a hobby x86_64 operating system written from scratch in Rust.
-It boots in QEMU to a Windows 7-style glass desktop — with original
-artwork, colours and logo — and includes a window manager, taskbar with
-a hardware-clock, a persistent filesystem on a virtual disk, a file
-explorer, a notepad and a terminal. Everything in the kernel, drivers,
-GUI and applications is original Rust code (inline assembly only for
-CPU port I/O and `hlt`); the only external Rust crates are the
-bootloader, architecture types, a bitmap font and a heap allocator
-(see `THIRD-PARTY-LICENSES.md`).
+> **Still in development:** WinRus is a hobby project, tested only in QEMU on Windows. It is not a finished product, it has bugs and limitations (see [Known limitations](#known-limitations)), and behaviour on real hardware is untested. Please keep that in mind when trying it.
 
-WinRus is a hobby project tested only in QEMU. It is not affiliated
-with or endorsed by Microsoft. "Windows 7 style" refers only to the
-general visual layout (glass title bars and taskbar); no Microsoft
-code, icons, wallpapers or logos are used.
+Please search existing [issues](https://github.com/jojin1709/WinRus/issues) before opening a new one, and add useful details to an existing report when it matches your problem instead of posting duplicates. This project is developed in spare time: please give it room to be investigated, tested and improved, and keep reports clear and respectful.
 
-![WinRus desktop with an open Clock window and the taskbar](docs/desktop.png)
+[Features](#features) · [Screenshots](#screenshots) · [Getting started](#getting-started) · [How it works](#how-it-works) · [FAQ](#faq) · [Roadmap](#roadmap) · [Building from source](#building-from-source)
 
-![WinRus after a reboot: Terminal showing files read back from the persistent disk](docs/screenshot.png)
+## See it running
+
+![WinRus desktop with the Clock window open and the taskbar clock](assets/screenshots/desktop.png)
+
+### Terminal on the persistent disk
+
+![Terminal after a reboot, reading a saved file back with cat](assets/screenshots/terminal.png)
 
 ## Features
 
-What works today (all verified in QEMU by the automated test modes
-listed under [Test commands](#test-commands)):
+- **Window manager** — drag, resize, minimize, maximize/restore and close windows; clicking raises a window to the front. Glass-like translucent title bars and taskbar in an original indigo/teal/amber theme.
+- **Taskbar and start menu** — start button with a working menu (Text window, Terminal, Files, About, Clock, Restart, Shut Down), one button per open window, and a live clock read from the hardware clock, shown in India Standard Time (UTC+05:30).
+- **Real Restart and Shut Down** — Restart pulses the keyboard-controller reset; Shut Down requests ACPI S5 power-off (with a QEMU debug-exit fallback). Both were verified end-to-end in QEMU.
+- **Persistent filesystem** — WinRusFS on a separate virtual disk (`winrus-disk.img`): folders, create/rename/delete (delete asks first), and files that survive Restarts, shutdowns and rebuilds.
+- **File explorer** — path bar, entry list, Open / New Folder / New File / Rename / Delete, double-click to open, arrow-key scrolling.
+- **Notepad** — open, edit and save files (Save button or Ctrl+S), with caret and arrow-key navigation.
+- **Terminal** — `help`, `ls`, `cd`, `cat`, `mkdir`, `rm`, `echo`, `clear`, `reboot`, `shutdown`, with command history. Explorer, Notepad and Terminal all see the same files.
+- **Solid kernel basics** — full IDT with double-fault handling on a dedicated IST stack (exceptions report and halt, never silently reboot), frame allocator from the bootloader memory map, paged kernel heap with working `Box`/`Vec`/`String`, and boot-time memory self-tests.
+- **Double-buffered graphics** — rectangles, gradients, lines, discs, alpha blending, transparent-background text and sprites, presented by copying only the dirty rectangle.
 
-- BIOS boot to a double-buffered framebuffer desktop (dirty-rectangle
-  presents, no flicker), original procedural wallpaper and theme.
-- Full interrupt handling: GDT/TSS with a dedicated IST stack for
-  double faults, a complete IDT where every exception reports to the
-  serial log and screen and halts — errors never silently reboot.
-- Remapped 8259 PIC; PS/2 keyboard (scancode set 2, Shift, Caps Lock
-  with LED packets, Ctrl combos, arrow/Delete/Esc keys) and PS/2 mouse
-  (fixed-point sub-pixel movement, click detection).
-- Physical frame allocator built from the bootloader memory map and a
-  paged 8 MiB kernel heap — `Box`, `Vec` and `String` work, with boot
-  self-tests for allocating, freeing and reusing memory.
-- Window manager: drag, resize (edges), minimize, maximize/restore,
-  close, click-to-raise z-order, focus-based keyboard routing.
-- Taskbar with start button, per-window buttons and a live clock read
-  from the CMOS hardware clock, shown in India Standard Time
-  (UTC+05:30) including correct date rollover after midnight.
-- Start menu with working entries: Text window, Terminal, Files,
-  About, Clock, Restart (really reboots) and Shut Down (really powers
-  off QEMU via ACPI, with a debug-exit fallback).
-- Persistent filesystem (WinRusFS) on a separate virtual disk image:
-  folders, create/rename/delete (with confirmation), files that survive
-  Restart, Shut Down and rebuilds.
-- File explorer, Notepad (open/edit/save, Ctrl+S) and a Terminal
-  (`help`, `ls`, `cd`, `cat`, `mkdir`, `rm`, `echo`, `clear`,
-  `reboot`, `shutdown`) sharing the same files.
-- Boot-time memory self-tests and a serial log of kernel, filesystem
-  and window-manager events.
+## Getting started
 
-## Architecture overview
+### Requirements
 
-Boot flow: the `bootloader` crate loads the kernel ELF and jumps to
-`kernel_main` with a `BootInfo` (memory map, framebuffer, physical
-memory offset). The kernel then, in order: disables interrupts;
-initialises serial and the framebuffer; loads GDT/TSS and the IDT;
-builds the frame allocator from `Usable` memory regions and maps the
-kernel heap; brings up the double-buffered display; remaps the PIC and
-initialises the PS/2 controller and RTC; and finally enables
-interrupts and idles in `hlt`. Keyboard, mouse and RTC update
-interrupts drive all interaction from IRQ handlers.
-
-Main kernel modules (`kernel/src/`):
-
-- `main.rs` — boot sequence and panic handler.
-- `memory.rs` — frame allocator (LIFO free list) and heap paging.
-- `display.rs` — back/front framebuffer, dirty-rect presents,
-  drawing primitives (rectangles, gradients, lines, discs, blends,
-  transparent text, sprites), wallpaper cache, mouse cursor.
-- `wm.rs` — window manager, taskbar, start menu, desktop icons,
-  Text/About/Clock/Explorer/Notepad/Terminal window contents and
-  focus-routed input handling.
-- `interrupts.rs` — IDT (all exceptions, IRQ1/IRQ8/IRQ12), PIC driver.
-- `gdt.rs` — GDT/TSS with the double-fault IST stack.
-- `keyboard.rs`, `mouse.rs`, `ps2.rs` — PS/2 input stack.
-- `rtc.rs` — CMOS hardware clock (UTC read, converted to IST).
-- `ata.rs`, `fs.rs` — IDE PIO disk driver and WinRusFS.
-- `serial.rs` — COM1 serial logging.
-
-Storage layout: the boot image is the primary IDE master; the data
-disk (`winrus-disk.img`, created on first run) is the primary IDE
-slave. WinRusFS layout: sector 0 superblock, sectors 1–16 directory
-table (128 entries × 64 bytes, entry 0 is `/`), file data from
-sector 32, each file in one contiguous extent.
-
-## Folder structure
-
-```text
-Cargo.toml            workspace + host runner crate ("winrus")
-build.rs              creates BIOS/UEFI boot images via the bootloader crate
-rust-toolchain.toml   pins nightly-x86_64-pc-windows-gnu + kernel targets
-src/main.rs           host runner: builds are in build.rs; this launches QEMU and test modes
-kernel/               the operating system kernel
-  Cargo.toml
-  src/main.rs         boot sequence
-  src/display.rs      double-buffered framebuffer, primitives, cursor, wallpaper
-  src/wm.rs           window manager, taskbar, start menu, apps
-  src/memory.rs       frame allocator + heap
-  src/interrupts.rs   IDT, PIC, RTC IRQ
-  src/gdt.rs          GDT/TSS + IST stack
-  src/keyboard.rs     PS/2 keyboard (set 2, Caps/Ctrl/arrows)
-  src/mouse.rs        PS/2 mouse packets
-  src/ps2.rs          8042 controller init, LEDs
-  src/rtc.rs          CMOS clock (UTC -> IST)
-  src/ata.rs          IDE PIO sectors
-  src/fs.rs           WinRusFS
-  src/serial.rs       COM1 logging
-docs/                 screenshots used in this README
-LICENSE               PolyForm Strict License 1.0.0 (see below)
-THIRD-PARTY-LICENSES.md  licences of the Rust crates WinRus uses
-```
-
-Generated and local-only (never committed): `target/` (build output),
-`tools/` (local QEMU copy and test helpers), `winrus-disk.img` (your
-virtual hard disk — delete it to start with an empty filesystem),
-`*.log` serial/QEMU logs and `proof*.ppm` screendumps.
-
-## Requirements
-
-- Windows 10/11 (developed and tested on Windows).
-- Rust via rustup. The project pins a nightly GNU toolchain plus the
-  `x86_64-unknown-none` and `x86_64-unknown-uefi` targets in
-  `rust-toolchain.toml`; rustup installs them automatically on the
-  first cargo command in this folder. (The GNU host variant is pinned
-  deliberately so no Visual Studio C++ build tools are required; if
-  you have them, switching the channel to the MSVC nightly variant in
-  `rust-toolchain.toml` also works in principle but is untested.)
-- QEMU (`qemu-system-x86_64`). Install with:
+- Windows 10 or Windows 11 on x64 (the development and test environment).
+- [Rust via rustup](https://www.rust-lang.org/tools/install). No Visual Studio C++ build tools are needed: this project pins the `nightly-x86_64-pc-windows-gnu` toolchain plus the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets in `rust-toolchain.toml`, and rustup installs them automatically on the first cargo command in the project folder.
+- QEMU (`qemu-system-x86_64`):
 
   ```bat
   winget install -e --id SoftwareFreedomConservancy.QEMU
   ```
 
-  The runner looks for QEMU in `C:\Program Files\qemu`, on `PATH`, in
-  a project-local `tools\qemu` folder, or at the path given by the
-  `QEMU_BIN` environment variable.
+  The host runner looks for QEMU in `C:\Program Files\qemu`, on `PATH`, in a project-local `tools\qemu` folder, or at the path set in the `QEMU_BIN` environment variable.
 
-## Build, run and test commands (Windows)
+### Installation
+
+1. Clone this repository and open the project folder in a terminal.
+2. Run `cargo run` (see [Building from source](#building-from-source)). On the first run the runner creates a blank 16 MiB `winrus-disk.img` next to the project — that file is your virtual hard disk. The kernel formats it on first boot; deleting the file later resets the filesystem to empty.
+3. Use the desktop: type in the Text window, open **Files** to browse or create files, edit with **Notepad**, and drive everything from the **Terminal** or the Start menu.
+
+## Screenshots
+
+**Desktop with Clock window**
+
+![WinRus desktop with the Clock window open](assets/screenshots/desktop.png)
+
+**Terminal after a reboot, reading a saved file from disk**
+
+![Terminal showing cat and ls output after a reboot](assets/screenshots/terminal.png)
+
+## Performance
+
+Example measurements from the development PC (QEMU with TCG emulation, debug build). These are observations from the test runs, not guarantees; timings vary by machine and load.
+
+| Measurement | Result |
+| --- | --- |
+| Boot to desktop ready (serial `READY`) | Around 8 seconds |
+| Memory self-tests at boot (alloc/free/reuse, 10,000-element `Vec`) | Complete during boot, before `READY` |
+| Display | 1280×720 framebuffer, dirty-rectangle presents |
+
+## How it works
+
+WinRus uses the rust-osdev `bootloader` crate to load the kernel ELF and hand it a `BootInfo` block (memory map, framebuffer, physical-memory offset). The kernel then enables its own paging structures, heap, display, PIC/APIC-free interrupt stack (8259 PIC, PS/2 devices, CMOS RTC), window manager and filesystem, and idles with `hlt` between interrupts.
+
+```text
+QEMU (BIOS firmware)
+        ↓
+bootloader crate (loads kernel ELF, provides BootInfo)
+        ↓
+WinRus kernel (GDT/IDT, frame allocator, heap, display, WM, drivers)
+        ↓
+Desktop: windows + taskbar + apps (Files / Notepad / Terminal)
+        ↓
+WinRusFS on winrus-disk.img (separate virtual disk, persists)
+```
+
+Storage layout: the boot image is the primary IDE master; `winrus-disk.img` is the primary IDE slave. WinRusFS keeps a superblock in sector 0, a 128-entry directory table in sectors 1–16 (entry 0 is `/`), and file data in contiguous extents from sector 32.
+
+## Project structure
+
+- `kernel/src/main.rs` — boot sequence and panic handler.
+- `kernel/src/display.rs` — double-buffered framebuffer, drawing primitives, cursor, wallpaper.
+- `kernel/src/wm.rs` — window manager, taskbar, start menu and all app windows.
+- `kernel/src/memory.rs` — frame allocator (BootInfo map) and heap paging.
+- `kernel/src/interrupts.rs`, `gdt.rs` — IDT (all exceptions + IRQ1/IRQ8/IRQ12), PIC, GDT/TSS with IST stack.
+- `kernel/src/keyboard.rs`, `mouse.rs`, `ps2.rs` — PS/2 keyboard (set 2, Shift/Caps/Ctrl/arrows), mouse packets, 8042 init and LEDs.
+- `kernel/src/rtc.rs` — CMOS hardware clock, converted from UTC to IST.
+- `kernel/src/ata.rs`, `fs.rs` — IDE PIO driver and WinRusFS.
+- `kernel/src/serial.rs` — COM1 serial logging.
+- `src/main.rs` — host runner: launches QEMU in interactive and automated test modes.
+- `build.rs` — creates the bootable BIOS/UEFI disk images at build time.
+- `assets/branding/`, `assets/screenshots/` — logo, badges and screenshots used above.
+
+Generated and local-only (never committed): `target/` build output, `tools/` local QEMU copy and helpers, `winrus-disk.img` (your virtual disk), `*.log` serial/QEMU logs and `proof*.ppm` screendumps.
+
+## FAQ
+
+### Is WinRus a Windows emulator or a rewrite of Windows?
+
+Neither. WinRus is a new, independent hobby operating system with its own kernel, drivers and applications, written from scratch in Rust. It only borrows the general visual idea of a glass desktop. No Microsoft code or assets are used.
+
+### Will it run on real hardware?
+
+That is untested. WinRus is developed and tested only in QEMU on Windows, using BIOS boot. A UEFI boot image is built but has not been run (the test setup has no OVMF firmware). Treat real-hardware behaviour as unknown.
+
+### Do my files survive a restart?
+
+Yes. Files live in `winrus-disk.img` in the project folder, which the build never overwrites and the runner only creates if missing. They survive Restart, Shut Down and rebuilds. Delete that file to start from an empty disk.
+
+### Why Rust?
+
+Memory safety without garbage collection, a strong type system for low-level code, and a good crate ecosystem for bootloaders and x86_64 types. The kernel is `no_std` Rust with inline assembly only where the CPU requires it (port I/O, `hlt`).
+
+### Is there networking, audio or USB support?
+
+Networking, audio and USB are not implemented. Input is PS/2 keyboard and mouse only.
+
+## Known limitations
+
+- Tested only in QEMU (BIOS boot, 1280×720 framebuffer from the bootloader/QEMU defaults). Other resolutions and firmware are untested.
+- Single-core, single address space: no processes, threads, users or inter-app memory protection yet.
+- WinRusFS limits: 128 directory entries total, names up to 23 characters, one contiguous extent per file (heavy delete/recreate churn can report "disk full" before the disk is truly full), no permissions, trash, journaling or timestamps. Notepad refuses files over 64 KiB; `cat` refuses files over 64 KiB instead of truncating silently.
+- The keyboard layout is US-oriented. Extended keys other than arrows/Delete/Ctrl are logged but not acted on.
+- Notepad does not horizontally scroll very long lines (they are clipped at the window edge).
+- Desktop icons open on single click; there is no double-click-to-maximize. Right-click intentionally has no menu.
+- Shut Down relies on the ACPI PM1a_CNT S5 request with a QEMU debug-exit fallback — verified in QEMU, untested elsewhere.
+
+## Roadmap
+
+Possible future work, in rough order (none of this exists yet):
+
+- Processes with separate address spaces and a proper syscall boundary.
+- USB keyboard/mouse, audio and networking drivers.
+- AHCI/SATA storage and a more capable filesystem (journaling, timestamps, larger files).
+- More display resolutions and multi-monitor awareness.
+- A bootable installer image / running from a USB stick image.
+
+## Building from source
 
 ```bat
-cargo build              :: build kernel + BIOS/UEFI disk images
+cargo build              :: build kernel + BIOS/UEFI boot images
 cargo run                :: boot WinRus in a QEMU window (interactive desktop)
-cargo run -- test2       :: automated proof: typing, mouse, clicks, boot MEMTESTs
-cargo run -- test5       :: automated proof: window drag/max/min/close, menu, Clock, Restart, Shutdown
-cargo run -- test6       :: automated proof: mkdir, Notepad save, Restart, cat after reboot, Shutdown, disk-image check
+cargo run -- test2       :: typing, mouse, clicks, boot memory tests
+cargo run -- test5       :: window drag/resize/min/max/close, start menu, Restart, Shut Down
+cargo run -- test6       :: filesystem persistence: mkdir, Explorer + Notepad save, reboot, cat, Shutdown
 cargo run -- testfix     :: punctuation keys + cursor-over-text proof
-cargo run -- testexc     :: F10 page fault and F11 stack overflow (double fault) handlers
+cargo run -- testexc     :: F10 page fault and F11 stack-overflow (double fault) handlers
 cargo run -- testwrap    :: word-wrap-at-spaces proof
 cargo run -- screenshot  :: headless boot + screendump to proof.ppm
 ```
 
-Notes:
+Close any other QEMU window using the same boot image before starting another instance (the image file is locked while in use). Kernel serial output goes to `winrus-serial.log` in interactive runs and to the terminal in the headless test modes. There is no `cargo test` suite; verification is done with the QEMU harness modes above plus the kernel's boot-time memory self-tests.
 
-- Close any other QEMU window using the same boot image before
-  starting another instance (the image file is locked while in use).
-- On first run the runner creates `winrus-disk.img` (16 MiB blank) in
-  the project folder; the kernel formats it on first boot. Deleting
-  the file resets the filesystem to empty.
-- Kernel output goes to the serial log file `winrus-serial.log` in
-  interactive runs (and to the terminal in headless test modes).
-- There is no `cargo test` suite: verification is done by the QEMU
-  harness modes above plus the kernel's boot-time memory self-tests
-  (`MEMTEST … PASS` in the serial log).
+## Acknowledgments
 
-## Milestones
-
-1. Boot and print "WinRus" — done.
-2. Interrupts, keyboard, mouse — done.
-3. Memory management (frame allocator, paging, heap) — done.
-4. Framebuffer graphics (double buffering, primitives, wallpaper) — done.
-5. Window manager, taskbar, start menu — done.
-6. Filesystem, file explorer, notepad, terminal — done.
-
-## Known limitations
-
-Stated plainly so expectations match reality:
-
-- Tested only in QEMU on Windows. The UEFI boot image is built but
-  has not been run (no OVMF firmware in the test setup); BIOS boot is
-  the tested path.
-- Single-core, single address space, cooperative event loop: there are
-  no processes, threads, users or memory protection between
-  applications yet.
-- Input is PS/2 only (keyboard and mouse). No USB, touch or serial
-  console input. Keyboard layout is US-oriented; extended keys other
-  than arrows/Delete/Ctrl are logged but not acted on.
-- Storage is IDE PIO (LBA28) only — no AHCI/SATA/NVMe, no DMA.
-- WinRusFS limits: 128 directory entries total, names up to 23
-  characters, files stored in single contiguous extents (heavy
-  delete/recreate churn can report "disk full" before the disk is
-  truly full), no permissions, trash, journaling or timestamps.
-  Notepad refuses files over 64 KiB (with an on-screen message);
-  `cat` likewise refuses files over 64 KiB instead of truncating.
-- No networking, no audio, no USB.
-- The display is whatever framebuffer the bootloader/QEMU provides
-  (1280×720 in the test setup); other resolutions are untested.
-- Shut Down uses the ACPI S5 PM1a_CNT request with a QEMU
-  debug-exit fallback, verified in QEMU; behaviour on other
-  firmware/hardware is untested. Restart uses the keyboard-controller
-  reset pulse.
-- Desktop icons open on single click; there is no double-click
-  behaviour. Right-click intentionally has no menu.
-- Notepad does not horizontally scroll very long lines (they are
-  clipped at the window edge), and the terminal echoes very long
-  command lines with hard wrapping rather than word wrapping.
-
-## Roadmap
-
-Possible future work (not implemented — listed as ideas only):
-processes with separate address spaces, USB keyboard/mouse, audio,
-networking, SATA/AHCI storage, more display resolutions, and a
-proper installer image. None of this exists yet.
+WinRus builds on the Rust operating-systems ecosystem: the rust-osdev `bootloader` and `bootloader_api` crates, the `x86_64` crate, the `font8x8` crate (glyphs originate from the public-domain font8x8), and `linked_list_allocator`. Development and testing use QEMU and the Rust compiler. See `THIRD-PARTY-LICENSES.md` for the full list. Windows and related marks belong to Microsoft Corporation. WinRus is an independent hobby project and is not affiliated with or endorsed by Microsoft, and it contains no Microsoft code or assets.
 
 ## License
 
-WinRus is licensed under the **PolyForm Strict License 1.0.0**
-(see `LICENSE`, Copyright (c) 2026 JOJIN JOHN). In short: you may
-use the software for noncommercial purposes (including personal,
-hobby, research and educational use), but you may not modify it or
-redistribute it. Third-party Rust crates used by WinRus keep their
-own licenses — see `THIRD-PARTY-LICENSES.md` for the full list.
-
-## Disclaimer
-
-WinRus is a hobby operating system, tested only in QEMU. It is not
-affiliated with or endorsed by Microsoft, and it contains no
-Microsoft code or assets.
+Copyright (c) 2026 JOJIN JOHN. WinRus is licensed under the **PolyForm Strict License 1.0.0** (see `LICENSE`). In short: you may use the software for noncommercial purposes, but you may not modify it or redistribute it. Third-party crates used by WinRus keep their own licenses — see `THIRD-PARTY-LICENSES.md`.
