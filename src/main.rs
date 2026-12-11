@@ -484,10 +484,11 @@ fn main() {
                 "stdio",
                 "-device",
                 "isa-debug-exit,iobase=0xf4,iosize=0x04",
-                // Fit the guest display inside the (resizable) window so
-                // it never has to overflow the host screen.
+                // SDL at native guest size (1280x720 fits typical host
+                // screens): measured smoother mouse than a maximized,
+                // scaled GTK window on the dev PC.
                 "-display",
-                "gtk,zoom-to-fit=on",
+                "sdl",
             ],
             false,
         );
