@@ -23,6 +23,7 @@ Please search existing [issues](https://github.com/jojin1709/WinRus/issues) befo
 ## Features
 
 - **Window manager** — drag, resize, minimize, maximize/restore and close windows; clicking raises a window to the front. Glass-like translucent title bars and taskbar in an original indigo/teal/amber theme.
+- **Two-column Start menu** — pinned apps (Text, Terminal, Files, About, Clock) on the left with a live search box that filters as you type (Enter opens the first match), places/system entries on the right, a system tray (disk state, open-window count, hardware clock) with a calendar popup, and a Show-desktop strip that minimizes/restores all windows.
 - **Taskbar and start menu** — start button with a working menu (Text window, Terminal, Files, About, Clock, Restart, Shut Down), one button per open window, and a live clock read from the hardware clock, shown in India Standard Time (UTC+05:30).
 - **Real Restart and Shut Down** — Restart pulses the keyboard-controller reset; Shut Down requests ACPI S5 power-off (with a QEMU debug-exit fallback). Both were verified end-to-end in QEMU.
 - **Persistent filesystem** — WinRusFS on a separate virtual disk (`winrus-disk.img`): folders, create/rename/delete (delete asks first), and files that survive Restarts, shutdowns and rebuilds.
@@ -153,8 +154,9 @@ running Rust apps from disk, SATA and a better filesystem, networking
 with a text browser, sound, and finally USB/UEFI/installer/real
 hardware. Stage 7 (smooth fonts, higher resolution, glass blur,
 rounded windows, hover effects) is implemented on the
-`stage7-graphics` branch pending acceptance; the rest is not
-implemented yet.
+`stage7-graphics` branch and Stage 8 (two-column Start menu with
+search, tray + calendar, Show desktop) on `stage8-start-menu`,
+both pending acceptance; Stages 9–18 are not implemented yet.
 
 ## Building from source
 

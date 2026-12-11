@@ -66,19 +66,26 @@ waits were also bounded so a wedged guest fails fast.
 
 ## Stage 8 — Two-column Start menu, search, tray, calendar, Show desktop
 
-- [ ] Two-column start menu: pinned/launch entries on the left,
+Status: implemented and tested on branch `stage8-start-menu`
+(pending acceptance before merge). Proof: `cargo run -- test8`
+(search filter, calendar, show-desktop) ALL PASS, plus test2/test5/
+test6/test7 regressions. (Built on `stage7-graphics`, which is not
+yet merged.)
+
+- [x] Two-column start menu: pinned/launch entries on the left,
       places/system entries on the right.
-- [ ] Search box that filters the launch entries as you type
+- [x] Search box that filters the launch entries as you type
       (keyboard focus moves to the box while the menu is open).
-- [ ] Pinned apps section (opens Text, Terminal, Files, About, Clock
+- [x] Pinned apps section (opens Text, Terminal, Files, About, Clock
       windows — every entry functional).
-- [ ] System tray area in the taskbar (clock, status icons that
-      reflect real state only).
-- [ ] Calendar popup from the tray/clock showing the current month
+- [x] System tray area in the taskbar (clock, status icons that
+      reflect real state only: disk-mounted indicator, open-window
+      count, hardware clock).
+- [x] Calendar popup from the tray/clock showing the current month
       (from the hardware clock, IST) with today highlighted.
-- [ ] "Show desktop" button at the taskbar edge: minimizes all windows;
+- [x] "Show desktop" button at the taskbar edge: minimizes all windows;
       clicking again restores them.
-- [ ] Regression + screenshot proof at the new resolution.
+- [x] Regression + screenshot proof at the new resolution.
 
 ## Stage 9 — Desktop interactions: right-click, double-click, drag icons, snapping, Alt+Tab
 
