@@ -430,7 +430,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -624,11 +624,12 @@ fn main() {
 
     // --------------------------------------------------------- test5 mode
     if mode.as_deref() == Some("test5") {
-        // Layout constants mirrored from kernel/src/wm.rs (1280x720):
-        // taskbar y=680 (start btn center 64,700; window btn i center
-        // 216+i*176,700), start menu y=400 items h=32 at +56+i*34
-        // (centers: Text 472, About 506, Clock 540, Restart 608,
-        // Shutdown 642; x center 158), icons Text (56,70) About (56,170),
+        // Layout constants mirrored from kernel/src/wm.rs (Stage 8
+        // two-column menu: MENU_X=8, MENU_W=480, MENU_H=352, entries
+        // start at menu_y+116 pitch 38 h34; left center x=146, right
+        // center x=386; centers relative to sh: left row j =
+        // sh-267+j*38, right row i = sh-267+i*38), icons Text (56,70)
+        // About (56,170),
         // About default rect (420,140,520x360) title_h=30 buttons at
         // right-112/-76/-40 (w34 h20 y+5), Clock default (470,170,460x260).
         let ppm = cwd.join("proof5.ppm");
@@ -684,7 +685,7 @@ fn main() {
         all &= check_step("close About", wait_log_contains(&slog, "WM close"));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start button
         all &= check_step("start menu opens", wait_log_contains(&slog, "WM start-menu open"));
-        click_at(&mut stdin, &slog, 158, sh - 176); // Clock item (menu 336px: y=336+56+4*34+16)
+        click_at(&mut stdin, &slog, 146, sh - 267 + 4 * 38); // Clock pinned entry (row 4)
         all &= check_step("Clock window opens from menu", wait_log_contains(&slog, "kind=Clock"));
         drag_to(&mut stdin, &slog, 926, 426, 1016, 486); // resize Clock corner
         all &= check_step(
@@ -695,12 +696,12 @@ fn main() {
         let _ = stdin.flush();
         sleep(Duration::from_millis(900));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 158, sh - 108); // Restart item
+        click_at(&mut stdin, &slog, 386, sh - 267 + 3 * 38); // Restart (right column row 3)
         let rebooted = wait_ready_count(&slog, 2, 120);
         all &= check_step("Restart really reboots (READY x2)", rebooted);
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start (post-restart)
-        click_at(&mut stdin, &slog, 158, sh - 74); // Shut Down item
+        click_at(&mut stdin, &slog, 386, sh - 267 + 4 * 38); // Shut Down (right column row 4)
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -810,7 +811,7 @@ fn main() {
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 158, sh - 278); // Terminal item
+        click_at(&mut stdin, &slog, 146, sh - 267 + 38); // Terminal pinned entry (row 1)
         all &= check_step("Terminal opens from start menu", wait_log_contains(&slog, "kind=Terminal"));
         type_text(&mut stdin, &slog, "mkdir docs");
         send_line(&mut stdin, "sendkey ret", 600);
@@ -819,7 +820,7 @@ fn main() {
         send_line(&mut stdin, "sendkey ret", 600);
         all &= check_step("terminal ls shows docs/", wait_log_contains(&slog, "TERM-OUT docs/"));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 158, sh - 244); // Files (Explorer) item
+        click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files pinned entry (row 2)
         all &= check_step("Explorer opens from start menu", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 424, 168); // New File button
         type_text(&mut stdin, &slog, "note.txt");
@@ -842,11 +843,11 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_a_arg}"), 900);
         // Restart (reboot) - files must survive.
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 158, sh - 108); // Restart item
+        click_at(&mut stdin, &slog, 386, sh - 267 + 3 * 38); // Restart (right column row 3)
         all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 158, sh - 278); // Terminal again (fresh WM after reboot)
+        click_at(&mut stdin, &slog, 146, sh - 267 + 38); // Terminal again (fresh WM after reboot)
         type_text(&mut stdin, &slog, "cat note.txt");
         send_line(&mut stdin, "sendkey ret", 700);
         let after_reboot = {
@@ -876,7 +877,7 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
         // Shut down - file must also survive power-off (same disk image).
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 158, sh - 74); // Shut Down item
+        click_at(&mut stdin, &slog, 386, sh - 267 + 4 * 38); // Shut Down (right column row 4)
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -980,6 +981,82 @@ fn main() {
         all &= check_step("hover + clean screendumps taken", ppm_h.exists() && ppm_c.exists());
         println!("qemu status={status} proof-hover.ppm={} proof7.ppm={}", ppm_h.exists(), ppm_c.exists());
         println!("test7 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test8 mode
+    if mode.as_deref() == Some("test8") {
+        // Stage 8 proof: two-column Start menu with search filtering,
+        // tray calendar popup, and the Show-desktop strip. Layout
+        // mirrors kernel/src/wm.rs (see test5 comment): left column
+        // center x=146, entry row j center y = sh-267+j*38; tray zone
+        // center x = sw-123; show-desktop strip center x = sw-8.
+        let ppm_s = cwd.join("proof8-search.ppm");
+        let ppm_c = cwd.join("proof8-cal.ppm");
+        let ppm_d = cwd.join("proof8-desk.ppm");
+        let ppm_s_arg = ppm_s.display().to_string().replace('\\', "/");
+        let ppm_c_arg = ppm_c.display().to_string().replace('\\', "/");
+        let ppm_d_arg = ppm_d.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test8: start-menu search + calendar + show-desktop proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start button
+        all &= check_step("start menu opens", wait_log_contains(&slog, "WM start-menu open"));
+        type_text(&mut stdin, &slog, "term");
+        all &= check_step(
+            "search box filters pinned entries (term)",
+            wait_log_contains(&slog, "WM start-search 'term'"),
+        );
+        send_line(&mut stdin, &format!("screendump {ppm_s_arg}"), 900);
+        click_at(&mut stdin, &slog, 146, sh - 267); // Terminal (only match -> row 0)
+        all &= check_step("filtered Terminal entry opens", wait_log_contains(&slog, "kind=Terminal"));
+        click_at(&mut stdin, &slog, sw - 123, sh - 20); // tray clock (zone center)
+        all &= check_step("calendar opens from tray", wait_log_contains(&slog, "WM calendar open"));
+        send_line(&mut stdin, &format!("screendump {ppm_c_arg}"), 900);
+        click_at(&mut stdin, &slog, 600, 250); // desktop click closes popup
+        all &= check_step("calendar closes on outside click", wait_log_contains(&slog, "WM calendar closed"));
+        click_at(&mut stdin, &slog, sw - 8, sh - 20); // Show desktop strip
+        all &= check_step("show desktop minimizes all", wait_log_contains(&slog, "WM show-desktop on"));
+        send_line(&mut stdin, &format!("screendump {ppm_d_arg}"), 900);
+        click_at(&mut stdin, &slog, sw - 8, sh - 20); // strip again
+        all &= check_step("show desktop restores windows", wait_log_contains(&slog, "WM show-desktop off"));
+        all &= check_step(
+            "proof screendumps taken",
+            ppm_s.exists() && ppm_c.exists() && ppm_d.exists(),
+        );
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!(
+            "qemu status={status} proof8-search={} proof8-cal={} proof8-desk={}",
+            ppm_s.exists(),
+            ppm_c.exists(),
+            ppm_d.exists()
+        );
+        println!("test8 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

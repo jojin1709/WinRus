@@ -44,9 +44,21 @@ const START_BTN: (i32, i32, i32, i32) = (8, 6, 112, 28); // x, y-offset in taskb
 const TASKBTN_X0: i32 = 132;
 const TASKBTN_STRIDE: i32 = 176;
 const TASKBTN_W: i32 = 168;
-const MENU_W: i32 = 300;
-const MENU_H: i32 = 336;
+const MENU_W: i32 = 480;
+const MENU_H: i32 = 352;
 const MENU_X: i32 = 8;
+// Start-menu interior layout (Stage 8, two columns + search box).
+const MENU_SEARCH_Y: i32 = 56; // offset from menu top, height 30
+const MENU_COLS_Y: i32 = 116; // first entry row offset from menu top
+const MENU_ROW_PITCH: i32 = 38;
+const MENU_ROW_H: i32 = 34;
+const MENU_LEFT_X: i32 = 12; // offset from menu left
+const MENU_LEFT_W: i32 = 252;
+const MENU_SIDE_X: i32 = 288;
+const MENU_SIDE_W: i32 = 180;
+// Taskbar right edge: [tray/clock zone][show-desktop strip 16px].
+const TRAY_W: i32 = 214;
+const SHOW_DESKTOP_W: i32 = 16;
 const ICON_TEXT: (i32, i32, i32, i32) = (24, 24, 64, 100);
 const ICON_ABOUT: (i32, i32, i32, i32) = (24, 132, 64, 100);
 const ICON_FILES: (i32, i32, i32, i32) = (24, 240, 64, 100);
@@ -54,8 +66,30 @@ const ICON_FILES: (i32, i32, i32, i32) = (24, 240, 64, 100);
 fn menu_y(screen_h: i32) -> i32 {
     screen_h - TASKBAR_H - MENU_H - 8
 }
-fn menu_item_rect(i: usize, screen_h: i32) -> (i32, i32, i32, i32) {
-    (MENU_X + 8, menu_y(screen_h) + 56 + (i as i32) * 34, MENU_W - 16, 32)
+fn left_entry_rect(vis_row: usize, screen_h: i32) -> (i32, i32, i32, i32) {
+    (
+        MENU_X + MENU_LEFT_X,
+        menu_y(screen_h) + MENU_COLS_Y + (vis_row as i32) * MENU_ROW_PITCH,
+        MENU_LEFT_W,
+        MENU_ROW_H,
+    )
+}
+fn right_entry_rect(i: usize, screen_h: i32) -> (i32, i32, i32, i32) {
+    (
+        MENU_X + MENU_SIDE_X,
+        menu_y(screen_h) + MENU_COLS_Y + (i as i32) * MENU_ROW_PITCH,
+        MENU_SIDE_W,
+        MENU_ROW_H,
+    )
+}
+fn tray_clock_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
+    (screen_w - SHOW_DESKTOP_W - TRAY_W, taskbar_y(screen_h), TRAY_W, TASKBAR_H)
+}
+fn show_desktop_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
+    (screen_w - SHOW_DESKTOP_W, taskbar_y(screen_h), SHOW_DESKTOP_W, TASKBAR_H)
+}
+fn calendar_rect(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
+    (screen_w - 252 - 12, screen_h - TASKBAR_H - 258 - 8, 252, 258)
 }
 fn taskbar_y(screen_h: i32) -> i32 {
     screen_h - TASKBAR_H
@@ -83,16 +117,60 @@ enum MenuAction {
     Shutdown,
 }
 
-const MENU_ITEMS: [(&str, MenuAction); 8] = [
+/// Left column ("Pinned"): launch entries, filtered by the search box.
+const PINNED_ITEMS: [(&str, MenuAction); 5] = [
     ("Text Window", MenuAction::OpenText),
     ("Terminal", MenuAction::OpenTerminal),
     ("Files", MenuAction::OpenExplorer),
     ("About WinRus", MenuAction::OpenAbout),
     ("Clock", MenuAction::OpenClock),
+];
+
+/// Right column: places first, then system actions (always visible).
+const SIDE_ITEMS: [(&str, MenuAction); 5] = [
+    ("Files", MenuAction::OpenExplorer),
+    ("About WinRus", MenuAction::OpenAbout),
     ("", MenuAction::Separator),
     ("Restart", MenuAction::Restart),
     ("Shut Down", MenuAction::Shutdown),
 ];
+
+/// Which start-menu entry (by item index in its column) is hit/hovered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuTarget {
+    Pinned(usize),
+    Side(usize),
+}
+
+fn pinned_matches(wm: &WindowManager, idx: usize) -> bool {
+    if wm.start_query.is_empty() {
+        return true;
+    }
+    let label = PINNED_ITEMS[idx].0.to_ascii_lowercase();
+    label.contains(&wm.start_query.to_ascii_lowercase())
+}
+
+/// Indices of pinned entries passing the current search filter.
+fn pinned_visible(wm: &WindowManager) -> Vec<usize> {
+    (0..PINNED_ITEMS.len()).filter(|&i| pinned_matches(wm, i)).collect()
+}
+
+fn set_start_open(wm: &mut WindowManager, open: bool) {
+    wm.start_open = open;
+    wm.start_query.clear();
+    wm.hover_menu = None;
+}
+
+fn action_kind(action: MenuAction) -> Option<WinKind> {
+    match action {
+        MenuAction::OpenText => Some(WinKind::Text),
+        MenuAction::OpenTerminal => Some(WinKind::Terminal),
+        MenuAction::OpenExplorer => Some(WinKind::Explorer),
+        MenuAction::OpenAbout => Some(WinKind::About),
+        MenuAction::OpenClock => Some(WinKind::Clock),
+        _ => None,
+    }
+}
 
 #[derive(Clone)]
 pub struct Window {
@@ -157,6 +235,8 @@ enum TitleBtn {
 enum TaskHover {
     Start,
     Win(usize),
+    Tray,
+    ShowDesktop,
 }
 
 pub struct WindowManager {
@@ -164,7 +244,10 @@ pub struct WindowManager {
     focused: Option<u32>,
     next_id: u32,
     start_open: bool,
-    hover: Option<usize>,
+    start_query: String,
+    calendar_open: bool,
+    show_desktop_saved: Vec<u32>,
+    hover_menu: Option<MenuTarget>,
     drag: Drag,
     prev_buttons: u8,
     // Text window grid (character cells).
@@ -236,7 +319,10 @@ impl WindowManager {
             focused: None,
             next_id: 1,
             start_open: false,
-            hover: None,
+            start_query: String::new(),
+            calendar_open: false,
+            show_desktop_saved: Vec::new(),
+            hover_menu: None,
             drag: Drag::None,
             prev_buttons: 0,
             grid: alloc::vec![' '; 39 * 24],
@@ -575,18 +661,135 @@ fn draw_clock_content(d: &mut Display, win: &Window) {
     d.draw_text((cx + 16) as usize, (cy + ch - 36).max(cy) as usize, "Hardware clock (CMOS RTC)", DIM, 1);
 }
 
-fn draw_taskbar_clock(d: &mut Display) {
+fn draw_taskbar_clock(d: &mut Display, wm: &WindowManager) {
     let (sw, sh) = d.dimensions();
-    let y0 = (sh as i32 - TASKBAR_H) as usize;
-    let x0 = sw.saturating_sub(170);
-    d.blend_rect_glass(x0, y0, sw - x0, TASKBAR_H as usize, TASKBAR_COLOR, 205);
-    d.blend_rect(x0, y0, sw - x0, 2, WHITE, 60);
+    let (swi, shi) = (sw as i32, sh as i32);
+    let y0 = (shi - TASKBAR_H) as usize;
+    let (tx, _, tw_full, _) = tray_clock_rect(swi, shi);
+    let x0 = tx.max(0) as usize;
+    let zone_w = (tw_full + SHOW_DESKTOP_W).max(0) as usize; // tray + strip
+    d.blend_rect_glass(x0, y0, zone_w, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect(x0, y0, zone_w, 2, WHITE, 60);
+    if wm.hover_task == Some(TaskHover::Tray) {
+        d.blend_rect(x0, y0, tw_full.max(0) as usize, TASKBAR_H as usize, WHITE, 45);
+    }
+    // Tray icon 1: disk state (real: WinRusFS mounted or not).
+    let mounted = crate::fs::is_mounted();
+    let disk_col = if mounted { (120, 255, 190) } else { (110, 116, 130) };
+    d.disc(x0 as i32 + 14, y0 as i32 + 15, 5, disk_col);
+    d.fill_rect(x0 + 10, y0 + 24, 9, 2, disk_col);
+    // Tray icon 2: open-window count (real state).
+    let mut nbuf = [0u8; 4];
+    let nwin = wm.windows.len().min(99);
+    nbuf[0] = b'0' + (nwin / 10) as u8;
+    nbuf[1] = b'0' + (nwin % 10) as u8;
+    let nstr = core::str::from_utf8(&nbuf[..2]).unwrap_or("0");
+    d.draw_text(x0 + 28, y0 + 12, nstr, DIM, 1);
+    // Clock text (hardware RTC), right-aligned inside the tray zone.
     let dt = rtc::read();
     let mut buf = [0u8; 16];
     let n = rtc::format_time(&mut buf, &dt);
     let s = core::str::from_utf8(&buf[..n]).unwrap_or("00:00:00");
     let tw = n * 16;
-    d.draw_text(sw - tw - 14, y0 + 10, s, PAPER, 2);
+    let clock_right = swi - SHOW_DESKTOP_W - 10;
+    d.draw_text((clock_right - tw as i32).max(0) as usize, y0 + 10, s, PAPER, 2);
+    // Show-desktop strip at the far right edge.
+    let sx = (swi - SHOW_DESKTOP_W).max(0) as usize;
+    if wm.hover_task == Some(TaskHover::ShowDesktop) || !wm.show_desktop_saved.is_empty() {
+        d.blend_rect(sx, y0, SHOW_DESKTOP_W as usize, TASKBAR_H as usize, WHITE, 70);
+    }
+    d.fill_rect(sx, y0 + 4, 1, (TASKBAR_H - 8) as usize, (140, 150, 175));
+}
+
+// ---------------------------------------------------------- calendar popup
+
+fn days_in_month_wm(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29 } else { 28 }
+        }
+        _ => 30,
+    }
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y_in: i32, m: i32, d: i32) -> i32 {
+    let y = if m <= 2 { y_in - 1 } else { y_in };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Weekday with Sunday = 0.
+fn weekday_sun0(year: i32, month: i32, day: i32) -> i32 {
+    let days = days_from_civil(year, month, day);
+    ((days % 7) + 7 + 4) % 7 // 1970-01-01 was a Thursday (=4)
+}
+
+fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
+    let (sw, sh) = d.dimensions();
+    let (cx, cy, cw, ch) = calendar_rect(sw as i32, sh as i32);
+    let (x, y) = (cx.max(0) as usize, cy.max(0) as usize);
+    d.blend_rect(x + 8, y + 10, cw as usize, ch as usize, BLACK, 90);
+    d.blend_rect_glass(x, y, cw as usize, ch as usize, (20, 26, 40), 225);
+    d.outline_rect(x, y, cw as usize, ch as usize, (90, 140, 220), 1);
+    let dt = rtc::read();
+    let year = dt.year as i32;
+    let month = dt.month as i32;
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July",
+        "August", "September", "October", "November", "December",
+    ];
+    let mut title = String::from(MONTHS[(month.clamp(1, 12) - 1) as usize]);
+    title.push(' ');
+    let mut ybuf = [0u8; 4];
+    ybuf[0] = b'0' + ((year / 1000) % 10) as u8;
+    ybuf[1] = b'0' + ((year / 100) % 10) as u8;
+    ybuf[2] = b'0' + ((year / 10) % 10) as u8;
+    ybuf[3] = b'0' + (year % 10) as u8;
+    title.push_str(core::str::from_utf8(&ybuf).unwrap_or(""));
+    d.draw_text_bold(x + 14, y + 12, &title, PAPER, 2);
+    // Weekday header (Sunday first).
+    let heads = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+    let cell_w = 32i32;
+    let grid_x = cx + 14;
+    let grid_y = cy + 48;
+    for (i, h) in heads.iter().enumerate() {
+        d.draw_text((grid_x + (i as i32) * cell_w + 6).max(0) as usize, grid_y as usize, h, DIM, 1);
+    }
+    let first = weekday_sun0(year, month, 1);
+    let dim = days_in_month_wm(year, month);
+    let today = dt.day as i32;
+    for day in 1..=dim {
+        let pos = first + day - 1;
+        let col = pos % 7;
+        let row = pos / 7;
+        let dx = grid_x + col * cell_w;
+        let dy = grid_y + 22 + row * 26;
+        if day == today {
+            d.blend_rect(dx.max(0) as usize, dy.max(0) as usize, 28, 22, ACCENT, 200);
+        }
+        let mut dbuf = [0u8; 2];
+        dbuf[0] = b'0' + ((day / 10) % 10) as u8;
+        dbuf[1] = b'0' + (day % 10) as u8;
+        let ds = if day >= 10 {
+            core::str::from_utf8(&dbuf).unwrap_or("")
+        } else {
+            core::str::from_utf8(&dbuf[1..2]).unwrap_or("")
+        };
+        let colr = if day == today { (20, 16, 8) } else { PAPER };
+        d.draw_text((dx + 6).max(0) as usize, (dy + 4).max(0) as usize, ds, colr, 1);
+    }
+    // Today line at the bottom (real RTC date).
+    let mut fbuf = [0u8; 16];
+    let fn2 = rtc::format_date(&mut fbuf, &dt);
+    let fstr = core::str::from_utf8(&fbuf[..fn2]).unwrap_or("");
+    d.draw_text(x + 14, y + ch as usize - 26, fstr, DIM, 1);
 }
 
 fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
@@ -694,30 +897,71 @@ fn draw_taskbar(d: &mut Display, wm: &WindowManager) {
     for i in 0..wm.windows.len() {
         draw_taskbar_button(d, wm, i);
     }
-    draw_taskbar_clock(d);
+    draw_taskbar_clock(d, wm);
     let _ = sh;
 }
 
 fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
     let (sw, sh) = d.dimensions();
+    let shi = sh as i32;
     let mx = MENU_X as usize;
-    let my = menu_y(sh as i32) as usize;
+    let my = menu_y(shi) as usize;
     d.blend_rect(mx + 10, my + 12, MENU_W as usize, MENU_H as usize, BLACK, 90);
     d.blend_rect_glass(mx, my, MENU_W as usize, MENU_H as usize, (20, 26, 40), 218);
     d.outline_rect(mx, my, MENU_W as usize, MENU_H as usize, (90, 140, 220), 1);
-    draw_logo(d, (mx + 14) as i32, (my + 12) as i32, 24);
-    d.draw_text(mx + 54, my + 10, "WinRus", PAPER, 3);
-    d.draw_text(mx + 54, my + 38, "Guest", DIM, 1);
-    for (i, (label, action)) in MENU_ITEMS.iter().enumerate() {
-        let (ix, iy, iw, ih) = menu_item_rect(i, sh as i32);
+    // Header: logo + user.
+    draw_logo(d, (mx + 14) as i32, (my + 10) as i32, 24);
+    d.draw_text(mx + 48, my + 8, "WinRus", PAPER, 3);
+    d.draw_text(mx + 48, my + 36, "Guest", DIM, 1);
+    // Search box (keyboard focus while the menu is open).
+    let (sx, sy, swd, shh) = (mx + 12, my + MENU_SEARCH_Y as usize, (MENU_W - 24) as usize, 30usize);
+    d.fill_rect(sx, sy, swd, shh, (10, 14, 24));
+    d.outline_rect(sx, sy, swd, shh, (90, 140, 220), 1);
+    if wm.start_query.is_empty() {
+        d.draw_text(sx + 12, sy + 8, "Search apps...", DIM, 1);
+    } else {
+        let mut shown = wm.start_query.clone();
+        shown.push('_');
+        d.draw_text(sx + 12, sy + 8, &shown, PAPER, 2);
+    }
+    // Column labels + divider.
+    let label_y = my + 98;
+    d.draw_text(mx + MENU_LEFT_X as usize + 2, label_y, "Pinned", DIM, 1);
+    d.draw_text(mx + MENU_SIDE_X as usize + 2, label_y, "Places / System", DIM, 1);
+    let div_x = mx + 276;
+    let div_top = my + MENU_COLS_Y as usize - 18;
+    d.fill_rect(div_x, div_top, 1, (MENU_H - 116) as usize, (90, 100, 120));
+    // Left column: pinned entries filtered by the search query.
+    let visible = pinned_visible(wm);
+    if visible.is_empty() {
+        let (ix, iy, _, _) = left_entry_rect(0, shi);
+        d.draw_text((ix + 6) as usize, (iy + 10) as usize, "No matches", DIM, 1);
+    }
+    for (vis, &idx) in visible.iter().enumerate() {
+        let (label, action) = PINNED_ITEMS[idx];
+        let (ix, iy, iw, ih) = left_entry_rect(vis, shi);
+        if wm.hover_menu == Some(MenuTarget::Pinned(idx)) {
+            d.blend_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55);
+        }
+        if let Some(kind) = action_kind(action) {
+            draw_kind_icon(d, kind, ix + 10, iy + 10);
+        }
+        d.draw_text((ix + 32) as usize, (iy + 9) as usize, label, PAPER, 2);
+    }
+    // Right column: places + system (always visible).
+    for (i, (label, action)) in SIDE_ITEMS.iter().enumerate() {
+        let (ix, iy, iw, ih) = right_entry_rect(i, shi);
         if *action == MenuAction::Separator {
             d.fill_rect((ix + 6) as usize, (iy + 15) as usize, (iw - 12) as usize, 1, (90, 100, 120));
             continue;
         }
-        if wm.hover == Some(i) {
+        if wm.hover_menu == Some(MenuTarget::Side(i)) {
             d.blend_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55);
         }
-        d.draw_text((ix + 14) as usize, (iy + 8) as usize, label, PAPER, 2);
+        if let Some(kind) = action_kind(*action) {
+            draw_kind_icon(d, kind, ix + 10, iy + 10);
+        }
+        d.draw_text((ix + 32) as usize, (iy + 9) as usize, label, PAPER, 2);
     }
     let _ = sw;
 }
@@ -803,10 +1047,16 @@ fn title_button_at(wm: &WindowManager, x: i32, y: i32) -> Option<(u32, TitleBtn)
     None
 }
 
-fn taskbar_hover_at(wm: &WindowManager, x: i32, y: i32, screen_h: i32) -> Option<TaskHover> {
+fn taskbar_hover_at(wm: &WindowManager, x: i32, y: i32, screen_w: i32, screen_h: i32) -> Option<TaskHover> {
     let ty = taskbar_y(screen_h);
     if y < ty {
         return None;
+    }
+    if in_rect(x, y, show_desktop_rect(screen_w, screen_h)) {
+        return Some(TaskHover::ShowDesktop);
+    }
+    if in_rect(x, y, tray_clock_rect(screen_w, screen_h)) {
+        return Some(TaskHover::Tray);
     }
     if in_rect(x, y, (START_BTN.0, ty + START_BTN.1, START_BTN.2, START_BTN.3)) {
         return Some(TaskHover::Start);
@@ -888,6 +1138,9 @@ fn compose(d: &mut Display, wm: &mut WindowManager) {
         draw_window(d, wm, win);
     }
     draw_taskbar(d, wm);
+    if wm.calendar_open {
+        draw_calendar(d, wm);
+    }
     if wm.start_open {
         draw_start_menu(d, wm);
     }
@@ -1034,32 +1287,72 @@ fn start_btn_hit(px: i32, py: i32, screen_h: i32) -> bool {
     in_rect(px, py, (START_BTN.0, taskbar_y(screen_h) + START_BTN.1, START_BTN.2, START_BTN.3))
 }
 
-fn menu_item_at(px: i32, py: i32, screen_h: i32) -> Option<usize> {
-    for i in 0..MENU_ITEMS.len() {
-        if in_rect(px, py, menu_item_rect(i, screen_h)) {
-            return Some(i);
+fn menu_target_at(wm: &WindowManager, px: i32, py: i32, screen_h: i32) -> Option<MenuTarget> {
+    for (vis, &idx) in pinned_visible(wm).iter().enumerate() {
+        if in_rect(px, py, left_entry_rect(vis, screen_h)) {
+            return Some(MenuTarget::Pinned(idx));
+        }
+    }
+    for i in 0..SIDE_ITEMS.len() {
+        if SIDE_ITEMS[i].1 != MenuAction::Separator && in_rect(px, py, right_entry_rect(i, screen_h)) {
+            return Some(MenuTarget::Side(i));
         }
     }
     None
 }
 
+fn menu_action_of(target: MenuTarget) -> MenuAction {
+    match target {
+        MenuTarget::Pinned(i) => PINNED_ITEMS[i].1,
+        MenuTarget::Side(i) => SIDE_ITEMS[i].1,
+    }
+}
+
+/// Minimize-all toggle behind the far-right taskbar strip. Clicking
+/// again restores exactly the windows it minimized.
+fn toggle_show_desktop(wm: &mut WindowManager) {
+    if wm.show_desktop_saved.is_empty() {
+        let mut saved = Vec::new();
+        for win in wm.windows.iter_mut() {
+            if !win.minimized {
+                win.minimized = true;
+                saved.push(win.id);
+            }
+        }
+        wm.focused = None;
+        serial_println!("WM show-desktop on ({} windows minimized)", saved.len());
+        wm.show_desktop_saved = saved;
+    } else {
+        let saved = core::mem::take(&mut wm.show_desktop_saved);
+        let mut last_restored: Option<u32> = None;
+        for win in wm.windows.iter_mut() {
+            if saved.contains(&win.id) {
+                win.minimized = false;
+                last_restored = Some(win.id);
+            }
+        }
+        if let Some(id) = last_restored {
+            wm.focused = Some(id);
+        }
+        serial_println!("WM show-desktop off ({} windows restored)", saved.len());
+    }
+}
+
 fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
     let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
     if wm.start_open {
-        if let Some(i) = menu_item_at(x, y, sh) {
-            let action = MENU_ITEMS[i].1;
-            if action != MenuAction::Separator {
-                wm.start_open = false;
-                serial_println!("WM start-menu closed");
-                do_menu_action(d, wm, action);
-                compose(d, wm);
-            }
-            return; // separator click: consumed, menu stays open
+        if let Some(target) = menu_target_at(wm, x, y, sh) {
+            let action = menu_action_of(target);
+            set_start_open(wm, false);
+            serial_println!("WM start-menu closed");
+            do_menu_action(d, wm, action);
+            compose(d, wm);
+            return;
         }
         if !start_btn_hit(x, y, sh) {
             let in_menu = in_rect(x, y, (MENU_X, menu_y(sh), MENU_W, MENU_H));
             if !in_menu {
-                wm.start_open = false;
+                set_start_open(wm, false);
                 serial_println!("WM start-menu closed");
                 compose(d, wm);
             }
@@ -1067,12 +1360,37 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
     }
     if start_btn_hit(x, y, sh) {
-        wm.start_open = !wm.start_open;
-        wm.hover = None;
+        let opening = !wm.start_open;
+        set_start_open(wm, opening);
         serial_println!(
             "WM start-menu {}",
             if wm.start_open { "open" } else { "closed" }
         );
+        compose(d, wm);
+        return;
+    }
+    // Show-desktop strip (far right edge of the taskbar).
+    if in_rect(x, y, show_desktop_rect(sw, sh)) {
+        toggle_show_desktop(wm);
+        compose(d, wm);
+        return;
+    }
+    // Tray clock toggles the calendar popup.
+    if in_rect(x, y, tray_clock_rect(sw, sh)) {
+        wm.calendar_open = !wm.calendar_open;
+        serial_println!(
+            "WM calendar {}",
+            if wm.calendar_open { "open" } else { "closed" }
+        );
+        compose(d, wm);
+        return;
+    }
+    if wm.calendar_open {
+        if in_rect(x, y, calendar_rect(sw, sh)) {
+            return; // clicks inside the calendar are consumed
+        }
+        wm.calendar_open = false;
+        serial_println!("WM calendar closed");
         compose(d, wm);
         return;
     }
@@ -1279,15 +1597,15 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
         // Hover tracking: start menu items, title-bar buttons, taskbar
         // buttons. Redraw only the affected elements.
         if wm.start_open {
-            let hov = menu_item_at(cx_i, cy_i, d.dimensions().1 as i32);
-            if hov != wm.hover {
-                wm.hover = hov;
+            let hov = menu_target_at(wm, cx_i, cy_i, d.dimensions().1 as i32);
+            if hov != wm.hover_menu {
+                wm.hover_menu = hov;
                 compose(d, wm);
                 return (cx, cy);
             }
         } else {
             let new_title = title_button_at(wm, cx_i, cy_i);
-            let new_task = taskbar_hover_at(wm, cx_i, cy_i, d.dimensions().1 as i32);
+            let new_task = taskbar_hover_at(wm, cx_i, cy_i, d.dimensions().0 as i32, d.dimensions().1 as i32);
             if new_title != wm.hover_title || new_task != wm.hover_task {
                 let old_title = wm.hover_title;
                 let old_task = wm.hover_task;
@@ -1321,6 +1639,11 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
                     if Some(TaskHover::Win(i)) != old_task {
                         draw_taskbar_button(d, wm, i);
                     }
+                }
+                if matches!(old_task, Some(TaskHover::Tray) | Some(TaskHover::ShowDesktop))
+                    || matches!(new_task, Some(TaskHover::Tray) | Some(TaskHover::ShowDesktop))
+                {
+                    draw_taskbar_clock(d, wm);
                 }
                 d.show_cursor(was);
             }
@@ -1464,6 +1787,17 @@ pub fn on_key_char(ch: char, ctrl: bool) {
             }
             return;
         }
+        // Stage 8: while the Start menu is open, printable keys go to
+        // its search box (filtering the pinned entries), not windows.
+        if wm.start_open {
+            if wm.start_query.chars().count() < 24 {
+                wm.start_query.push(ch);
+            }
+            wm.hover_menu = None;
+            serial_println!("WM start-search '{}'", wm.start_query);
+            compose(d, wm);
+            return;
+        }
         match kind {
             Some(WinKind::Explorer) => {
                 if wm.explorer_prompt.is_some() {
@@ -1511,6 +1845,13 @@ pub fn on_key_char(ch: char, ctrl: bool) {
 pub fn on_key_backspace() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if wm.start_open {
+            wm.start_query.pop();
+            wm.hover_menu = None;
+            serial_println!("WM start-search '{}'", wm.start_query);
+            compose(d, wm);
+            return;
+        }
         match focused_kind(wm) {
             Some(WinKind::Explorer) => {
                 if wm.explorer_prompt.is_some() {
@@ -1572,6 +1913,17 @@ pub fn on_key_backspace() {
 pub fn on_key_enter() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if wm.start_open {
+            // Enter opens the first pinned entry matching the search.
+            if let Some(&first) = pinned_visible(wm).first() {
+                let action = PINNED_ITEMS[first].1;
+                set_start_open(wm, false);
+                serial_println!("WM start-menu closed (Enter)");
+                do_menu_action(d, wm, action);
+                compose(d, wm);
+            }
+            return;
+        }
         match focused_kind(wm) {
             Some(WinKind::Explorer) => {
                 if wm.explorer_prompt.is_some() {
@@ -1770,8 +2122,12 @@ pub fn on_escape() {
             wm.prompt_buf.clear();
             wm.confirm_delete = None;
             compose(d, wm);
+        } else if wm.calendar_open {
+            wm.calendar_open = false;
+            serial_println!("WM calendar closed (Esc)");
+            compose(d, wm);
         } else if wm.start_open {
-            wm.start_open = false;
+            set_start_open(wm, false);
             serial_println!("WM start-menu closed (Esc)");
             compose(d, wm);
         }
@@ -2616,7 +2972,7 @@ pub fn tick_second() {
         if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal && !w.minimized).cloned() {
             redraw_term_cmdline(d, wm, &win);
         }
-        draw_taskbar_clock(d);
+        draw_taskbar_clock(d, wm);
         if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {
             let (cx, cy, cw, ch) = win.client_rect();
             d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
