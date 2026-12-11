@@ -284,7 +284,7 @@ impl Display {
         }
     }
 
-    fn put_pixel(&mut self, x: usize, y: usize, (r, g, b): Color) {
+    pub fn put_pixel(&mut self, x: usize, y: usize, (r, g, b): Color) {
         if x >= self.width || y >= self.height {
             return;
         }

@@ -45,7 +45,7 @@ const TASKBTN_X0: i32 = 132;
 const TASKBTN_STRIDE: i32 = 176;
 const TASKBTN_W: i32 = 168;
 const MENU_W: i32 = 480;
-const MENU_H: i32 = 430;
+const MENU_H: i32 = 544;
 const MENU_X: i32 = 8;
 // Start-menu interior layout (Stage 8, two columns + search box).
 const MENU_SEARCH_Y: i32 = 56; // offset from menu top, height 30
@@ -93,13 +93,19 @@ enum CtxAction {
     OpenTerminal,
     CycleTheme,
     About,
+    Calculator,
+    Paint,
+    Minesweeper,
 }
 
-const CTX_ITEMS: [CtxAction; 4] = [
+const CTX_ITEMS: [CtxAction; 7] = [
     CtxAction::OpenFiles,
     CtxAction::OpenTerminal,
     CtxAction::CycleTheme,
     CtxAction::About,
+    CtxAction::Calculator,
+    CtxAction::Paint,
+    CtxAction::Minesweeper,
 ];
 
 fn ctx_height() -> i32 {
@@ -157,6 +163,10 @@ pub enum WinKind {
     Terminal,
     ControlPanel,
     TaskManager,
+    Calculator,
+    Paint,
+    ImageViewer,
+    Minesweeper,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -168,13 +178,16 @@ enum MenuAction {
     OpenClock,
     OpenControlPanel,
     OpenTaskManager,
+    OpenCalculator,
+    OpenPaint,
+    OpenMinesweeper,
     Separator,
     Restart,
     Shutdown,
 }
 
 /// Left column ("Pinned"): launch entries, filtered by the search box.
-const PINNED_ITEMS: [(&str, MenuAction); 7] = [
+const PINNED_ITEMS: [(&str, MenuAction); 10] = [
     ("Text Window", MenuAction::OpenText),
     ("Terminal", MenuAction::OpenTerminal),
     ("Files", MenuAction::OpenExplorer),
@@ -182,6 +195,9 @@ const PINNED_ITEMS: [(&str, MenuAction); 7] = [
     ("Clock", MenuAction::OpenClock),
     ("Control Panel", MenuAction::OpenControlPanel),
     ("Task Manager", MenuAction::OpenTaskManager),
+    ("Calculator", MenuAction::OpenCalculator),
+    ("Paint", MenuAction::OpenPaint),
+    ("Minesweeper", MenuAction::OpenMinesweeper),
 ];
 
 /// Right column: places first, then system actions (always visible).
@@ -228,6 +244,9 @@ fn action_kind(action: MenuAction) -> Option<WinKind> {
         MenuAction::OpenClock => Some(WinKind::Clock),
         MenuAction::OpenControlPanel => Some(WinKind::ControlPanel),
         MenuAction::OpenTaskManager => Some(WinKind::TaskManager),
+        MenuAction::OpenCalculator => Some(WinKind::Calculator),
+        MenuAction::OpenPaint => Some(WinKind::Paint),
+        MenuAction::OpenMinesweeper => Some(WinKind::Minesweeper),
         _ => None,
     }
 }
@@ -257,6 +276,10 @@ impl Window {
             WinKind::Terminal => ("Terminal", 180, 120, 680, 420),
             WinKind::ControlPanel => ("Control Panel", 220, 110, 640, 420),
             WinKind::TaskManager => ("Task Manager", 260, 130, 620, 420),
+            WinKind::Calculator => ("Calculator", 300, 150, 340, 380),
+            WinKind::Paint => ("Paint", 180, 100, 640, 440),
+            WinKind::ImageViewer => ("Image Viewer", 240, 110, 640, 440),
+            WinKind::Minesweeper => ("Minesweeper", 330, 140, 380, 420),
         };
         Window {
             id,
@@ -389,6 +412,42 @@ pub struct WindowManager {
     wallpaper_theme: u8,
     alt_tab_sel: Option<usize>,
     cp_section: u8,
+    // Stage 12: calculator (scaled-decimal i64, 4 decimal places).
+    calc_entry: String,
+    calc_acc: i64,
+    calc_op: Option<u8>,
+    calc_fresh: bool,
+    calc_error: bool,
+    // Stage 12: paint canvas (RGB565, PAINT_W x PAINT_H).
+    paint_buf: Vec<u8>,
+    paint_color: Color,
+    paint_drawing: bool,
+    paint_last: Option<(i32, i32)>,
+    // Stage 12: image viewer (decoded paint file).
+    img_buf: Vec<u8>,
+    img_w: u16,
+    img_h: u16,
+    img_msg: String,
+    // Stage 12: minesweeper.
+    mine_cells: Vec<bool>,
+    mine_revealed: Vec<bool>,
+    mine_flagged: Vec<bool>,
+    mine_started: bool,
+    mine_over: bool,
+    mine_won: bool,
+    mine_revealed_count: usize,
+    // Stage 12: login screen + CP account fields.
+    login_active: bool,
+    login_account: String,
+    login_user_buf: String,
+    login_pass_buf: String,
+    login_field: u8,
+    login_msg: String,
+    login_reset_armed: bool,
+    cp_field: Option<usize>,
+    cp_user_buf: String,
+    cp_pass_buf: String,
+    cp_msg: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -477,6 +536,37 @@ impl WindowManager {
             wallpaper_theme: 0,
             alt_tab_sel: None,
             cp_section: 0,
+            calc_entry: String::from("0"),
+            calc_acc: 0,
+            calc_op: None,
+            calc_fresh: true,
+            calc_error: false,
+            paint_buf: Vec::new(),
+            paint_color: (20, 20, 24),
+            paint_drawing: false,
+            paint_last: None,
+            img_buf: Vec::new(),
+            img_w: 0,
+            img_h: 0,
+            img_msg: String::new(),
+            mine_cells: Vec::new(),
+            mine_revealed: Vec::new(),
+            mine_flagged: Vec::new(),
+            mine_started: false,
+            mine_over: false,
+            mine_won: false,
+            mine_revealed_count: 0,
+            login_active: false,
+            login_account: String::new(),
+            login_user_buf: String::new(),
+            login_pass_buf: String::new(),
+            login_field: 1,
+            login_msg: String::new(),
+            login_reset_armed: false,
+            cp_field: None,
+            cp_user_buf: String::new(),
+            cp_pass_buf: String::new(),
+            cp_msg: String::new(),
         };
         // Load the persisted wallpaper theme (Stage 11): written by
         // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
@@ -496,6 +586,14 @@ impl WindowManager {
                     }
                 }
             }
+        }
+        // Stage 12: if an account file exists, boot into the login
+        // screen (input is routed there until sign-in succeeds).
+        if let Some(acct) = load_account() {
+            wm.login_active = true;
+            wm.login_account = acct.user.clone();
+            wm.login_user_buf = acct.user.clone();
+            serial_println!("WM login shown (account '{}')", acct.user);
         }
         let text = Window::new(wm.next_id, WinKind::Text);
         wm.next_id += 1;
@@ -959,7 +1057,7 @@ fn cp_theme_rect(win: &Window, i: i32) -> (i32, i32, i32, i32) {
 
 fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
     let (cx, cy, _cw, _ch) = win.client_rect();
-    let labels = ["Date & Time", "Display", "System"];
+    let labels = ["Date & Time", "Display", "System", "Account"];
     for (i, label) in labels.iter().enumerate() {
         let r = cp_section_rect(win, i as i32);
         if wm.cp_section as usize == i {
@@ -1004,7 +1102,7 @@ fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
             }
             d.draw_text(mx.max(0) as usize, (cy + 124 + 4 * 36 + 8).max(0) as usize, "Saved to /.config/theme.cfg - survives reboot.", DIM, 1);
         }
-        _ => {
+        2 => {
             let frames = memory::total_frames();
             let (used_e, total_e, used_s, total_s) = crate::fs::stats();
             let lines: [String; 6] = [
@@ -1019,17 +1117,141 @@ fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
                 d.draw_text(mx.max(0) as usize, (cy + 40 + (i as i32) * 34).max(0) as usize, line, PAPER, 2);
             }
         }
+        _ => {
+            // Account (section 3): create/change the login password.
+            // Stored as salt + iterated SHA-256 hash in
+            // /.config/user.cfg - never the plain password.
+            let has_acct = !wm.login_account.is_empty();
+            let status = if has_acct {
+                alloc::format!("Account: {} (login required at boot)", wm.login_account)
+            } else {
+                String::from("No password set - desktop opens directly")
+            };
+            d.draw_text(mx.max(0) as usize, (cy + 32).max(0) as usize, &status, PAPER, 2);
+            d.draw_text(mx.max(0) as usize, (cy + 80).max(0) as usize, "User name", DIM, 1);
+            let ur = cp_acct_user_rect(win);
+            d.fill_rounded_rect(ur.0.max(0) as usize, ur.1.max(0) as usize, ur.2 as usize, ur.3 as usize, 7, if wm.cp_field == Some(0) { (30, 44, 74) } else { (12, 16, 26) });
+            if wm.cp_field == Some(0) {
+                d.outline_rect(ur.0.max(0) as usize, ur.1.max(0) as usize, ur.2 as usize, ur.3 as usize, ACCENT, 1);
+            }
+            if wm.cp_user_buf.is_empty() {
+                d.draw_text((ur.0 + 12).max(0) as usize, (ur.1 + 8).max(0) as usize, "user name", DIM, 1);
+            } else {
+                d.draw_text((ur.0 + 12).max(0) as usize, (ur.1 + 7).max(0) as usize, &wm.cp_user_buf, PAPER, 2);
+            }
+            let pass_label = if has_acct { "New password" } else { "Password (min 4 chars)" };
+            d.draw_text(mx.max(0) as usize, (cy + 140).max(0) as usize, pass_label, DIM, 1);
+            let pr = cp_acct_pass_rect(win);
+            d.fill_rounded_rect(pr.0.max(0) as usize, pr.1.max(0) as usize, pr.2 as usize, pr.3 as usize, 7, if wm.cp_field == Some(1) { (30, 44, 74) } else { (12, 16, 26) });
+            if wm.cp_field == Some(1) {
+                d.outline_rect(pr.0.max(0) as usize, pr.1.max(0) as usize, pr.2 as usize, pr.3 as usize, ACCENT, 1);
+            }
+            let masked: String = "*".repeat(wm.cp_pass_buf.chars().count());
+            if masked.is_empty() {
+                d.draw_text((pr.0 + 12).max(0) as usize, (pr.1 + 8).max(0) as usize, "password", DIM, 1);
+            } else {
+                d.draw_text((pr.0 + 12).max(0) as usize, (pr.1 + 7).max(0) as usize, &masked, PAPER, 2);
+            }
+            let br = cp_acct_btn_rect(win);
+            d.fill_rounded_rect(br.0.max(0) as usize, br.1.max(0) as usize, br.2 as usize, br.3 as usize, 8, ACCENT);
+            let blabel = if has_acct { "Change password" } else { "Create account" };
+            let btw = (blabel.len() * 13) as i32;
+            d.draw_text((br.0 + (br.2 - btw) / 2).max(0) as usize, (br.1 + 9).max(0) as usize, blabel, (24, 18, 6), 2);
+            if !wm.cp_msg.is_empty() {
+                d.draw_text(mx.max(0) as usize, (cy + 252).max(0) as usize, &wm.cp_msg, DIM, 1);
+            }
+        }
     }
+}
+
+fn cp_acct_user_rect(win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 156, cy + 96, 320, 32)
+}
+fn cp_acct_pass_rect(win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 156, cy + 156, 320, 32)
+}
+fn cp_acct_btn_rect(win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 156, cy + 204, 220, 36)
+}
+
+fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
+    if wm.login_account.is_empty() {
+        let user = wm.cp_user_buf.trim().to_string();
+        if user.is_empty() || user.chars().count() > 20 || user.contains('=') || user.contains(' ') {
+            wm.cp_msg = String::from("User name: 1-20 chars, no spaces or '='");
+            compose(d, wm);
+            return;
+        }
+        if wm.cp_pass_buf.chars().count() < 4 {
+            wm.cp_msg = String::from("Password must be at least 4 characters");
+            compose(d, wm);
+            return;
+        }
+        let salt = make_salt();
+        let hash = crate::sha256::kdf(&salt, wm.cp_pass_buf.as_bytes(), LOGIN_ROUNDS);
+        match save_account(&user, &salt, &hash) {
+            Ok(()) => {
+                wm.login_account = user.clone();
+                wm.cp_pass_buf.clear();
+                wm.cp_field = None;
+                wm.cp_msg = alloc::format!("Account '{user}' created - login required after restart");
+                serial_println!("WM account created '{user}'");
+            }
+            Err(e) => wm.cp_msg = alloc::string::String::from(e),
+        }
+    } else {
+        if wm.cp_pass_buf.chars().count() < 4 {
+            wm.cp_msg = String::from("Password must be at least 4 characters");
+            compose(d, wm);
+            return;
+        }
+        let Some(acct) = load_account() else {
+            wm.cp_msg = String::from("Account file missing on disk");
+            compose(d, wm);
+            return;
+        };
+        let hash = crate::sha256::kdf(&acct.salt, wm.cp_pass_buf.as_bytes(), LOGIN_ROUNDS);
+        match save_account(&acct.user, &acct.salt, &hash) {
+            Ok(()) => {
+                wm.cp_pass_buf.clear();
+                wm.cp_field = None;
+                wm.cp_msg = String::from("Password changed");
+                serial_println!("WM account password changed");
+            }
+            Err(e) => wm.cp_msg = alloc::string::String::from(e),
+        }
+    }
+    compose(d, wm);
 }
 
 fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
     let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel).cloned() else { return };
-    for i in 0..3i32 {
+    for i in 0..4i32 {
         if in_rect(x, y, cp_section_rect(&win, i)) {
             wm.cp_section = i as u8;
-            let name = ["Date & Time", "Display", "System"][i as usize];
+            wm.cp_field = None;
+            let name = ["Date & Time", "Display", "System", "Account"][i as usize];
             serial_println!("WM cp section {name}");
             compose(d, wm);
+            return;
+        }
+    }
+    if wm.cp_section == 3 {
+        if wm.login_account.is_empty() && in_rect(x, y, cp_acct_user_rect(&win)) {
+            wm.cp_field = Some(0);
+            compose(d, wm);
+            return;
+        }
+        if in_rect(x, y, cp_acct_pass_rect(&win)) {
+            wm.cp_field = Some(1);
+            compose(d, wm);
+            return;
+        }
+        if in_rect(x, y, cp_acct_btn_rect(&win)) {
+            cp_account_submit(d, wm);
             return;
         }
     }
@@ -1150,6 +1372,937 @@ fn tm_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
     compose(d, wm);
 }
 
+// ---------------------------------------------- calculator (Stage 12)
+
+const CALC_SCALE: i64 = 10000;
+const CALC_GRID: [[&str; 4]; 5] = [
+    ["C", "CE", "/", "*"],
+    ["7", "8", "9", "-"],
+    ["4", "5", "6", "+"],
+    ["1", "2", "3", "="],
+    ["0", ".", "Del", "="],
+];
+
+fn calc_parse(entry: &str) -> i64 {
+    let (neg, s) = if let Some(rest) = entry.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, entry)
+    };
+    let (int_part, frac_part) = match s.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (s, ""),
+    };
+    let int_v: i64 = if int_part.is_empty() { 0 } else { int_part.parse().unwrap_or(0) };
+    let mut frac_v: i64 = 0;
+    let mut mult = CALC_SCALE / 10;
+    for c in frac_part.chars().take(4) {
+        if let Some(d) = c.to_digit(10) {
+            frac_v += (d as i64) * mult;
+            mult /= 10;
+        }
+    }
+    let v = int_v * CALC_SCALE + frac_v;
+    if neg { -v } else { v }
+}
+
+fn calc_format(v: i64) -> String {
+    let neg = v < 0;
+    let a = v.unsigned_abs();
+    let int_part = a / CALC_SCALE as u64;
+    let frac = a % CALC_SCALE as u64;
+    let mut s = String::new();
+    if neg {
+        s.push('-');
+    }
+    s.push_str(&int_part.to_string());
+    if frac != 0 {
+        let mut f = alloc::format!("{frac:04}");
+        while f.ends_with('0') {
+            f.pop();
+        }
+        s.push('.');
+        s.push_str(&f);
+    }
+    s
+}
+
+fn calc_apply(acc: i64, op: u8, val: i64) -> Option<i64> {
+    match op {
+        b'+' => Some(acc + val),
+        b'-' => Some(acc - val),
+        b'*' => Some((acc as i128 * val as i128 / CALC_SCALE as i128) as i64),
+        b'/' => {
+            if val == 0 {
+                None
+            } else {
+                Some((acc as i128 * CALC_SCALE as i128 / val as i128) as i64)
+            }
+        }
+        _ => Some(val),
+    }
+}
+
+fn calc_reset(wm: &mut WindowManager) {
+    wm.calc_entry = String::from("0");
+    wm.calc_acc = 0;
+    wm.calc_op = None;
+    wm.calc_fresh = true;
+    wm.calc_error = false;
+}
+
+fn calc_press(wm: &mut WindowManager, key: u8) {
+    if wm.calc_error && (key.is_ascii_digit() || key == b'.' || key == b'C') {
+        calc_reset(wm);
+        if key == b'C' {
+            return;
+        }
+    }
+    match key {
+        b'C' => calc_reset(wm),
+        b'E' => {
+            // Clear entry only.
+            wm.calc_entry = String::from("0");
+            wm.calc_fresh = true;
+            wm.calc_error = false;
+        }
+        b'D' => {
+            if !wm.calc_fresh {
+                wm.calc_entry.pop();
+                if wm.calc_entry.is_empty() || wm.calc_entry == "-" {
+                    wm.calc_entry = String::from("0");
+                    wm.calc_fresh = true;
+                }
+            }
+        }
+        b'0'..=b'9' => {
+            if wm.calc_fresh {
+                wm.calc_entry = String::from(key as char);
+                wm.calc_fresh = false;
+            } else if wm.calc_entry == "0" {
+                wm.calc_entry = String::from(key as char);
+            } else if wm.calc_entry.len() < 14 {
+                wm.calc_entry.push(key as char);
+            }
+        }
+        b'.' => {
+            if wm.calc_fresh {
+                wm.calc_entry = String::from("0.");
+                wm.calc_fresh = false;
+            } else if !wm.calc_entry.contains('.') && wm.calc_entry.len() < 14 {
+                wm.calc_entry.push('.');
+            }
+        }
+        b'+' | b'-' | b'*' | b'/' => {
+            if !wm.calc_fresh {
+                let val = calc_parse(&wm.calc_entry);
+                let result = match wm.calc_op {
+                    Some(p) => calc_apply(wm.calc_acc, p, val),
+                    None => Some(val),
+                };
+                match result {
+                    Some(r) => wm.calc_acc = r,
+                    None => {
+                        wm.calc_error = true;
+                        wm.calc_entry = String::from("Error");
+                        wm.calc_op = None;
+                        wm.calc_fresh = true;
+                        return;
+                    }
+                }
+            } else if wm.calc_op.is_none() && wm.calc_entry != "Error" {
+                wm.calc_acc = calc_parse(&wm.calc_entry);
+            }
+            wm.calc_op = Some(key);
+            wm.calc_fresh = true;
+        }
+        b'=' => {
+            if let Some(p) = wm.calc_op.take() {
+                let val = if wm.calc_fresh { wm.calc_acc } else { calc_parse(&wm.calc_entry) };
+                match calc_apply(wm.calc_acc, p, val) {
+                    Some(r) => {
+                        wm.calc_acc = r;
+                        wm.calc_entry = calc_format(r);
+                        wm.calc_fresh = true;
+                        serial_println!("WM calc result {}", wm.calc_entry);
+                    }
+                    None => {
+                        wm.calc_error = true;
+                        wm.calc_entry = String::from("Error");
+                        wm.calc_fresh = true;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn calc_display_text(wm: &WindowManager) -> String {
+    if wm.calc_error {
+        return String::from("Error");
+    }
+    if wm.calc_fresh && wm.calc_op.is_some() {
+        calc_format(wm.calc_acc)
+    } else {
+        wm.calc_entry.clone()
+    }
+}
+
+fn calc_btn_rect(win: &Window, row: i32, col: i32) -> (i32, i32, i32, i32) {
+    let (cx, cy, cw, _) = win.client_rect();
+    let bw = (cw - 32 - 3 * 8) / 4;
+    (cx + 16 + col * (bw + 8), cy + 84 + row * 52, bw, 44)
+}
+
+fn draw_calculator(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, _ch) = win.client_rect();
+    d.fill_rounded_rect((cx + 16).max(0) as usize, (cy + 16).max(0) as usize, (cw - 32).max(0) as usize, 52, 8, (10, 14, 24));
+    let text = calc_display_text(wm);
+    let tl = text.len() as i32;
+    let (tx, scale) = if tl > 10 {
+        (cx + cw - 24 - tl * 13, 2)
+    } else {
+        (cx + cw - 24 - tl * 20, 3)
+    };
+    d.draw_text(tx.max(0) as usize, (cy + 28) as usize, &text, PAPER, scale);
+    if let Some(op) = wm.calc_op {
+        let opl = alloc::format!("acc {} {}", calc_format(wm.calc_acc), op as char);
+        d.draw_text((cx + 24).max(0) as usize, (cy + 24) as usize, &opl, DIM, 1);
+    }
+    for (r, row) in CALC_GRID.iter().enumerate() {
+        for (c, label) in row.iter().enumerate() {
+            let (bx, by, bw, bh) = calc_btn_rect(win, r as i32, c as i32);
+            let is_op = matches!(*label, "+" | "-" | "*" | "/" | "=");
+            let col = if *label == "C" || *label == "CE" {
+                (150, 50, 44)
+            } else if is_op {
+                (255, 140, 40)
+            } else {
+                (52, 60, 80)
+            };
+            d.fill_rounded_rect(bx.max(0) as usize, by.max(0) as usize, bw as usize, bh as usize, 8, col);
+            d.blend_rounded_rect(bx.max(0) as usize, by.max(0) as usize, bw as usize, 12, WHITE, 30, 8);
+            let tw = (label.len() * 13) as i32;
+            d.draw_text((bx + (bw - tw) / 2).max(0) as usize, (by + 13) as usize, label, PAPER, 2);
+        }
+    }
+}
+
+fn calc_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Calculator).cloned() else { return };
+    for r in 0..5i32 {
+        for c in 0..4i32 {
+            if in_rect(x, y, calc_btn_rect(&win, r, c)) {
+                let label = CALC_GRID[r as usize][c as usize];
+                let key = match label {
+                    "Del" => b'D',
+                    "CE" => b'E',
+                    s if s.len() == 1 => s.as_bytes()[0],
+                    _ => b'?',
+                };
+                calc_press(wm, key);
+                compose(d, wm);
+                return;
+            }
+        }
+    }
+}
+
+// ------------------------------------------------- paint (Stage 12)
+
+const PAINT_W: usize = 500;
+const PAINT_H: usize = 280;
+const PAINT_BG: Color = (242, 242, 238);
+const PAINT_COLORS: [Color; 8] = [
+    (20, 20, 24),
+    (255, 59, 48),
+    (255, 140, 0),
+    (255, 214, 64),
+    (0, 200, 120),
+    (45, 127, 249),
+    (150, 90, 255),
+    (255, 105, 180),
+];
+
+fn rgb565(c: Color) -> u16 {
+    let r5 = (c.0 >> 3) as u16;
+    let g6 = (c.1 >> 2) as u16;
+    let b5 = (c.2 >> 3) as u16;
+    (r5 << 11) | (g6 << 5) | b5
+}
+fn from565(v: u16) -> Color {
+    let r5 = ((v >> 11) & 0x1F) as u8;
+    let g6 = ((v >> 5) & 0x3F) as u8;
+    let b5 = (v & 0x1F) as u8;
+    ((r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2))
+}
+
+fn ensure_paint_canvas(wm: &mut WindowManager) {
+    if wm.paint_buf.len() != PAINT_W * PAINT_H * 2 {
+        let bg = rgb565(PAINT_BG).to_le_bytes();
+        wm.paint_buf = alloc::vec![0u8; PAINT_W * PAINT_H * 2];
+        for px in wm.paint_buf.chunks_exact_mut(2) {
+            px.copy_from_slice(&bg);
+        }
+    }
+}
+
+fn paint_canvas_rect(win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 16, cy + 56, PAINT_W as i32, PAINT_H as i32)
+}
+fn paint_swatch_rect(win: &Window, i: i32) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 16 + i * 30, cy + 14, 24, 24)
+}
+fn paint_btn_rect(win: &Window, which: u8) -> (i32, i32, i32, i32) {
+    let (cx, cy, cw, _) = win.client_rect();
+    let x = match which {
+        0 => cx + 16 + 8 * 30 + 12, // Erase
+        1 => cx + cw - 176,          // Save
+        _ => cx + cw - 88,           // Clear
+    };
+    (x, cy + 12, 80, 28)
+}
+
+fn paint_plot(wm: &mut WindowManager, x: i32, y: i32) {
+    if x < 0 || y < 0 || x as usize >= PAINT_W || y as usize >= PAINT_H {
+        return;
+    }
+    let v = rgb565(wm.paint_color).to_le_bytes();
+    for dy in -2..=2i32 {
+        for dx in -2..=2i32 {
+            if dx * dx + dy * dy > 5 {
+                continue;
+            }
+            let (px, py) = (x + dx, y + dy);
+            if px >= 0 && py >= 0 && (px as usize) < PAINT_W && (py as usize) < PAINT_H {
+                let o = ((py as usize) * PAINT_W + px as usize) * 2;
+                if o + 1 < wm.paint_buf.len() {
+                    wm.paint_buf[o..o + 2].copy_from_slice(&v);
+                }
+            }
+        }
+    }
+}
+
+fn paint_stroke(wm: &mut WindowManager, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let steps = ((x1 - x0).abs()).max((y1 - y0).abs()).max(1);
+    for i in 0..=steps {
+        let x = x0 + (x1 - x0) * i / steps;
+        let y = y0 + (y1 - y0) * i / steps;
+        paint_plot(wm, x, y);
+    }
+}
+
+fn draw_paint_canvas_pixels(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (ox, oy, _, _) = paint_canvas_rect(win);
+    if wm.paint_buf.len() != PAINT_W * PAINT_H * 2 {
+        return;
+    }
+    for y in 0..PAINT_H {
+        let row = y * PAINT_W * 2;
+        for x in 0..PAINT_W {
+            let o = row + x * 2;
+            let v = u16::from_le_bytes([wm.paint_buf[o], wm.paint_buf[o + 1]]);
+            d.put_pixel((ox as usize) + x, (oy as usize) + y, from565(v));
+        }
+    }
+}
+
+fn draw_paint(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, _) = win.client_rect();
+    for i in 0..PAINT_COLORS.len() {
+        let r = paint_swatch_rect(win, i as i32);
+        d.fill_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, 5, PAINT_COLORS[i]);
+        if wm.paint_color == PAINT_COLORS[i] {
+            d.outline_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, ACCENT, 2);
+        }
+    }
+    for (which, label) in [(0u8, "Erase"), (1, "Save"), (2, "Clear")] {
+        let r = paint_btn_rect(win, which);
+        let col = if which == 1 { (40, 110, 70) } else { (52, 60, 80) };
+        d.fill_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, 7, col);
+        let tw = (label.len() * 8) as i32;
+        d.draw_text((r.0 + (r.2 - tw) / 2).max(0) as usize, (r.1 + 8).max(0) as usize, label, PAPER, 1);
+    }
+    let (ox, oy, ow, oh) = paint_canvas_rect(win);
+    d.outline_rect(ox.max(0) as usize, oy.max(0) as usize, ow as usize, oh as usize, (140, 150, 175), 1);
+    draw_paint_canvas_pixels(d, wm, win);
+    d.draw_text((cx + 16).max(0) as usize, (cy + 48).max(0) as usize, "Canvas saves to /drawing.rgb565", DIM, 1);
+    let _ = cw;
+}
+
+fn paint_save(wm: &mut WindowManager) {
+    ensure_paint_canvas(wm);
+    let mut data: Vec<u8> = Vec::new();
+    data.extend_from_slice(alloc::format!("WINPAINT1 {PAINT_W} {PAINT_H}\n").as_bytes());
+    data.extend_from_slice(&wm.paint_buf);
+    let idx = match crate::fs::find_child(0, "drawing.rgb565") {
+        Some(i) => i,
+        None => match crate::fs::create(0, "drawing.rgb565", false) {
+            Ok(i) => i,
+            Err(e) => {
+                serial_println!("WM paint save FAILED: {e}");
+                return;
+            }
+        },
+    };
+    match crate::fs::write_file(idx, &data) {
+        Ok(()) => {
+            serial_println!("WM paint saved /drawing.rgb565 ({} bytes)", data.len());
+        }
+        Err(e) => {
+            serial_println!("WM paint save FAILED: {e}");
+        }
+    }
+}
+
+fn paint_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Paint).cloned() else { return };
+    ensure_paint_canvas(wm);
+    for i in 0..PAINT_COLORS.len() {
+        if in_rect(x, y, paint_swatch_rect(&win, i as i32)) {
+            wm.paint_color = PAINT_COLORS[i];
+            compose(d, wm);
+            return;
+        }
+    }
+    for which in 0..3u8 {
+        if in_rect(x, y, paint_btn_rect(&win, which)) {
+            match which {
+                0 => wm.paint_color = PAINT_BG,
+                1 => paint_save(wm),
+                _ => {
+                    let bg = rgb565(PAINT_BG).to_le_bytes();
+                    for px in wm.paint_buf.chunks_exact_mut(2) {
+                        px.copy_from_slice(&bg);
+                    }
+                    serial_println!("WM paint cleared");
+                }
+            }
+            compose(d, wm);
+            return;
+        }
+    }
+    let (ox, oy, ow, oh) = paint_canvas_rect(&win);
+    if in_rect(x, y, (ox, oy, ow, oh)) {
+        let (rx, ry) = (x - ox, y - oy);
+        wm.paint_drawing = true;
+        wm.paint_last = Some((rx, ry));
+        paint_plot(wm, rx, ry);
+    }
+    compose(d, wm);
+}
+
+// ---------------------------------------------- image viewer (Stage 12)
+
+fn open_image_viewer(wm: &mut WindowManager, idx: usize) {
+    let name = crate::fs::entry_name(idx);
+    let mut buf: Vec<u8> = Vec::new();
+    let parsed = crate::fs::read_file(idx, &mut buf).map(|_| {
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let nl = text.find('\n').ok_or("bad paint file header")?;
+        let head = &text[..nl];
+        let mut parts = head.split_whitespace();
+        if parts.next() != Some("WINPAINT1") {
+            return Err("not a Paint file");
+        }
+        let w: usize = parts.next().and_then(|s| s.parse().ok()).ok_or("bad width")?;
+        let h: usize = parts.next().and_then(|s| s.parse().ok()).ok_or("bad height")?;
+        let data_start = nl + 1;
+        if buf.len() < data_start + w * h * 2 {
+            return Err("paint file truncated");
+        }
+        Ok((w as u16, h as u16, buf[data_start..].to_vec()))
+    });
+    match parsed {
+        Ok(Ok((w, h, data))) => {
+            wm.img_buf = data;
+            wm.img_w = w;
+            wm.img_h = h;
+            wm.img_msg.clear();
+            serial_println!("WM imageviewer {} ({}x{})", crate::fs::path_of(idx), w, h);
+        }
+        Ok(Err(e)) => {
+            wm.img_buf.clear();
+            wm.img_w = 0;
+            wm.img_h = 0;
+            wm.img_msg = alloc::format!("{e}: {name}");
+            serial_println!("WM imageviewer FAILED {e}");
+        }
+        Err(e) => {
+            wm.img_buf.clear();
+            wm.img_msg = alloc::string::String::from(e);
+        }
+    }
+    let id = open_or_focus(wm, WinKind::ImageViewer);
+    if let Some(pos) = wm.find_pos(id) {
+        wm.windows[pos].title = alloc::format!("Image Viewer - {name}");
+    }
+}
+
+fn draw_image_viewer(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    if !wm.img_msg.is_empty() {
+        d.draw_text((cx + 16).max(0) as usize, (cy + 16).max(0) as usize, &wm.img_msg, RED, 2);
+        return;
+    }
+    if wm.img_buf.is_empty() || wm.img_w == 0 || wm.img_h == 0 {
+        d.draw_text((cx + 16).max(0) as usize, (cy + 16).max(0) as usize, "No image loaded", DIM, 2);
+        return;
+    }
+    let (iw, ih) = (wm.img_w as i32, wm.img_h as i32);
+    let avail_w = (cw - 24).max(1);
+    let avail_h = (ch - 24).max(1);
+    let mut dw = avail_w;
+    let mut dh = dw * ih / iw.max(1);
+    if dh > avail_h {
+        dh = avail_h;
+        dw = dh * iw / ih.max(1);
+    }
+    let ox = cx + (cw - dw) / 2;
+    let oy = cy + (ch - dh) / 2;
+    for dy in 0..dh.max(0) {
+        let sy = (dy * ih / dh.max(1)).min(ih - 1).max(0) as usize;
+        for dx in 0..dw.max(0) {
+            let sx = (dx * iw / dw.max(1)).min(iw - 1).max(0) as usize;
+            let o = (sy * iw as usize + sx) * 2;
+            if o + 1 < wm.img_buf.len() {
+                let v = u16::from_le_bytes([wm.img_buf[o], wm.img_buf[o + 1]]);
+                d.put_pixel((ox + dx).max(0) as usize, (oy + dy).max(0) as usize, from565(v));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------- minesweeper (Stage 12)
+
+const MINE_W: usize = 9;
+const MINE_H: usize = 9;
+const MINE_COUNT: usize = 10;
+const MINE_CELL: i32 = 34;
+
+fn ensure_minesweeper(wm: &mut WindowManager) {
+    if wm.mine_cells.is_empty() {
+        reset_minesweeper(wm);
+    }
+}
+fn reset_minesweeper(wm: &mut WindowManager) {
+    wm.mine_cells = alloc::vec![false; MINE_W * MINE_H];
+    wm.mine_revealed = alloc::vec![false; MINE_W * MINE_H];
+    wm.mine_flagged = alloc::vec![false; MINE_W * MINE_H];
+    wm.mine_started = false;
+    wm.mine_over = false;
+    wm.mine_won = false;
+    wm.mine_revealed_count = 0;
+    serial_println!("WM minesweeper new-game");
+}
+fn mine_place(wm: &mut WindowManager, safe: usize) {
+    let dt = rtc::read();
+    let mut state = (dt.sec as u32)
+        .wrapping_add((dt.min as u32) << 8)
+        .wrapping_add((dt.hour as u32) << 16)
+        .wrapping_add((dt.day as u32) << 24)
+        .wrapping_add(wm.tick_count.wrapping_mul(0x9E3779B1))
+        .wrapping_add(0x2545F491);
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    let (sx, sy) = ((safe % MINE_W) as i32, (safe / MINE_W) as i32);
+    let mut cand: Vec<usize> = Vec::new();
+    for i in 0..MINE_W * MINE_H {
+        let (x, y) = ((i % MINE_W) as i32, (i / MINE_W) as i32);
+        if (x - sx).abs() <= 1 && (y - sy).abs() <= 1 {
+            continue;
+        }
+        cand.push(i);
+    }
+    for i in (1..cand.len()).rev() {
+        let j = (rnd() as usize) % (i + 1);
+        cand.swap(i, j);
+    }
+    for &c in cand.iter().take(MINE_COUNT) {
+        wm.mine_cells[c] = true;
+    }
+    wm.mine_started = true;
+}
+fn mine_neighbors(wm: &WindowManager, idx: usize) -> usize {
+    let (x, y) = ((idx % MINE_W) as i32, (idx / MINE_W) as i32);
+    let mut n = 0;
+    for dy in -1..=1i32 {
+        for dx in -1..=1i32 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let (nx, ny) = (x + dx, y + dy);
+            if nx >= 0 && ny >= 0 && (nx as usize) < MINE_W && (ny as usize) < MINE_H {
+                if wm.mine_cells[ny as usize * MINE_W + nx as usize] {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+fn mine_reveal(wm: &mut WindowManager, idx: usize) {
+    if wm.mine_over || wm.mine_revealed[idx] || wm.mine_flagged[idx] {
+        return;
+    }
+    if !wm.mine_started {
+        mine_place(wm, idx);
+    }
+    if wm.mine_cells[idx] {
+        wm.mine_over = true;
+        wm.mine_revealed[idx] = true;
+        serial_println!("WM minesweeper boom idx={idx}");
+        return;
+    }
+    let mut stack: Vec<usize> = alloc::vec![idx];
+    while let Some(cur) = stack.pop() {
+        if wm.mine_revealed[cur] || wm.mine_flagged[cur] {
+            continue;
+        }
+        wm.mine_revealed[cur] = true;
+        wm.mine_revealed_count += 1;
+        if mine_neighbors(wm, cur) == 0 {
+            let (x, y) = ((cur % MINE_W) as i32, (cur / MINE_W) as i32);
+            for dy in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && (nx as usize) < MINE_W && (ny as usize) < MINE_H {
+                        let n = ny as usize * MINE_W + nx as usize;
+                        if !wm.mine_revealed[n] && !wm.mine_flagged[n] {
+                            stack.push(n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serial_println!("WM minesweeper reveal idx={idx} opened={}", wm.mine_revealed_count);
+    if wm.mine_revealed_count >= MINE_W * MINE_H - MINE_COUNT {
+        wm.mine_won = true;
+        wm.mine_over = true;
+        serial_println!("WM minesweeper won");
+    }
+}
+fn mine_flag_toggle(wm: &mut WindowManager, idx: usize) {
+    if wm.mine_over || wm.mine_revealed[idx] {
+        return;
+    }
+    wm.mine_flagged[idx] = !wm.mine_flagged[idx];
+    serial_println!(
+        "WM minesweeper flag idx={idx} {}",
+        if wm.mine_flagged[idx] { "on" } else { "off" }
+    );
+}
+fn mine_grid_origin(win: &Window) -> (i32, i32) {
+    let (cx, cy, cw, _) = win.client_rect();
+    let gw = (MINE_W as i32) * MINE_CELL;
+    (cx + (cw - gw) / 2, cy + 64)
+}
+fn mine_newgame_rect(win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, cw, _) = win.client_rect();
+    (cx + cw - 118, cy + 12, 102, 28)
+}
+fn mine_cell_at(win: &Window, x: i32, y: i32) -> Option<usize> {
+    let (gx, gy) = mine_grid_origin(win);
+    if x < gx || y < gy {
+        return None;
+    }
+    let col = (x - gx) / MINE_CELL;
+    let row = (y - gy) / MINE_CELL;
+    if col < 0 || row < 0 || col as usize >= MINE_W || row as usize >= MINE_H {
+        return None;
+    }
+    Some(row as usize * MINE_W + col as usize)
+}
+fn draw_minesweeper(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, _) = win.client_rect();
+    let flags = wm.mine_flagged.iter().filter(|&&f| f).count();
+    let status = if wm.mine_won {
+        String::from("You win! Click New Game.")
+    } else if wm.mine_over {
+        String::from("Boom! Click New Game to retry.")
+    } else if !wm.mine_started {
+        String::from("Click a square to start (first click is safe)")
+    } else {
+        alloc::format!("{} mines left", MINE_COUNT - flags.min(MINE_COUNT))
+    };
+    d.draw_text((cx + 16).max(0) as usize, (cy + 18).max(0) as usize, &status, PAPER, 1);
+    let nr = mine_newgame_rect(win);
+    d.fill_rounded_rect(nr.0.max(0) as usize, nr.1.max(0) as usize, nr.2 as usize, nr.3 as usize, 7, (52, 60, 80));
+    d.draw_text((nr.0 + 14).max(0) as usize, (nr.1 + 8).max(0) as usize, "New Game", PAPER, 1);
+    let (gx, gy) = mine_grid_origin(win);
+    for row in 0..MINE_H {
+        for col in 0..MINE_W {
+            let idx = row * MINE_W + col;
+            let x = gx + (col as i32) * MINE_CELL;
+            let y = gy + (row as i32) * MINE_CELL;
+            let (xu, yu) = (x.max(0) as usize, y.max(0) as usize);
+            let revealed = wm.mine_revealed[idx] || (wm.mine_over && wm.mine_cells[idx]);
+            if !revealed {
+                d.fill_rounded_rect(xu, yu, (MINE_CELL - 3) as usize, (MINE_CELL - 3) as usize, 5, (86, 98, 128));
+                d.blend_rounded_rect(xu, yu, (MINE_CELL - 3) as usize, 8, WHITE, 46, 5);
+                if wm.mine_flagged[idx] {
+                    d.draw_text(xu + 10, yu + 8, "F", RED, 2);
+                }
+            } else if wm.mine_cells[idx] {
+                d.fill_rounded_rect(xu, yu, (MINE_CELL - 3) as usize, (MINE_CELL - 3) as usize, 5, (70, 36, 36));
+                d.disc(x + 15, y + 15, 8, (18, 20, 28));
+                d.disc(x + 12, y + 12, 2, WHITE);
+            } else {
+                d.fill_rounded_rect(xu, yu, (MINE_CELL - 3) as usize, (MINE_CELL - 3) as usize, 5, (30, 34, 48));
+                let n = mine_neighbors(wm, idx);
+                if n > 0 {
+                    let colr = match n {
+                        1 => (110, 170, 255),
+                        2 => (120, 255, 190),
+                        3 => (255, 120, 110),
+                        4 => (190, 140, 255),
+                        _ => (255, 210, 120),
+                    };
+                    let mut sbuf = [0u8; 1];
+                    sbuf[0] = b'0' + n as u8;
+                    let s = core::str::from_utf8(&sbuf).unwrap_or("");
+                    d.draw_text(xu + 11, yu + 8, s, colr, 2);
+                }
+            }
+        }
+    }
+    let _ = cw;
+}
+fn mine_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Minesweeper).cloned() else { return };
+    ensure_minesweeper(wm);
+    if in_rect(x, y, mine_newgame_rect(&win)) {
+        reset_minesweeper(wm);
+        compose(d, wm);
+        return;
+    }
+    if let Some(idx) = mine_cell_at(&win, x, y) {
+        mine_reveal(wm, idx);
+    }
+    compose(d, wm);
+}
+
+// ---------------------------------------------- login screen (Stage 12)
+
+const LOGIN_ROUNDS: usize = 1000;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for b in bytes {
+        s.push_str(&alloc::format!("{b:02x}"));
+    }
+    s
+}
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let hi = (b[i] as char).to_digit(16)? as u8;
+        let lo = (b[i + 1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+struct Account {
+    user: String,
+    salt: Vec<u8>,
+    hash: [u8; 32],
+}
+
+fn load_account() -> Option<Account> {
+    let idx = crate::fs::resolve("/.config/user.cfg", 0)?;
+    let mut buf: Vec<u8> = Vec::new();
+    crate::fs::read_file(idx, &mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let mut user = String::new();
+    let mut salt: Vec<u8> = Vec::new();
+    let mut hash: Option<Vec<u8>> = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("user=") {
+            user = String::from(v.trim());
+        } else if let Some(v) = line.strip_prefix("salt=") {
+            salt = hex_decode(v.trim())?;
+        } else if let Some(v) = line.strip_prefix("hash=") {
+            hash = hex_decode(v.trim());
+        }
+    }
+    let hv = hash?;
+    if hv.len() != 32 || user.is_empty() {
+        return None;
+    }
+    let mut h = [0u8; 32];
+    h.copy_from_slice(&hv);
+    Some(Account { user, salt, hash: h })
+}
+
+fn save_account(user: &str, salt: &[u8], hash: &[u8; 32]) -> Result<(), &'static str> {
+    let cfg = match crate::fs::find_child(0, ".config") {
+        Some(i) => i,
+        None => crate::fs::create(0, ".config", true)?,
+    };
+    let file = match crate::fs::find_child(cfg, "user.cfg") {
+        Some(i) => i,
+        None => crate::fs::create(cfg, "user.cfg", false)?,
+    };
+    let content = alloc::format!("user={user}\nsalt={}\nhash={}\n", hex_encode(salt), hex_encode(hash));
+    crate::fs::write_file(file, content.as_bytes())
+}
+
+fn make_salt() -> Vec<u8> {
+    let dt = rtc::read();
+    let mut state = (dt.sec as u32)
+        .wrapping_add((dt.min as u32) << 8)
+        .wrapping_add((dt.hour as u32) << 16)
+        .wrapping_add((dt.day as u32) << 24)
+        .wrapping_add((dt.month as u32) << 4)
+        .wrapping_add((dt.year as u32).wrapping_mul(7919))
+        .wrapping_add(0x2545F491);
+    let mut out: Vec<u8> = Vec::new();
+    while out.len() < 16 {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        out.extend_from_slice(&state.to_le_bytes());
+    }
+    out.truncate(16);
+    out
+}
+
+fn login_rects(sw: i32, sh: i32) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32), (i32, i32, i32, i32)) {
+    let pw = 380;
+    let ph = 320;
+    let px = (sw - pw) / 2;
+    let py = (sh - TASKBAR_H - ph) / 2;
+    let panel = (px, py, pw, ph);
+    let user_r = (px + 40, py + 108, pw - 80, 34);
+    let pass_r = (px + 40, py + 168, pw - 80, 34);
+    let btn_r = (px + 40, py + 218, pw - 80, 36);
+    let reset_r = (px + 40, py + ph - 36, pw - 80, 24);
+    (panel, user_r, pass_r, btn_r, reset_r)
+}
+
+fn draw_login(d: &mut Display, wm: &WindowManager) {
+    if !wm.login_active {
+        return;
+    }
+    let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    d.blend_rect(0, 0, sw as usize, sh as usize, (8, 10, 18), 175);
+    let (panel, user_r, pass_r, btn_r, reset_r) = login_rects(sw, sh);
+    let (px, py, pw, ph) = panel;
+    d.blend_rounded_rect((px + 10).max(0) as usize, (py + 12).max(0) as usize, pw as usize, ph as usize, BLACK, 110, 14);
+    d.fill_rounded_rect(px.max(0) as usize, py.max(0) as usize, pw as usize, ph as usize, 14, (90, 140, 220));
+    d.blend_rounded_rect_glass((px + 1).max(0) as usize, (py + 1).max(0) as usize, (pw - 2) as usize, (ph - 2) as usize, (20, 26, 40), 232, 13, true, true);
+    draw_logo(d, px + pw / 2 - 20, py + 18, 40);
+    d.draw_text_bold((px + pw / 2 - 52).max(0) as usize, (py + 64).max(0) as usize, "WinRus", PAPER, 3);
+    d.draw_text((px + 40).max(0) as usize, (py + 92).max(0) as usize, "User name", DIM, 1);
+    d.draw_text((px + 40).max(0) as usize, (py + 152).max(0) as usize, "Password", DIM, 1);
+    let field = |d: &mut Display, r: (i32, i32, i32, i32), focused: bool, text: &str, placeholder: &str| {
+        d.fill_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, 7, if focused { (30, 44, 74) } else { (12, 16, 26) });
+        if focused {
+            d.outline_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, ACCENT, 1);
+        }
+        if text.is_empty() {
+            d.draw_text((r.0 + 12).max(0) as usize, (r.1 + 9).max(0) as usize, placeholder, DIM, 1);
+        } else {
+            d.draw_text((r.0 + 12).max(0) as usize, (r.1 + 8).max(0) as usize, text, PAPER, 2);
+        }
+    };
+    field(d, user_r, wm.login_field == 0, &wm.login_user_buf, "user name");
+    let masked: String = "*".repeat(wm.login_pass_buf.chars().count());
+    field(d, pass_r, wm.login_field == 1, &masked, "password (Enter to sign in)");
+    d.fill_rounded_rect(btn_r.0.max(0) as usize, btn_r.1.max(0) as usize, btn_r.2 as usize, btn_r.3 as usize, 8, ACCENT);
+    let btw = 9 * 13;
+    d.draw_text((btn_r.0 + (btn_r.2 - btw) / 2).max(0) as usize, (btn_r.1 + 9).max(0) as usize, "Sign in", (24, 18, 6), 2);
+    if !wm.login_msg.is_empty() {
+        d.draw_text((px + 40).max(0) as usize, (py + 262).max(0) as usize, &wm.login_msg, RED, 1);
+    }
+    let reset_label = if wm.login_reset_armed {
+        "Click again to delete the account file"
+    } else {
+        "Forgot password? Reset account"
+    };
+    let rtw = (reset_label.len() * 8) as i32;
+    d.draw_text((reset_r.0 + (reset_r.2 - rtw) / 2).max(0) as usize, reset_r.1.max(0) as usize, reset_label, DIM, 1);
+}
+
+fn attempt_login(d: &mut Display, wm: &mut WindowManager) {
+    let Some(acct) = load_account() else {
+        // No account on disk: nothing to verify against.
+        wm.login_active = false;
+        serial_println!("WM login skipped (no account)");
+        compose(d, wm);
+        return;
+    };
+    let digest = crate::sha256::kdf(&acct.salt, wm.login_pass_buf.as_bytes(), LOGIN_ROUNDS);
+    let user_ok = wm.login_user_buf == acct.user;
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= digest[i] ^ acct.hash[i];
+    }
+    if user_ok && diff == 0 {
+        wm.login_active = false;
+        wm.login_pass_buf.clear();
+        wm.login_msg.clear();
+        serial_println!("WM login success '{}'", acct.user);
+    } else {
+        wm.login_pass_buf.clear();
+        wm.login_msg = String::from("Incorrect user name or password");
+        serial_println!("WM login failed");
+    }
+    compose(d, wm);
+}
+
+fn login_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    let (_panel, user_r, pass_r, btn_r, reset_r) = login_rects(sw, sh);
+    if in_rect(x, y, reset_r) {
+        if wm.login_reset_armed {
+            if let Some(idx) = crate::fs::resolve("/.config/user.cfg", 0) {
+                let _ = crate::fs::delete(idx);
+            }
+            wm.login_active = false;
+            wm.login_account.clear();
+            wm.login_reset_armed = false;
+            wm.login_pass_buf.clear();
+            serial_println!("WM account reset (user.cfg deleted)");
+        } else {
+            wm.login_reset_armed = true;
+            wm.login_msg = String::from("Owner recovery: deletes the password file");
+            serial_println!("WM login reset armed");
+        }
+        compose(d, wm);
+        return;
+    }
+    if in_rect(x, y, btn_r) {
+        attempt_login(d, wm);
+        return;
+    }
+    if in_rect(x, y, user_r) {
+        wm.login_field = 0;
+    } else if in_rect(x, y, pass_r) {
+        wm.login_field = 1;
+    }
+    compose(d, wm);
+}
+
 // ---------------------------------------------- wallpaper themes (Stage 9)
 
 fn apply_wallpaper_theme(d: &mut Display, wm: &WindowManager) {
@@ -1223,6 +2376,9 @@ fn ctx_item_label(wm: &WindowManager, action: CtxAction) -> String {
             s
         }
         CtxAction::About => String::from("About WinRus"),
+        CtxAction::Calculator => String::from("Calculator"),
+        CtxAction::Paint => String::from("Paint"),
+        CtxAction::Minesweeper => String::from("Minesweeper"),
     }
 }
 
@@ -1266,11 +2422,34 @@ fn do_ctx_action(d: &mut Display, wm: &mut WindowManager, action: CtxAction) {
         CtxAction::About => {
             open_or_focus(wm, WinKind::About);
         }
+        CtxAction::Calculator => {
+            open_or_focus(wm, WinKind::Calculator);
+        }
+        CtxAction::Paint => {
+            ensure_paint_canvas(wm);
+            open_or_focus(wm, WinKind::Paint);
+        }
+        CtxAction::Minesweeper => {
+            ensure_minesweeper(wm);
+            open_or_focus(wm, WinKind::Minesweeper);
+        }
     }
 }
 
 fn handle_right_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    if wm.login_active {
+        return;
+    }
     let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    // Minesweeper: right-click flags a square instead of the menu.
+    if let Some(ms) = wm.windows.iter().find(|w| w.kind == WinKind::Minesweeper && !w.minimized && w.contains(x, y)).cloned() {
+        ensure_minesweeper(wm);
+        if let Some(idx) = mine_cell_at(&ms, x, y) {
+            mine_flag_toggle(wm, idx);
+            compose(d, wm);
+        }
+        return;
+    }
     if y >= taskbar_y(sh) && wm.ctx_menu.is_none() {
         return; // taskbar right-clicks do nothing (no dead entries shown)
     }
@@ -1413,8 +2592,40 @@ fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
             d.line(x + 7, y + 11, x + 9, y + 6, (120, 255, 190));
             d.line(x + 9, y + 6, x + 12, y + 6, (120, 255, 190));
         }
+        WinKind::Calculator => {
+            d.outline_rect(x as usize, y as usize, 12, 12, PAPER, 1);
+            d.fill_rect((x + 2) as usize, (y + 2) as usize, 8, 3, (255, 176, 66));
+            for r in 0..2 {
+                for c in 0..3 {
+                    d.fill_rect((x + 2 + c * 3) as usize, (y + 7 + r * 3) as usize, 2, 2, PAPER);
+                }
+            }
+        }
+        WinKind::Paint => {
+            d.disc(x + 3, y + 8, 3, (255, 59, 48));
+            d.disc(x + 8, y + 3, 3, (45, 127, 249));
+            d.disc(x + 9, y + 9, 3, (255, 176, 66));
+            d.line(x + 8, y + 7, x + 12, y + 1, PAPER);
+        }
+        WinKind::ImageViewer => {
+            d.outline_rect(x as usize, y as usize, 12, 12, PAPER, 1);
+            d.disc(x + 3, y + 4, 2, (255, 176, 66));
+            d.line(x + 1, y + 11, x + 5, y + 7, (120, 255, 190));
+            d.line(x + 5, y + 7, x + 8, y + 10, (120, 255, 190));
+            d.line(x + 8, y + 10, x + 11, y + 8, (120, 255, 190));
+        }
+        WinKind::Minesweeper => {
+            d.disc(x + 6, y + 6, 5, (40, 44, 58));
+            for a in 0..8 {
+                let (dx, dy) = MINE_DIRS[a];
+                d.line(x + 6 + dx * 5, y + 6 + dy * 5, x + 6 + dx * 7, y + 6 + dy * 7, PAPER);
+            }
+            d.disc(x + 4, y + 4, 1, WHITE);
+        }
     }
 }
+
+const MINE_DIRS: [(i32, i32); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
 
 fn draw_start_button(d: &mut Display, wm: &WindowManager) {
     let (_, sh) = d.dimensions();
@@ -1718,6 +2929,10 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::Terminal => draw_term_grid(d, wm, win),
         WinKind::ControlPanel => draw_control_panel(d, wm, win),
         WinKind::TaskManager => draw_task_manager(d, wm, win),
+        WinKind::Calculator => draw_calculator(d, wm, win),
+        WinKind::Paint => draw_paint(d, wm, win),
+        WinKind::ImageViewer => draw_image_viewer(d, wm, win),
+        WinKind::Minesweeper => draw_minesweeper(d, wm, win),
     }
 }
 
@@ -1742,6 +2957,9 @@ fn compose(d: &mut Display, wm: &mut WindowManager) {
     }
     if wm.alt_tab_sel.is_some() {
         draw_alt_tab_switcher(d, wm);
+    }
+    if wm.login_active {
+        draw_login(d, wm);
     }
     d.mouse_draw();
     d.present();
@@ -1875,6 +3093,17 @@ fn do_menu_action(d: &mut Display, wm: &mut WindowManager, action: MenuAction) {
         MenuAction::OpenTaskManager => {
             open_or_focus(wm, WinKind::TaskManager);
         }
+        MenuAction::OpenCalculator => {
+            open_or_focus(wm, WinKind::Calculator);
+        }
+        MenuAction::OpenPaint => {
+            ensure_paint_canvas(wm);
+            open_or_focus(wm, WinKind::Paint);
+        }
+        MenuAction::OpenMinesweeper => {
+            ensure_minesweeper(wm);
+            open_or_focus(wm, WinKind::Minesweeper);
+        }
         MenuAction::Separator => {}
         MenuAction::Restart => do_restart(),
         MenuAction::Shutdown => do_shutdown(),
@@ -1969,6 +3198,11 @@ fn icon_click(d: &mut Display, wm: &mut WindowManager, idx: usize) {
 
 fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
     let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    // Login screen blocks everything else until signed in.
+    if wm.login_active {
+        login_press(d, wm, x, y);
+        return;
+    }
     // Context menu is topmost: item click runs it, any other left
     // click just dismisses the menu (consumed).
     if wm.ctx_menu.is_some() {
@@ -2154,6 +3388,18 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
         if win.kind == WinKind::TaskManager {
             tm_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::Calculator {
+            calc_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::Paint {
+            paint_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::Minesweeper {
+            mine_client_click(d, wm, x, y);
             return;
         }
         // Client area: focus only (already raised above).
@@ -2350,6 +3596,30 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
             Drag::None => {}
         }
 
+        // Paint freehand stroke while the left button is held.
+        if wm.paint_drawing {
+            if released & 1 != 0 {
+                wm.paint_drawing = false;
+                wm.paint_last = None;
+            } else if buttons & 1 != 0 {
+                if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Paint).cloned() {
+                    let (ox, oy, ow, oh) = paint_canvas_rect(&win);
+                    let (rx, ry) = (cx_i - ox, cy_i - oy);
+                    if rx >= 0 && ry >= 0 && rx < ow && ry < oh {
+                        let was = d.hide_cursor();
+                        match wm.paint_last {
+                            Some((lx, ly)) => paint_stroke(wm, lx, ly, rx, ry),
+                            None => paint_plot(wm, rx, ry),
+                        }
+                        wm.paint_last = Some((rx, ry));
+                        draw_paint_canvas_pixels(d, wm, &win);
+                        d.show_cursor(was);
+                    }
+                    d.present();
+                    return (cx, cy);
+                }
+            }
+        }
         if pressed & 2 != 0 {
             handle_right_press(d, wm, cx_i, cy_i);
             return (cx, cy);
@@ -2359,6 +3629,10 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
             return (cx, cy);
         }
 
+        if wm.login_active {
+            d.present();
+            return (cx, cy);
+        }
         // Hover tracking: context menu, start menu items, title-bar
         // buttons, taskbar buttons. Redraw only affected elements.
         if wm.ctx_menu.is_some() {
@@ -2551,6 +3825,18 @@ pub fn on_key_char(ch: char, ctrl: bool) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
         let kind = focused_kind(wm);
+        if wm.login_active {
+            if wm.login_field == 0 {
+                if wm.login_user_buf.chars().count() < 20 {
+                    wm.login_user_buf.push(ch);
+                }
+            } else if wm.login_pass_buf.chars().count() < 32 {
+                wm.login_pass_buf.push(ch);
+            }
+            wm.login_reset_armed = false;
+            compose(d, wm);
+            return;
+        }
         if ctrl {
             if ch == 's' && kind == Some(WinKind::Notepad) {
                 save_notepad(wm);
@@ -2568,6 +3854,31 @@ pub fn on_key_char(ch: char, ctrl: bool) {
                 wm.explorer_sel = entries.first().map(|e| e.0);
                 wm.explorer_msg = alloc::format!("Selected {} item(s)", wm.explorer_multi.len());
                 serial_println!("WM explorer select-all {}", wm.explorer_multi.len());
+                compose(d, wm);
+            }
+            return;
+        }
+        // Control Panel account fields take printable keys while focused.
+        if kind == Some(WinKind::ControlPanel) && wm.cp_section == 3 {
+            if let Some(f) = wm.cp_field {
+                if f == 0 && wm.login_account.is_empty() && wm.cp_user_buf.chars().count() < 20 {
+                    wm.cp_user_buf.push(ch);
+                }
+                if f == 1 && wm.cp_pass_buf.chars().count() < 32 {
+                    wm.cp_pass_buf.push(ch);
+                }
+                compose(d, wm);
+                return;
+            }
+        }
+        if kind == Some(WinKind::Calculator) {
+            let key = match ch {
+                '0'..='9' | '.' | '+' | '-' | '*' | '/' => ch as u8,
+                'c' | 'C' => b'C',
+                _ => b'?',
+            };
+            if key != b'?' {
+                calc_press(wm, key);
                 compose(d, wm);
             }
             return;
@@ -2630,6 +3941,31 @@ pub fn on_key_char(ch: char, ctrl: bool) {
 pub fn on_key_backspace() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if wm.login_active {
+            if wm.login_field == 0 {
+                wm.login_user_buf.pop();
+            } else {
+                wm.login_pass_buf.pop();
+            }
+            compose(d, wm);
+            return;
+        }
+        if focused_kind(wm) == Some(WinKind::ControlPanel) && wm.cp_section == 3 {
+            if let Some(f) = wm.cp_field {
+                if f == 0 {
+                    wm.cp_user_buf.pop();
+                } else {
+                    wm.cp_pass_buf.pop();
+                }
+                compose(d, wm);
+                return;
+            }
+        }
+        if focused_kind(wm) == Some(WinKind::Calculator) {
+            calc_press(wm, b'D');
+            compose(d, wm);
+            return;
+        }
         if wm.start_open {
             wm.start_query.pop();
             wm.hover_menu = None;
@@ -2698,6 +4034,24 @@ pub fn on_key_backspace() {
 pub fn on_key_enter() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if wm.login_active {
+            if wm.login_field == 0 {
+                wm.login_field = 1;
+                compose(d, wm);
+            } else {
+                attempt_login(d, wm);
+            }
+            return;
+        }
+        if focused_kind(wm) == Some(WinKind::ControlPanel) && wm.cp_section == 3 && wm.cp_field.is_some() {
+            cp_account_submit(d, wm);
+            return;
+        }
+        if focused_kind(wm) == Some(WinKind::Calculator) {
+            calc_press(wm, b'=');
+            compose(d, wm);
+            return;
+        }
         if wm.start_open {
             // Enter opens the first pinned entry matching the search.
             if let Some(&first) = pinned_visible(wm).first() {
@@ -3843,7 +5197,11 @@ fn explorer_open_selected(d: &mut Display, wm: &mut WindowManager) {
         explorer_navigate(wm, sel);
     } else {
         let n = wm.explorer_multi.len();
-        open_notepad_file(wm, sel);
+        if crate::fs::entry_name(sel).ends_with(".rgb565") {
+            open_image_viewer(wm, sel);
+        } else {
+            open_notepad_file(wm, sel);
+        }
         if n > 1 {
             wm.explorer_msg = alloc::format!("Opened first of {n} selected items");
         }
@@ -3882,6 +5240,8 @@ fn explorer_entry_click(d: &mut Display, wm: &mut WindowManager, eidx: usize, en
         if dbl {
             if crate::fs::is_dir(eidx) {
                 explorer_navigate(wm, eidx);
+            } else if crate::fs::entry_name(eidx).ends_with(".rgb565") {
+                open_image_viewer(wm, eidx);
             } else {
                 open_notepad_file(wm, eidx);
             }

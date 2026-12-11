@@ -414,6 +414,9 @@ fn type_text(stdin: &mut std::process::ChildStdin, log_path: &Path, s: &str) {
             '.' => "dot".to_string(),
             '/' => "slash".to_string(),
             '-' => "minus".to_string(),
+            '+' => "shift-equal".to_string(),
+            '*' => "shift-8".to_string(),
+            '=' => "equal".to_string(),
             'A'..='Z' => format!("shift-{}", ch.to_ascii_lowercase()),
             _ => ch.to_string(),
         };
@@ -441,7 +444,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -698,7 +701,7 @@ fn main() {
         all &= check_step("close About", wait_log_contains(&slog, "WM close"));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start button
         all &= check_step("start menu opens", wait_log_contains(&slog, "WM start-menu open"));
-        click_at(&mut stdin, &slog, 146, sh - 345 + 4 * 38); // Clock pinned entry (row 4)
+        click_at(&mut stdin, &slog, 146, sh - 459 + 4 * 38); // Clock pinned entry (row 4)
         all &= check_step("Clock window opens from menu", wait_log_contains(&slog, "kind=Clock"));
         drag_to(&mut stdin, &slog, 926, 426, 1016, 486); // resize Clock corner
         all &= check_step(
@@ -709,12 +712,12 @@ fn main() {
         let _ = stdin.flush();
         sleep(Duration::from_millis(900));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart (right column row 3)
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (right column row 3)
         let rebooted = wait_ready_count(&slog, 2, 120);
         all &= check_step("Restart really reboots (READY x2)", rebooted);
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start (post-restart)
-        click_at(&mut stdin, &slog, 386, sh - 345 + 4 * 38); // Shut Down (right column row 4)
+        click_at(&mut stdin, &slog, 386, sh - 459 + 4 * 38); // Shut Down (right column row 4)
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -825,7 +828,7 @@ fn main() {
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 345 + 38); // Terminal pinned entry (row 1)
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned entry (row 1)
         all &= check_step("Terminal opens from start menu", wait_log_contains(&slog, "kind=Terminal"));
         type_text(&mut stdin, &slog, "mkdir docs");
         send_line(&mut stdin, "sendkey ret", 600);
@@ -834,7 +837,7 @@ fn main() {
         send_line(&mut stdin, "sendkey ret", 600);
         all &= check_step("terminal ls shows docs/", wait_log_contains(&slog, "TERM-OUT docs/"));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 345 + 2 * 38); // Files pinned entry (row 2)
+        click_at(&mut stdin, &slog, 146, sh - 459 + 2 * 38); // Files pinned entry (row 2)
         all &= check_step("Explorer opens from start menu", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 513, 165); // New File button (Stage 10 toolbar slot 2)
         type_text(&mut stdin, &slog, "note.txt");
@@ -857,11 +860,11 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_a_arg}"), 900);
         // Restart (reboot) - files must survive.
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart (right column row 3)
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (right column row 3)
         all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 146, sh - 345 + 38); // Terminal again (fresh WM after reboot)
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal again (fresh WM after reboot)
         type_text(&mut stdin, &slog, "cat note.txt");
         send_line(&mut stdin, "sendkey ret", 700);
         let after_reboot = {
@@ -891,7 +894,7 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
         // Shut down - file must also survive power-off (same disk image).
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 386, sh - 345 + 4 * 38); // Shut Down (right column row 4)
+        click_at(&mut stdin, &slog, 386, sh - 459 + 4 * 38); // Shut Down (right column row 4)
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -1045,7 +1048,7 @@ fn main() {
             wait_log_contains(&slog, "WM start-search 'term'"),
         );
         send_line(&mut stdin, &format!("screendump {ppm_s_arg}"), 900);
-        click_at(&mut stdin, &slog, 146, sh - 345); // Terminal (only match -> row 0)
+        click_at(&mut stdin, &slog, 146, sh - 459); // Terminal (only match -> row 0)
         all &= check_step("filtered Terminal entry opens", wait_log_contains(&slog, "kind=Terminal"));
         click_at(&mut stdin, &slog, sw - 123, sh - 20); // tray clock (zone center)
         all &= check_step("calendar opens from tray", wait_log_contains(&slog, "WM calendar open"));
@@ -1221,7 +1224,7 @@ fn main() {
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 345 + 2 * 38); // Files pinned entry
+        click_at(&mut stdin, &slog, 146, sh - 459 + 2 * 38); // Files pinned entry
         all &= check_step("Explorer opens", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 425, 165); // Folder button
         type_text(&mut stdin, &slog, "docs");
@@ -1276,11 +1279,11 @@ fn main() {
         all &= check_step("restore a.txt", wait_log_contains(&slog, "FS restore -> /a.txt"));
         // Reboot: docs must still be in the bin afterwards.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart
         all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 345 + 2 * 38); // Files
+        click_at(&mut stdin, &slog, 146, sh - 459 + 2 * 38); // Files
         all &= check_step("Explorer reopens after reboot", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 218, 193); // Recycle Bin sidebar
         click_at(&mut stdin, &slog, 400, 271); // docs row in bin
@@ -1359,7 +1362,7 @@ fn main() {
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 345 + 5 * 38); // Control Panel pinned (row 5)
+        click_at(&mut stdin, &slog, 146, sh - 459 + 5 * 38); // Control Panel pinned (row 5)
         all &= check_step("Control Panel opens", wait_log_contains(&slog, "kind=ControlPanel"));
         click_at(&mut stdin, &slog, 298, 213); // Display section
         all &= check_step("Display section", wait_log_contains(&slog, "WM cp section Display"));
@@ -1375,7 +1378,7 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_sy_arg}"), 900);
         // Reboot: theme must load from disk again.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart (side row 3)
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (side row 3)
         all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         all &= check_step(
             "theme loaded from disk after reboot",
@@ -1384,7 +1387,7 @@ fn main() {
         sleep(Duration::from_millis(800));
         // Task Manager: close the Text window via its row button.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 345 + 6 * 38); // Task Manager pinned (row 6)
+        click_at(&mut stdin, &slog, 146, sh - 459 + 6 * 38); // Task Manager pinned (row 6)
         all &= check_step("Task Manager opens", wait_log_contains(&slog, "kind=TaskManager"));
         send_line(&mut stdin, &format!("screendump {ppm_tm_arg}"), 900);
         click_at(&mut stdin, &slog, 816, 220); // Close button, row 0 (Text Window)
@@ -1404,6 +1407,134 @@ fn main() {
             ppm_tm.exists()
         );
         println!("test11 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test12 mode
+    if mode.as_deref() == Some("test12") {
+        // Stage 12 proof: Calculator (12+7=19), Paint stroke + save,
+        // Image Viewer opens the saved file, Minesweeper reveal +
+        // flag, account creation in Control Panel, login screen
+        // after reboot (wrong password rejected, right accepted).
+        // Requires a clean disk image (like test6/test10).
+        // Layout mirrors kernel/src/wm.rs: Start menu pinned center
+        // x=146, row j center y = sh-459+j*38, side col x=386;
+        // Paint canvas (196,186,500x280), Save btn center (664,156);
+        // Minesweeper grid origin (367,234) cell 34; CP Account
+        // sidebar (298,269), user field (536,252), pass field
+        // (536,312), Create button (486,362).
+        let ppm_ca = cwd.join("proof12-calc.ppm");
+        let ppm_pa = cwd.join("proof12-paint.ppm");
+        let ppm_vi = cwd.join("proof12-view.ppm");
+        let ppm_mi = cwd.join("proof12-mine.ppm");
+        let ppm_lo = cwd.join("proof12-login.ppm");
+        let ppm_ca_arg = ppm_ca.display().to_string().replace('\\', "/");
+        let ppm_pa_arg = ppm_pa.display().to_string().replace('\\', "/");
+        let ppm_vi_arg = ppm_vi.display().to_string().replace('\\', "/");
+        let ppm_mi_arg = ppm_mi.display().to_string().replace('\\', "/");
+        let ppm_lo_arg = ppm_lo.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test12: calculator/paint/viewer/minesweeper/login proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        // Calculator: 12 + 7 = 19 via keyboard.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 7 * 38); // Calculator pinned (row 7)
+        all &= check_step("Calculator opens", wait_log_contains(&slog, "kind=Calculator"));
+        type_text(&mut stdin, &slog, "12+7");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("calculator computes 12+7=19", wait_log_contains(&slog, "WM calc result 19"));
+        send_line(&mut stdin, &format!("screendump {ppm_ca_arg}"), 900);
+        // Paint: stroke a line, then Save.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 8 * 38); // Paint pinned (row 8)
+        all &= check_step("Paint opens", wait_log_contains(&slog, "kind=Paint"));
+        drag_to(&mut stdin, &slog, 250, 250, 450, 350); // freehand stroke on canvas
+        click_at(&mut stdin, &slog, 664, 156); // Save button
+        all &= check_step("paint saves drawing.rgb565", wait_log_contains(&slog, "WM paint saved /drawing.rgb565"));
+        send_line(&mut stdin, &format!("screendump {ppm_pa_arg}"), 900);
+        // Image Viewer: open the saved file from Explorer.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 2 * 38); // Files pinned (row 2)
+        all &= check_step("Explorer opens", wait_log_contains(&slog, "kind=Explorer"));
+        click_at(&mut stdin, &slog, 400, 271); // drawing.rgb565 row 0: select
+        click_at(&mut stdin, &slog, 400, 271); // double-click: open viewer
+        all &= check_step("image viewer opens paint file", wait_log_contains(&slog, "WM imageviewer /drawing.rgb565"));
+        send_line(&mut stdin, &format!("screendump {ppm_vi_arg}"), 900);
+        // Minesweeper: reveal center cell, flag corner cell.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 9 * 38); // Minesweeper pinned (row 9)
+        all &= check_step("Minesweeper opens", wait_log_contains(&slog, "kind=Minesweeper"));
+        click_at(&mut stdin, &slog, 520, 387); // center cell (4,4)
+        all &= check_step("minesweeper reveal", wait_log_contains(&slog, "WM minesweeper reveal"));
+        right_click_at(&mut stdin, &slog, 384, 251); // corner cell (0,0)
+        all &= check_step("minesweeper flag", wait_log_contains(&slog, "WM minesweeper flag"));
+        send_line(&mut stdin, &format!("screendump {ppm_mi_arg}"), 900);
+        // Account: Control Panel -> Account -> create alice/secret1.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 5 * 38); // Control Panel pinned (row 5)
+        all &= check_step("Control Panel opens", wait_log_contains(&slog, "kind=ControlPanel"));
+        click_at(&mut stdin, &slog, 298, 269); // Account section
+        all &= check_step("Account section", wait_log_contains(&slog, "WM cp section Account"));
+        click_at(&mut stdin, &slog, 536, 252); // user name field
+        type_text(&mut stdin, &slog, "alice");
+        click_at(&mut stdin, &slog, 536, 312); // password field
+        type_text(&mut stdin, &slog, "secret1");
+        click_at(&mut stdin, &slog, 486, 362); // Create account button
+        all &= check_step("account created", wait_log_contains(&slog, "WM account created 'alice'"));
+        // Reboot into the login screen; wrong password rejected,
+        // correct password signed in.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (side row 3)
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
+        all &= check_step("login screen shown", wait_log_contains(&slog, "WM login shown"));
+        sleep(Duration::from_millis(800));
+        send_line(&mut stdin, &format!("screendump {ppm_lo_arg}"), 900);
+        type_text(&mut stdin, &slog, "wrongpw");
+        send_line(&mut stdin, "sendkey ret", 800);
+        all &= check_step("wrong password rejected", wait_log_contains(&slog, "WM login failed"));
+        type_text(&mut stdin, &slog, "secret1");
+        send_line(&mut stdin, "sendkey ret", 800);
+        all &= check_step("correct password signs in", wait_log_contains(&slog, "WM login success 'alice'"));
+        all &= check_step(
+            "proof screendumps taken",
+            ppm_ca.exists() && ppm_pa.exists() && ppm_vi.exists() && ppm_mi.exists() && ppm_lo.exists(),
+        );
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!(
+            "qemu status={status} calc={} paint={} view={} mine={} login={}",
+            ppm_ca.exists(),
+            ppm_pa.exists(),
+            ppm_vi.exists(),
+            ppm_mi.exists(),
+            ppm_lo.exists()
+        );
+        println!("test12 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

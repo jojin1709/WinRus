@@ -27,6 +27,7 @@ mod mouse;
 mod ps2;
 mod rtc;
 mod serial;
+mod sha256;
 mod wm;
 
 use bootloader_api::config::Mapping;
