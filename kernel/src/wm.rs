@@ -371,6 +371,7 @@ pub struct WindowManager {
     // Stage 9: desktop icons, context menu, wallpaper themes, Alt+Tab.
     icon_pos: [(i32, i32); 3],
     icon_selected: Option<usize>,
+    icon_hover: Option<usize>,
     icon_last_click: Option<(usize, u32)>,
     packet_count: u32,
     ctx_menu: Option<(i32, i32)>,
@@ -457,6 +458,7 @@ impl WindowManager {
             term_started: false,
             icon_pos: [(ICON_TEXT.0, ICON_TEXT.1), (ICON_ABOUT.0, ICON_ABOUT.1), (ICON_FILES.0, ICON_FILES.1)],
             icon_selected: None,
+            icon_hover: None,
             icon_last_click: None,
             packet_count: 0,
             ctx_menu: None,
@@ -608,39 +610,47 @@ fn draw_desktop_icons(d: &mut Display, wm: &WindowManager) {
     for idx in 0..DESKTOP_ICONS.len() {
         let label = DESKTOP_ICONS[idx].1;
         let (x, y, _, _) = icon_rect(wm, idx);
+        // Selection: rounded accent frame around tile + label.
         if wm.icon_selected == Some(idx) {
-            d.outline_rect((x + 1).max(0) as usize, y.max(0) as usize, 62, 74, ACCENT, 2);
+            d.fill_rounded_rect((x - 3).max(0) as usize, y.max(0) as usize, 70, 92, 10, ACCENT);
+            d.fill_rounded_rect((x - 1).max(0) as usize, (y + 2).max(0) as usize, 66, 88, 8, (14, 20, 32));
         }
-        // Glass tile over the (blurred) wallpaper.
-        d.blend_rect_glass((x + 4) as usize, y as usize, 56, 56, (24, 30, 46), 190);
-        d.outline_rect(x as usize + 4, y as usize, 56, 56, (188, 198, 220), 1);
+        // Glass tile.
+        d.blend_rounded_rect_glass((x + 4) as usize, y as usize, 56, 56, (24, 30, 46), 185, 10, true, true);
+        d.blend_rounded_rect((x + 4) as usize, y as usize, 56, 56, WHITE, 26, 10);
+        if wm.icon_hover == Some(idx) {
+            d.blend_rounded_rect((x + 4) as usize, y as usize, 56, 56, WHITE, 42, 10);
+        }
         match label {
             "Text" => {
-                let (px, py) = (x + 22, y + 12);
-                d.outline_rect(px as usize, py as usize, 20, 30, PAPER, 1);
-                // Folded corner.
-                d.line(px + 14, py, px + 20, py + 6, PAPER);
-                d.line(px + 20, py, px + 20, py + 6, PAPER);
+                // White page with folded corner and text lines.
+                let (px, py) = (x + 20, y + 9);
+                d.fill_rounded_rect(px as usize, py as usize, 24, 38, 3, PAPER);
+                d.fill_rect((px + 15) as usize, py as usize, 9, 9, (150, 160, 185));
+                d.line(px + 15, py + 9, px + 24, py, (110, 120, 145));
                 for i in 0..3 {
-                    d.fill_rect((px + 4) as usize, (py + 9 + i * 7) as usize, 12, 2, DIM);
+                    d.fill_rect((px + 5) as usize, (py + 15 + i * 7) as usize, 14, 3, (90, 104, 130));
                 }
             }
             "Files" => {
-                let (fx, fy) = (x + 8, y + 16);
-                d.fill_rect((fx + 8) as usize, fy as usize, 20, 8, (255, 176, 66));
-                d.gradient_rect_v(fx as usize, (fy + 6) as usize, 44, 28, (255, 190, 90), (230, 130, 40));
-                d.outline_rect(fx as usize, (fy + 6) as usize, 44, 28, (160, 96, 24), 1);
-                d.fill_rect((fx + 4) as usize, (fy + 12) as usize, 36, 3, (120, 76, 20));
-                d.fill_rect((fx + 4) as usize, (fy + 20) as usize, 36, 3, (120, 76, 20));
+                let (fx, fy) = (x + 10, y + 14);
+                d.fill_rect((fx + 4) as usize, fy as usize, 20, 8, (255, 176, 66));
+                d.gradient_rect_v(fx as usize, (fy + 6) as usize, 44, 30, (255, 190, 90), (230, 130, 40));
+                d.outline_rect(fx as usize, (fy + 6) as usize, 44, 30, (160, 96, 24), 1);
+                d.fill_rect((fx + 5) as usize, (fy + 14) as usize, 34, 3, (120, 76, 20));
+                d.fill_rect((fx + 5) as usize, (fy + 23) as usize, 34, 3, (120, 76, 20));
             }
             _ => {
-                d.disc(x + 32, y + 28, 13, (120, 255, 190));
-                d.disc(x + 32, y + 28, 9, (170, 255, 215));
-                d.draw_text((x + 29) as usize, (y + 19) as usize, "i", (10, 26, 20), 2);
+                d.disc(x + 32, y + 28, 15, (120, 255, 190));
+                d.disc(x + 30, y + 25, 9, (170, 255, 215));
+                d.draw_text_bold((x + 29) as usize, (y + 18) as usize, "i", (10, 26, 20), 2);
             }
         }
+        // Label with a soft shadow pass for readability over artwork.
         let label_w = (label.len() * 7) as i32;
-        d.draw_text((x + 32 - label_w / 2) as usize, (y + 62) as usize, label, PAPER, 1);
+        let lx = (x + 32 - label_w / 2).max(0) as usize;
+        d.draw_text_bold(lx + 1, (y + 64) as usize, label, (6, 8, 16), 1);
+        d.draw_text_bold(lx, (y + 63) as usize, label, PAPER, 1);
     }
 }
 
@@ -778,23 +788,27 @@ fn draw_taskbar_clock(d: &mut Display, wm: &WindowManager) {
     // Tray icon 1: disk state (real: WinRusFS mounted or not).
     let mounted = crate::fs::is_mounted();
     let disk_col = if mounted { (120, 255, 190) } else { (110, 116, 130) };
-    d.disc(x0 as i32 + 14, y0 as i32 + 15, 5, disk_col);
-    d.fill_rect(x0 + 10, y0 + 24, 9, 2, disk_col);
-    // Tray icon 2: open-window count (real state).
+    d.outline_rect(x0 + 8, y0 + 11, 18, 16, disk_col, 1);
+    d.fill_rect(x0 + 11, y0 + 14, 12, 3, disk_col);
+    d.disc(x0 as i32 + 22, y0 as i32 + 22, 2, disk_col);
+    // Tray icon 2: open-window count (real state), larger digits.
     let mut nbuf = [0u8; 4];
     let nwin = wm.windows.len().min(99);
     nbuf[0] = b'0' + (nwin / 10) as u8;
     nbuf[1] = b'0' + (nwin % 10) as u8;
     let nstr = core::str::from_utf8(&nbuf[..2]).unwrap_or("0");
-    d.draw_text(x0 + 28, y0 + 12, nstr, DIM, 1);
-    // Clock text (hardware RTC), right-aligned inside the tray zone.
+    d.draw_text_bold(x0 + 30, y0 + 12, nstr, PAPER, 1);
+    // Clock text (hardware RTC), right-aligned inside the tray zone,
+    // with a soft shadow for readability over bright wallpaper.
     let dt = rtc::read();
     let mut buf = [0u8; 16];
     let n = rtc::format_time(&mut buf, &dt);
     let s = core::str::from_utf8(&buf[..n]).unwrap_or("00:00:00");
     let tw = n * 16;
     let clock_right = swi - SHOW_DESKTOP_W - 10;
-    d.draw_text((clock_right - tw as i32).max(0) as usize, y0 + 10, s, PAPER, 2);
+    let clock_x = (clock_right - tw as i32).max(0) as usize;
+    d.draw_text(clock_x + 1, y0 + 11, s, (6, 8, 16), 2);
+    d.draw_text(clock_x, y0 + 10, s, PAPER, 2);
     // Show-desktop strip at the far right edge.
     let sx = (swi - SHOW_DESKTOP_W).max(0) as usize;
     if wm.hover_task == Some(TaskHover::ShowDesktop) || !wm.show_desktop_saved.is_empty() {
@@ -837,9 +851,9 @@ fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
     let (sw, sh) = d.dimensions();
     let (cx, cy, cw, ch) = calendar_rect(sw as i32, sh as i32);
     let (x, y) = (cx.max(0) as usize, cy.max(0) as usize);
-    d.blend_rect(x + 8, y + 10, cw as usize, ch as usize, BLACK, 90);
-    d.blend_rect_glass(x, y, cw as usize, ch as usize, (20, 26, 40), 225);
-    d.outline_rect(x, y, cw as usize, ch as usize, (90, 140, 220), 1);
+    d.blend_rounded_rect(x + 8, y + 10, cw as usize, ch as usize, BLACK, 90, 10);
+    d.fill_rounded_rect(x, y, cw as usize, ch as usize, 10, (90, 140, 220));
+    d.blend_rounded_rect_glass(x + 1, y + 1, (cw - 2) as usize, (ch - 2) as usize, (20, 26, 40), 225, 9, true, true);
     let dt = rtc::read();
     let year = dt.year as i32;
     let month = dt.month as i32;
@@ -874,7 +888,7 @@ fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
         let dx = grid_x + col * cell_w;
         let dy = grid_y + 22 + row * 26;
         if day == today {
-            d.blend_rect(dx.max(0) as usize, dy.max(0) as usize, 28, 22, ACCENT, 200);
+            d.fill_rounded_rect(dx.max(0) as usize, dy.max(0) as usize, 28, 22, 6, ACCENT);
         }
         let mut dbuf = [0u8; 2];
         dbuf[0] = b'0' + ((day / 10) % 10) as u8;
@@ -943,13 +957,13 @@ fn draw_ctx_menu(d: &mut Display, wm: &WindowManager) {
     let Some((cx, cy)) = wm.ctx_menu else { return };
     let (x, y) = (cx.max(0) as usize, cy.max(0) as usize);
     let h = ctx_height() as usize;
-    d.blend_rect(x + 8, y + 10, CTX_W as usize, h, BLACK, 90);
-    d.blend_rect_glass(x, y, CTX_W as usize, h, (20, 26, 40), 225);
-    d.outline_rect(x, y, CTX_W as usize, h, (90, 140, 220), 1);
+    d.blend_rounded_rect(x + 8, y + 10, CTX_W as usize, h, BLACK, 90, 10);
+    d.fill_rounded_rect(x, y, CTX_W as usize, h, 10, (90, 140, 220));
+    d.blend_rounded_rect_glass(x + 1, y + 1, (CTX_W - 2) as usize, h - 2, (20, 26, 40), 225, 9, true, true);
     for (i, &action) in CTX_ITEMS.iter().enumerate() {
         let (ix, iy, iw, ih) = ctx_item_rect((cx, cy), i);
         if wm.ctx_hover == Some(i) {
-            d.blend_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55);
+            d.blend_rounded_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55, 8);
         }
         let label = ctx_item_label(wm, action);
         d.draw_text((ix + 14) as usize, (iy + 8) as usize, &label, PAPER, 2);
@@ -1001,14 +1015,14 @@ fn draw_alt_tab_switcher(d: &mut Display, wm: &WindowManager) {
     let bh = 52 + (n as i32) * 36 + 12;
     let bx = ((sw - bw) / 2).max(0);
     let by = ((sh - TASKBAR_H - bh) / 2).max(20);
-    d.blend_rect((bx + 8) as usize, (by + 10) as usize, bw as usize, bh as usize, BLACK, 100);
-    d.blend_rect_glass(bx as usize, by as usize, bw as usize, bh as usize, (20, 26, 40), 230);
-    d.outline_rect(bx as usize, by as usize, bw as usize, bh as usize, (90, 140, 220), 1);
+    d.blend_rounded_rect((bx + 8) as usize, (by + 10) as usize, bw as usize, bh as usize, BLACK, 100, 12);
+    d.fill_rounded_rect(bx as usize, by as usize, bw as usize, bh as usize, 12, (90, 140, 220));
+    d.blend_rounded_rect_glass((bx + 1) as usize, (by + 1) as usize, (bw - 2) as usize, (bh - 2) as usize, (20, 26, 40), 230, 11, true, true);
     d.draw_text((bx + 16) as usize, (by + 14) as usize, "Alt+Tab - release Alt to switch", DIM, 1);
     for (i, win) in wm.windows.iter().enumerate() {
         let ry = by + 44 + (i as i32) * 36;
         if i == sel {
-            d.blend_rect((bx + 8) as usize, ry as usize, (bw - 16) as usize, 32, ACCENT, 190);
+            d.blend_rounded_rect((bx + 8) as usize, ry as usize, (bw - 16) as usize, 32, ACCENT, 190, 8);
         }
         draw_kind_icon(d, win.kind, bx + 16, ry + 8);
         let colr = if i == sel { (20, 16, 8) } else { PAPER };
@@ -1114,17 +1128,14 @@ fn draw_start_button(d: &mut Display, wm: &WindowManager) {
     );
     d.blend_rect_glass(bx, by, bw, bh, TASKBAR_COLOR, 205);
     let hovered = wm.hover_task == Some(TaskHover::Start);
-    d.blend_rect(
-        bx,
-        by,
-        bw,
-        bh,
-        if wm.start_open { ACCENT } else { (70, 90, 140) },
-        if wm.start_open { 235 } else if hovered { 205 } else { 170 },
-    );
-    d.outline_rect(bx, by, bw, bh, (160, 170, 200), 1);
-    draw_logo(d, (bx + 10) as i32, (by + 5) as i32, 18);
-    d.draw_text_bold(bx + 34, by + 8, "Start", PAPER, 2);
+    let base = if wm.start_open { ACCENT } else { (70, 90, 140) };
+    d.fill_rounded_rect(bx, by, bw, bh, 8, base);
+    d.blend_rounded_rect(bx, by, bw, 12, WHITE, if wm.start_open { 70 } else { 34 }, 8);
+    if hovered && !wm.start_open {
+        d.blend_rounded_rect(bx, by, bw, bh, WHITE, 40, 8);
+    }
+    draw_logo(d, (bx + 9) as i32, (by + 4) as i32, 20);
+    d.draw_text_bold(bx + 36, by + 7, "Start", PAPER, 2);
 }
 
 fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
@@ -1144,9 +1155,10 @@ fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
     if wm.hover_task == Some(TaskHover::Win(i)) {
         alpha = (alpha + 35).min(180);
     }
-    d.blend_rect(bx, by, TASKBTN_W as usize, 28, WHITE, alpha);
+    d.blend_rounded_rect(bx, by, TASKBTN_W as usize, 28, WHITE, alpha, 7);
+    d.blend_rounded_rect(bx, by, TASKBTN_W as usize, 10, WHITE, 30, 7);
     if wm.focused == Some(win.id) && !win.minimized {
-        d.fill_rect(bx, by + 28, TASKBTN_W as usize, 2, ACCENT);
+        d.fill_rect(bx, by + 28, TASKBTN_W as usize, 3, ACCENT);
     }
     draw_kind_icon(d, win.kind, (bx + 8) as i32, (by + 8) as i32);
     let mut tbuf = [0u8; 16];
@@ -1154,7 +1166,11 @@ fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
     let take = title.len().min(16);
     tbuf[..take].copy_from_slice(&title[..take]);
     let tstr = core::str::from_utf8(&tbuf[..take]).unwrap_or("");
-    d.draw_text(bx + 26, by + 10, tstr, PAPER, 1);
+    if wm.focused == Some(win.id) && !win.minimized {
+        d.draw_text_bold(bx + 26, by + 10, tstr, PAPER, 1);
+    } else {
+        d.draw_text(bx + 26, by + 10, tstr, PAPER, 1);
+    }
 }
 
 fn draw_taskbar(d: &mut Display, wm: &WindowManager) {
@@ -1175,23 +1191,28 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
     let shi = sh as i32;
     let mx = MENU_X as usize;
     let my = menu_y(shi) as usize;
-    d.blend_rect(mx + 10, my + 12, MENU_W as usize, MENU_H as usize, BLACK, 90);
-    d.blend_rect_glass(mx, my, MENU_W as usize, MENU_H as usize, (20, 26, 40), 218);
-    d.outline_rect(mx, my, MENU_W as usize, MENU_H as usize, (90, 140, 220), 1);
-    // Header: logo + user.
-    draw_logo(d, (mx + 14) as i32, (my + 10) as i32, 24);
-    d.draw_text(mx + 48, my + 8, "WinRus", PAPER, 3);
-    d.draw_text(mx + 48, my + 36, "Guest", DIM, 1);
+    d.blend_rounded_rect(mx + 10, my + 12, MENU_W as usize, MENU_H as usize, BLACK, 90, 12);
+    d.fill_rounded_rect(mx, my, MENU_W as usize, MENU_H as usize, 12, (90, 140, 220));
+    d.blend_rounded_rect_glass(mx + 1, my + 1, (MENU_W - 2) as usize, (MENU_H - 2) as usize, (20, 26, 40), 218, 11, true, true);
+    // Header: user avatar + name.
+    d.disc((mx + 26) as i32, (my + 26) as i32, 16, (70, 90, 140));
+    d.disc((mx + 26) as i32, (my + 26) as i32, 13, (96, 120, 180));
+    d.draw_text_bold(mx + 22, my + 18, "G", PAPER, 2);
+    d.draw_text_bold(mx + 52, my + 10, "Guest", PAPER, 2);
+    d.draw_text(mx + 52, my + 34, "WinRus user", DIM, 1);
+    draw_logo(d, (mx + MENU_W as usize - 46) as i32, (my + 12) as i32, 28);
     // Search box (keyboard focus while the menu is open).
     let (sx, sy, swd, shh) = (mx + 12, my + MENU_SEARCH_Y as usize, (MENU_W - 24) as usize, 30usize);
-    d.fill_rect(sx, sy, swd, shh, (10, 14, 24));
-    d.outline_rect(sx, sy, swd, shh, (90, 140, 220), 1);
+    d.fill_rounded_rect(sx, sy, swd, shh, 8, (90, 140, 220));
+    d.fill_rounded_rect(sx + 1, sy + 1, swd - 2, shh - 2, 7, (10, 14, 24));
+    d.outline_rect(sx + 11, sy + 11, 8, 8, DIM, 1);
+    d.line((sx + 18) as i32, (sy + 18) as i32, (sx + 23) as i32, (sy + 23) as i32, DIM);
     if wm.start_query.is_empty() {
-        d.draw_text(sx + 12, sy + 8, "Search apps...", DIM, 1);
+        d.draw_text(sx + 30, sy + 8, "Search apps...", DIM, 1);
     } else {
         let mut shown = wm.start_query.clone();
         shown.push('_');
-        d.draw_text(sx + 12, sy + 8, &shown, PAPER, 2);
+        d.draw_text(sx + 30, sy + 8, &shown, PAPER, 2);
     }
     // Column labels + divider.
     let label_y = my + 98;
@@ -1210,12 +1231,13 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
         let (label, action) = PINNED_ITEMS[idx];
         let (ix, iy, iw, ih) = left_entry_rect(vis, shi);
         if wm.hover_menu == Some(MenuTarget::Pinned(idx)) {
-            d.blend_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55);
+            d.blend_rounded_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55, 8);
         }
         if let Some(kind) = action_kind(action) {
-            draw_kind_icon(d, kind, ix + 10, iy + 10);
+            d.blend_rounded_rect((ix + 5) as usize, (iy + 5) as usize, 27, 24, WHITE, 26, 6);
+            draw_kind_icon(d, kind, ix + 12, iy + 11);
         }
-        d.draw_text((ix + 32) as usize, (iy + 9) as usize, label, PAPER, 2);
+        d.draw_text((ix + 40) as usize, (iy + 9) as usize, label, PAPER, 2);
     }
     // Right column: places + system (always visible).
     for (i, (label, action)) in SIDE_ITEMS.iter().enumerate() {
@@ -1225,12 +1247,13 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
             continue;
         }
         if wm.hover_menu == Some(MenuTarget::Side(i)) {
-            d.blend_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55);
+            d.blend_rounded_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55, 8);
         }
         if let Some(kind) = action_kind(*action) {
-            draw_kind_icon(d, kind, ix + 10, iy + 10);
+            d.blend_rounded_rect((ix + 5) as usize, (iy + 5) as usize, 27, 24, WHITE, 26, 6);
+            draw_kind_icon(d, kind, ix + 12, iy + 11);
         }
-        d.draw_text((ix + 32) as usize, (iy + 9) as usize, label, PAPER, 2);
+        d.draw_text((ix + 40) as usize, (iy + 9) as usize, label, PAPER, 2);
     }
     let _ = sw;
 }
@@ -1246,7 +1269,7 @@ fn draw_one_title_button(d: &mut Display, win: &Window, btn: TitleBtn, hovered: 
         TitleBtn::Close => ((200, 84, 72), if hovered { 245 } else { 215 }),
         _ => ((255, 255, 255), if hovered { 130 } else { 40 }),
     };
-    d.blend_rect(bxu, byu, 34, 20, bg, alpha);
+    d.blend_rounded_rect(bxu, byu, 34, 20, bg, alpha, 6);
     match btn {
         TitleBtn::Min => {
             d.fill_rect(bxu + 8, byu + 10, 18, 3, WHITE);
@@ -2038,6 +2061,12 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
                 return (cx, cy);
             }
         } else {
+            let new_icon_hover = (0..DESKTOP_ICONS.len()).find(|&i| in_rect(cx_i, cy_i, icon_rect(wm, i)));
+            if new_icon_hover != wm.icon_hover {
+                wm.icon_hover = new_icon_hover;
+                compose(d, wm);
+                return (cx, cy);
+            }
             let new_title = title_button_at(wm, cx_i, cy_i);
             let new_task = taskbar_hover_at(wm, cx_i, cy_i, d.dimensions().0 as i32, d.dimensions().1 as i32);
             if new_title != wm.hover_title || new_task != wm.hover_task {
@@ -2765,8 +2794,10 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
     let main_w = (cw - EXP_MAIN_X_OFF - 8).max(0);
     // Path bar.
     d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, 26, (30, 36, 54));
+    d.fill_rect((cx + 10) as usize, (cy + 8) as usize, 12, 4, (255, 176, 66));
+    d.fill_rect((cx + 8) as usize, (cy + 11) as usize, 20, 10, (255, 190, 90));
     let path = crate::fs::path_of(wm.explorer_dir);
-    d.draw_text((cx + 10) as usize, (cy + 5) as usize, &path, PAPER, 2);
+    d.draw_text((cx + 36) as usize, (cy + 5) as usize, &path, PAPER, 2);
     // Sidebar: Home / Recycle Bin / folders in current path.
     let (home_r, recycle_r, folder_rows) = sidebar_layout(wm, win);
     let sx = cx + 8;
@@ -2775,7 +2806,7 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
     d.outline_rect(sx.max(0) as usize, (cy + 32).max(0) as usize, EXP_SIDEBAR_W as usize, (ch - 40).max(0) as usize, (70, 82, 110), 1);
     let side_row = |d: &mut Display, r: (i32, i32, i32, i32), label: &str, active: bool| {
         if active {
-            d.blend_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, WHITE, 55);
+            d.blend_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, WHITE, 55, 6);
         }
         d.draw_text((r.0 + 8).max(0) as usize, (r.1 + 5).max(0) as usize, label, PAPER, 1);
     };
@@ -2793,7 +2824,13 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
             None => String::from(".."),
             Some(i) => crate::fs::entry_name(*i),
         };
-        side_row(d, *r, &label, false);
+        if dir_idx.is_some() {
+            d.fill_rect(((r.0 + 8).max(0)) as usize, (r.1 + 6).max(0) as usize, 9, 3, (255, 176, 66));
+            d.fill_rect(((r.0 + 6).max(0)) as usize, (r.1 + 9).max(0) as usize, 15, 9, (255, 190, 90));
+            d.draw_text((r.0 + 26).max(0) as usize, (r.1 + 5).max(0) as usize, &label, PAPER, 1);
+        } else {
+            side_row(d, *r, &label, false);
+        }
     }
     // Storage summary (real numbers from the filesystem).
     let (used_e, total_e, used_s, total_s) = crate::fs::stats();
@@ -2809,9 +2846,10 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
     for (bx, by, bw, bh, btn, label) in explorer_buttons(wm, win) {
         let armed = (btn == ExpBtn::Delete && wm.confirm_delete.is_some())
             || (btn == ExpBtn::Empty && wm.confirm_empty);
-        d.fill_rect(bx as usize, by as usize, bw as usize, bh as usize, if armed { (150, 50, 44) } else { (52, 60, 80) });
-        d.outline_rect(bx as usize, by as usize, bw as usize, bh as usize, (130, 140, 170), 1);
-        d.draw_text((bx + 8) as usize, (by + 9) as usize, &label, PAPER, 1);
+        d.fill_rounded_rect(bx as usize, by as usize, bw as usize, bh as usize, 7, if armed { (150, 50, 44) } else { (52, 60, 80) });
+        d.blend_rounded_rect(bx as usize, by as usize, bw as usize, 9, WHITE, 30, 7);
+        let tw = (label.len() * 8) as i32;
+        d.draw_text((bx + (bw - tw) / 2).max(bx) as usize, (by + 9) as usize, &label, PAPER, 1);
     }
     draw_explorer_prompt_bar(d, wm, win);
     if !wm.explorer_msg.is_empty() {
@@ -2838,7 +2876,7 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
                 break;
             }
             if wm.explorer_multi.contains(idx) {
-                d.blend_rect(tx.max(0) as usize, ty.max(0) as usize, 80, 84, WHITE, 45);
+                d.blend_rounded_rect(tx.max(0) as usize, ty.max(0) as usize, 80, 84, WHITE, 45, 10);
             }
             if *is_dir {
                 d.fill_rect((tx + 22) as usize, (ty + 12) as usize, 22, 8, (255, 176, 66));
@@ -2861,7 +2899,7 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
     for (vi, (idx, name, is_dir, size)) in entries.iter().skip(start).take(visible.max(1)).enumerate() {
         let ry = top + (vi as i32) * 22;
         if wm.explorer_multi.contains(idx) {
-            d.blend_rect(main_x.max(0) as usize, ry as usize, main_w.max(0) as usize, 20, WHITE, 45);
+            d.blend_rounded_rect(main_x.max(0) as usize, ry as usize, main_w.max(0) as usize, 20, WHITE, 45, 6);
         }
         if *is_dir {
             d.fill_rect((main_x + 4) as usize, (ry + 4) as usize, 18, 6, (255, 176, 66));
