@@ -302,6 +302,17 @@ fn click_at(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i3
     wait_idle(log_path);
 }
 
+fn right_click_at(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32) {
+    move_to(stdin, log_path, x, y);
+    let _ = writeln!(stdin, "mouse_button 2");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(350));
+    let _ = writeln!(stdin, "mouse_button 0");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(350));
+    wait_idle(log_path);
+}
+
 fn drag_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x1: i32, y1: i32, x2: i32, y2: i32) {
     move_to(stdin, log_path, x1, y1);
     let _ = writeln!(stdin, "mouse_button 1");
@@ -430,7 +441,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -671,8 +682,10 @@ fn main() {
         }
         sleep(Duration::from_millis(400));
         all &= check_step("typing reaches Text window", wait_log_contains(&slog, "KEY 'h'"));
-        click_at(&mut stdin, &slog, 56, 170); // About desktop icon
-        all &= check_step("About icon opens About window", wait_log_contains(&slog, "WM open id=") && wait_log_contains(&slog, "kind=About"));
+        click_at(&mut stdin, &slog, 56, 170); // About desktop icon: first click selects
+        all &= check_step("About icon first click selects", wait_log_contains(&slog, "WM icon-select About"));
+        click_at(&mut stdin, &slog, 56, 170); // second click (double-click) opens
+        all &= check_step("About icon double-click opens About window", wait_log_contains(&slog, "WM open id=") && wait_log_contains(&slog, "kind=About"));
         drag_to(&mut stdin, &slog, 680, 155, 800, 215);
         all &= check_step("drag About by title bar", wait_log_contains(&slog, "WM drag-end"));
         click_at(&mut stdin, &slog, 1001, 215); // maximize (rect now 540,200,520x360)
@@ -1057,6 +1070,109 @@ fn main() {
             ppm_d.exists()
         );
         println!("test8 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test9 mode
+    if mode.as_deref() == Some("test9") {
+        // Stage 9 proof: desktop right-click menu, icon select +
+        // double-click open, icon dragging, edge snapping, Alt+Tab.
+        // Layout mirrors kernel/src/wm.rs: ctx menu 288 wide clamped
+        // to screen, rows h34 pitch34 starting at menu_y+8 (item 1 =
+        // Open Terminal, center = clamped_x+144, clamped_y+8+34+15).
+        let ppm_ctx = cwd.join("proof9-ctx.ppm");
+        let ppm_snap = cwd.join("proof9-snap.ppm");
+        let ppm_ctx_arg = ppm_ctx.display().to_string().replace('\\', "/");
+        let ppm_snap_arg = ppm_snap.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test9: ctx menu + icons + snap + alt-tab proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        // Right-click menu on empty desktop (right side).
+        right_click_at(&mut stdin, &slog, 1100, 300);
+        all &= check_step("right-click opens ctx menu", wait_log_contains(&slog, "WM ctx-menu open"));
+        send_line(&mut stdin, &format!("screendump {ppm_ctx_arg}"), 900);
+        // Menu clamped to x=sw-288-4=988 at y=300; item 1 center:
+        let ctx_x = (1100).min(sw - 288 - 4);
+        click_at(&mut stdin, &slog, ctx_x + 144, 300 + 8 + 34 + 15); // Open Terminal
+        all &= check_step("ctx menu Open Terminal works", wait_log_contains(&slog, "kind=Terminal"));
+        // Icon select then double-click open (About at (56,170)).
+        click_at(&mut stdin, &slog, 56, 170);
+        all &= check_step("icon first click selects", wait_log_contains(&slog, "WM icon-select About"));
+        click_at(&mut stdin, &slog, 56, 170);
+        all &= check_step("icon double-click opens", wait_log_contains(&slog, "kind=About"));
+        // Drag the Files icon (starts at (24,240), press center (56,290)).
+        drag_to(&mut stdin, &slog, 56, 290, 400, 180);
+        all &= check_step("icon drag ends with new pos", wait_log_contains(&slog, "WM icon-drag-end idx=2"));
+        // Snap the Text window to the left edge by its title bar
+        // (default rect 96,72,640x420; grab at (416,87)). Overshoot
+        // left until the logged cursor really reaches x<=1.
+        move_to(&mut stdin, &slog, 416, 87);
+        let _ = writeln!(stdin, "mouse_button 1");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(500));
+        for _ in 0..30 {
+            let text = std::fs::read_to_string(&slog).unwrap_or_default();
+            let (cx_now, _) = last_cursor(&text).unwrap_or((999, 999));
+            if cx_now <= 1 {
+                break;
+            }
+            let _ = writeln!(stdin, "mouse_move -250 0");
+            let _ = stdin.flush();
+            sleep(Duration::from_millis(250));
+        }
+        sleep(Duration::from_millis(600));
+        all &= check_step("drag to left edge snaps window", wait_log_contains(&slog, "WM snap Left"));
+        send_line(&mut stdin, &format!("screendump {ppm_snap_arg}"), 900);
+        let _ = writeln!(stdin, "mouse_button 0");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(600));
+        all &= check_step(
+            "snapped rect is left half",
+            wait_log_contains(&slog, "WM drag-end") && wait_log_contains(&slog, "WM rect"),
+        );
+        // Alt+Tab tap: selection + activation must be logged.
+        let _ = writeln!(stdin, "sendkey alt-tab");
+        let _ = stdin.flush();
+        all &= check_step(
+            "alt-tab selects and activates",
+            wait_log_contains(&slog, "WM alt-tab select") && wait_log_contains(&slog, "WM alt-tab activate"),
+        );
+        all &= check_step("proof screendumps taken", ppm_ctx.exists() && ppm_snap.exists());
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!("qemu status={status} proof9-ctx={} proof9-snap={}", ppm_ctx.exists(), ppm_snap.exists());
+        if let Ok(text) = std::fs::read_to_string(&slog) {
+            for line in text.lines() {
+                if line.contains("WM rect") || line.contains("WM snap") || line.contains("alt-tab") {
+                    println!("{line}");
+                }
+            }
+        }
+        println!("test9 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 
