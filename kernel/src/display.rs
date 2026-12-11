@@ -24,6 +24,20 @@ const NOTO_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf
 // "bold" slot reuses the regular face (titles remain clearly readable).
 const MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
+/// Desktop wallpaper supplied by the project owner (original artwork,
+/// `WinRus_ Dream Build Explore.png`), converted host-side to a
+/// cover-cropped 1280x800 RGB565 raw image and embedded here.
+/// Regenerate with: crop-centre to 1280x800 aspect, resize, RGB565 pack.
+const WALLPAPER_W: usize = 1280;
+const WALLPAPER_H: usize = 800;
+const WALLPAPER_RGB565: &[u8] = include_bytes!("../assets/wallpaper-1280x800.rgb565");
+
+/// Logical drawing size is capped so the QEMU window fits a typical
+/// laptop screen (the firmware may offer a much larger mode; the area
+/// outside the cap is filled with the ground colour).
+pub const MAX_LOGICAL_W: usize = 1280;
+pub const MAX_LOGICAL_H: usize = 800;
+
 use crate::serial_println;
 
 pub type Color = (u8, u8, u8);
@@ -31,14 +45,9 @@ pub const WHITE: Color = (255, 255, 255);
 pub const BLACK: Color = (0, 0, 0);
 pub const RED: Color = (255, 96, 96);
 
-// Original WinRus theme (no Microsoft assets anywhere).
-const THEME_SKY_TOP: Color = (18, 12, 54);
-const THEME_SKY_MID: Color = (16, 92, 110);
+// Original WinRus theme colours (no Microsoft assets anywhere).
 const THEME_GROUND: Color = (5, 14, 24);
 const THEME_SUN: Color = (255, 176, 66);
-const THEME_MOUNT_FAR: Color = (28, 52, 84);
-const THEME_MOUNT_MID: Color = (18, 38, 62);
-const THEME_MOUNT_NEAR: Color = (10, 24, 40);
 
 const CURSOR_W: usize = 13;
 const CURSOR_H: usize = 13;
@@ -125,7 +134,7 @@ pub struct Display {
     front: &'static mut [u8],
     back: Vec<u8>,
     wallpaper: Vec<u8>,
-    /// Logical drawing size (capped at 1920x1080).
+    /// Logical drawing size (capped at MAX_LOGICAL_W x MAX_LOGICAL_H).
     width: usize,
     height: usize,
     real_width: usize,
@@ -154,8 +163,8 @@ impl Display {
         let font_ui = load_font(NOTO_REGULAR);
         let font_bold = font_ui.clone();
         let font_mono = load_font(MONO_REGULAR);
-        let logical_w = info.width.min(1920);
-        let logical_h = info.height.min(1080);
+        let logical_w = info.width.min(MAX_LOGICAL_W);
+        let logical_h = info.height.min(MAX_LOGICAL_H);
         Display {
             front,
             back: alloc::vec![0u8; info.byte_len],
@@ -191,7 +200,7 @@ impl Display {
     }
 
     /// Fill a rectangle in the *real* framebuffer (including any area
-    /// outside the logical 1920x1080-capped drawing area).
+    /// outside the logical capped drawing area).
     fn fill_real_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
         let (r, g, b) = color;
         for yy in y..(y + h).min(self.real_height) {
@@ -963,25 +972,10 @@ impl Display {
 
     // ------------------------------------------------------------- wallpaper
 
-    fn ridge_y(x: i32, peaks: &[(i32, i32)]) -> i32 {
-        if x <= peaks[0].0 {
-            return peaks[0].1;
-        }
-        for pair in peaks.windows(2) {
-            let (x0, y0) = pair[0];
-            let (x1, y1) = pair[1];
-            if x >= x0 && x <= x1 {
-                if x1 == x0 {
-                    return y0;
-                }
-                return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
-            }
-        }
-        peaks[peaks.len() - 1].1
-    }
-
     /// Rasterize every glyph the UI can need, once, so redraws never
-    /// rasterize again.
+    /// rasterize again. Currently unused: boot uses lazy first-use
+    /// caching instead (see `init`), which keeps emulated boot fast.
+    #[allow(dead_code)]
     pub fn prewarm_glyphs(&mut self) {
         // UI/bold full ASCII at the sizes the chrome actually uses,
         // clock digits at 54px, mono grid at 15px. Anything else
@@ -1000,119 +994,33 @@ impl Display {
         crate::serial_println!("display: glyph cache warmed ({} glyphs)", self.glyph_cache.len());
     }
 
-    /// Radial alpha glow (fast row-wise blending over the back buffer).
-    fn blend_disc_glow(&mut self, cx: i32, cy: i32, r_inner: i32, r_outer: i32, color: Color) {
-        let (cr, cg, cb) = color;
-        for yy in (cy - r_outer)..=(cy + r_outer) {
-            if yy < 0 || yy >= self.height as i32 {
-                continue;
-            }
-            let dy = yy - cy;
-            let x_start = (cx - r_outer).max(0);
-            let x_end = (cx + r_outer).min(self.width as i32 - 1);
-            let mut idx = (yy as usize * self.stride + x_start as usize) * self.bpp;
-            for xx in x_start..=x_end {
-                let dx = xx - cx;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= r_outer * r_outer && xx >= 0 && (xx as usize) < self.width && idx + self.bpp <= self.back.len() {
-                    let dist = isqrt(d2 as u32) as i32;
-                    let alpha: u32 = if dist <= r_inner {
-                        255
-                    } else {
-                        (((r_outer - dist) * 160) / (r_outer - r_inner).max(1)).clamp(0, 160) as u32
-                    };
-                    if alpha == 255 {
-                        match self.format {
-                            PixelFormat::Rgb => {
-                                self.back[idx] = cr;
-                                if self.bpp > 1 { self.back[idx + 1] = cg; }
-                                if self.bpp > 2 { self.back[idx + 2] = cb; }
-                            }
-                            PixelFormat::Bgr => {
-                                self.back[idx] = cb;
-                                if self.bpp > 1 { self.back[idx + 1] = cg; }
-                                if self.bpp > 2 { self.back[idx + 2] = cr; }
-                            }
-                            _ => {}
-                        }
-                    } else if alpha > 0 {
-                        let ia = 255 - alpha;
-                        match self.format {
-                            PixelFormat::Rgb => {
-                                self.back[idx] = ((cr as u32 * alpha + self.back[idx] as u32 * ia) / 255) as u8;
-                                if self.bpp > 1 { self.back[idx + 1] = ((cg as u32 * alpha + self.back[idx + 1] as u32 * ia) / 255) as u8; }
-                                if self.bpp > 2 { self.back[idx + 2] = ((cb as u32 * alpha + self.back[idx + 2] as u32 * ia) / 255) as u8; }
-                            }
-                            PixelFormat::Bgr => {
-                                self.back[idx] = ((cb as u32 * alpha + self.back[idx] as u32 * ia) / 255) as u8;
-                                if self.bpp > 1 { self.back[idx + 1] = ((cg as u32 * alpha + self.back[idx + 1] as u32 * ia) / 255) as u8; }
-                                if self.bpp > 2 { self.back[idx + 2] = ((cr as u32 * alpha + self.back[idx + 2] as u32 * ia) / 255) as u8; }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                idx += self.bpp;
-            }
-        }
-        self.mark_dirty(
-            (cx - r_outer).max(0) as usize,
-            (cy - r_outer).max(0) as usize,
-            (2 * r_outer) as usize,
-            (2 * r_outer) as usize,
-        );
-    }
-
-    /// Original procedural wallpaper (no demo panel any more — the
-    /// desktop is wallpaper + windows + taskbar). Cache it with
-    /// `cache_wallpaper()` right after drawing.
+    /// Desktop wallpaper: the embedded owner artwork (RGB565,
+    /// cover-cropped to 1280x800), nearest-neighbour scaled to the
+    /// logical size. Cache it with `cache_wallpaper()` right after
+    /// drawing so recomposes are a memcpy of this scene.
     pub fn draw_wallpaper_scene(&mut self) {
-        let w = self.width as i32;
-        let h = self.height as i32;
-        let horizon = h * 62 / 100;
-
-        self.gradient_rect_v(0, 0, self.width, horizon as usize, THEME_SKY_TOP, THEME_SKY_MID);
-        self.gradient_rect_v(0, horizon as usize, self.width, (h - horizon) as usize, THEME_SKY_MID, THEME_GROUND);
-
-        // Stars (deterministic LCG, sky region only).
-        let mut seed: u32 = 0x1234_5678;
-        for _ in 0..150 {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let x = (seed >> 9) % (w as u32);
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let y = (seed >> 9) % ((h * 34 / 100) as u32);
-            let alpha = 90 + ((seed >> 4) % 160) as u8;
-            self.blend_pixel(x as usize, y as usize, WHITE, alpha);
-        }
-
-        // Sun: soft glow (alpha falloff) + solid disc.
-        let (sx, sy) = (w * 74 / 100, h * 30 / 100);
-        self.blend_disc_glow(sx, sy, 58, 110, THEME_SUN);
-        self.disc(sx, sy, 58, THEME_SUN);
-
-        // Mountain layers (ridgelines filled down to just below horizon).
-        let layers: [(&[(i32, i32)], Color); 3] = [
-            (
-                &[(0, 360), (240, 250), (430, 340), (640, 235), (880, 330), (1080, 260), (1280, 320)],
-                THEME_MOUNT_FAR,
-            ),
-            (
-                &[(0, 430), (200, 330), (470, 425), (700, 315), (960, 420), (1150, 345), (1280, 400)],
-                THEME_MOUNT_MID,
-            ),
-            (
-                &[(0, 500), (260, 415), (540, 495), (820, 405), (1090, 490), (1280, 440)],
-                THEME_MOUNT_NEAR,
-            ),
-        ];
-        let fill_bottom = horizon + 46;
-        for (peaks, color) in layers.iter() {
-            for x in 0..w {
-                let ry = Self::ridge_y(x, peaks);
-                if ry < fill_bottom {
-                    self.fill_rect(x as usize, ry as usize, 1, (fill_bottom - ry) as usize, *color);
+        let (w, h) = (self.width, self.height);
+        if w > 0 && h > 0 && WALLPAPER_RGB565.len() >= WALLPAPER_W * WALLPAPER_H * 2 {
+            for y in 0..h {
+                let sy = y * WALLPAPER_H / h;
+                let src_row = sy * WALLPAPER_W * 2;
+                for x in 0..w {
+                    let sx = x * WALLPAPER_W / w;
+                    let o = src_row + sx * 2;
+                    let v = u16::from_le_bytes([WALLPAPER_RGB565[o], WALLPAPER_RGB565[o + 1]]);
+                    let r5 = ((v >> 11) & 0x1F) as u8;
+                    let g6 = ((v >> 5) & 0x3F) as u8;
+                    let b5 = (v & 0x1F) as u8;
+                    let color = (
+                        (r5 << 3) | (r5 >> 2),
+                        (g6 << 2) | (g6 >> 4),
+                        (b5 << 3) | (b5 >> 2),
+                    );
+                    self.put_pixel(x, y, color);
                 }
             }
+        } else {
+            self.fill_rect(0, 0, w, h, THEME_GROUND);
         }
         // Fill any real-framebuffer area outside the logical cap with
         // the ground colour so no bootloader leftovers show.
@@ -1133,10 +1041,10 @@ pub fn init(front: &'static mut [u8], info: FrameBufferInfo) {
         *addr_of_mut!(DISPLAY) = Some(Display::new(front, info));
     });
     serial_println!("display: {w}x{h} double-buffered (back buffer {byte_len} bytes in heap)");
-    let _ = with_display(|d| {
-        d.prewarm_glyphs();
-        d.dimensions()
-    });
+    // Glyphs rasterize lazily on first use and are cached after that
+    // (see `glyph`). A full prewarm here made emulated boots take
+    // ~90s under TCG; lazy caching keeps redraws rasterizer-free
+    // after each glyph's first appearance.
 }
 
 pub fn with_display<R>(f: impl FnOnce(&mut Display) -> R) -> Option<R> {

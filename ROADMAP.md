@@ -26,12 +26,31 @@ Status: implemented and tested on branch `stage7-graphics` (pending
 acceptance before merge). Measured boot to desktop-ready: 9.3 s on the
 development PC (QEMU, WHPX, optimized build, spawn to serial READY).
 
+Stage 7.1 fix (same branch): the window now fits the host screen —
+the UEFI boot keeps the firmware default 1280x800 mode instead of the
+largest GOP mode (the bootloader crate's "last mode ≥ minimum" rule),
+the kernel logical cap is 1280x800, the interactive QEMU window uses
+GTK zoom-to-fit, drag/resize recomposes are coalesced (≥3px/≥4px or
+on release) to remove drag lag, and the desktop wallpaper is the
+owner-supplied artwork (`kernel/assets/wallpaper-1280x800.rgb565`).
+Also, measured on the dev PC: WHPX + OVMF warm reset hangs in
+firmware (no second boot progress within 90s), while TCG reboots
+fine but boots in ~90s because of font rasterization. Glyphs now
+cache lazily on first use instead of a boot-time prewarm, and the
+runner defaults to BIOS + WHPX (1280x720, warm reset verified,
+boot-to-READY 9.7s in test7). UEFI boot remains available via
+`QEMU_BOOT=uefi` (its WHPX warm-reset hang is the known limitation);
+`QEMU_ACCEL` overrides the accelerator. The harness `mouse_move`
+waits were also bounded so a wedged guest fails fast.
+
 - [x] Add a smooth (TrueType) font via a Rust rasterizer crate
       (announced with licence before adding); keep a monospace face
       for Text/Terminal grids.
-- [x] Request a higher framebuffer resolution (1920x1080) from the
-      bootloader, with graceful fallback if the firmware mode is
-      unavailable; enlarge the heap to hold two full back buffers.
+- [x] Request a higher framebuffer resolution from the bootloader,
+      with graceful fallback if the firmware mode is unavailable;
+      enlarge the heap to hold two full back buffers. (Final sizing
+      after 7.1: firmware default 1280x800 kept on UEFI so the window
+      fits the host monitor; BIOS requests 1280x720 minimum.)
 - [x] Glass blur: precomputed blurred wallpaper used under translucent
       title bars, taskbar and start menu.
 - [x] Rounded window corners (frame, title bar and client area) with

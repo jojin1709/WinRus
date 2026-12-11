@@ -7,23 +7,33 @@ fn main() {
     // Package and binary are both named "kernel" (kernel/Cargo.toml).
     let kernel = PathBuf::from(std::env::var_os("CARGO_BIN_FILE_KERNEL_kernel").unwrap());
 
-    // Ask the firmware for a 1920x1080 framebuffer (the bootloader
-    // falls back to the largest available smaller mode if unsupported).
-    let mut boot_config = bootloader::BootConfig::default();
-    boot_config.frame_buffer.minimum_framebuffer_width = Some(1920);
-    boot_config.frame_buffer.minimum_framebuffer_height = Some(1080);
+    // UEFI: the bootloader crate picks the LAST GOP mode that is at
+    // least the requested minimum, so any satisfiable minimum ends up
+    // selecting the largest mode (2560x1600 in QEMU/OVMF here) - a
+    // window far bigger than a laptop screen. Requesting an impossible
+    // minimum makes it skip set_mode entirely, keeping the firmware
+    // default mode (measured: 1280x800), which fits typical displays.
+    // The kernel additionally caps its logical size (see display.rs).
+    let mut uefi_config = bootloader::BootConfig::default();
+    uefi_config.frame_buffer.minimum_framebuffer_width = Some(9999);
+    uefi_config.frame_buffer.minimum_framebuffer_height = Some(9999);
+
+    // BIOS/VBE: keep the proven 1280x720 minimum request.
+    let mut bios_config = bootloader::BootConfig::default();
+    bios_config.frame_buffer.minimum_framebuffer_width = Some(1280);
+    bios_config.frame_buffer.minimum_framebuffer_height = Some(720);
 
     // UEFI disk image.
     let uefi_path = out_dir.join("uefi.img");
     bootloader::UefiBoot::new(&kernel)
-        .set_boot_config(&boot_config)
+        .set_boot_config(&uefi_config)
         .create_disk_image(&uefi_path)
         .unwrap();
 
     // BIOS disk image.
     let bios_path = out_dir.join("bios.img");
     bootloader::BiosBoot::new(&kernel)
-        .set_boot_config(&boot_config)
+        .set_boot_config(&bios_config)
         .create_disk_image(&bios_path)
         .unwrap();
 

@@ -61,9 +61,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let fb_info = framebuffer.info();
     let fb_buffer = framebuffer.into_buffer();
     serial_println!(
-        "framebuffer: {}x{} (display init after heap; logical size, capped at 1920x1080)",
-        fb_info.width.min(1920),
-        fb_info.height.min(1080)
+        "framebuffer: {}x{} (display init after heap; logical size, capped at {}x{})",
+        fb_info.width.min(display::MAX_LOGICAL_W),
+        fb_info.height.min(display::MAX_LOGICAL_H),
+        display::MAX_LOGICAL_W,
+        display::MAX_LOGICAL_H
     );
 
     // Load GDT/IDT *before* memory init so any early fault is reported
@@ -108,7 +110,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     display::with_display(|d| {
         d.draw_wallpaper_scene();
         d.cache_wallpaper();
-        d.compute_blurred_wallpaper();
         d.compute_blurred_wallpaper();
     });
     wm::init();

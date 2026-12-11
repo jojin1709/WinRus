@@ -1201,28 +1201,59 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
         let drag = wm.drag;
         match drag {
             Drag::Move { id, off_x, off_y } => {
+                let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+                let mut changed = false;
                 if let Some(pos) = wm.find_pos(id) {
-                    let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+                    let new_x = (cx_i - off_x).clamp(0, (sw - 60).max(0));
+                    let new_y = (cy_i - off_y).clamp(0, (sh - TASKBAR_H - TITLE_H).max(0));
                     let win = &mut wm.windows[pos];
-                    win.x = (cx_i - off_x).clamp(0, (sw - 60).max(0));
-                    win.y = (cy_i - off_y).clamp(0, (sh - TASKBAR_H - TITLE_H).max(0));
+                    // Coalesce drag recomposes: a full desktop recompose
+                    // per mouse packet is the main drag-lag source.
+                    // Only recompose once the window moved >=3px from
+                    // the last composed position (or on release, for
+                    // the exact final position); interim packets just
+                    // present the moved cursor.
+                    if released & 1 != 0
+                        || (new_x - win.x).abs() >= 3
+                        || (new_y - win.y).abs() >= 3
+                    {
+                        win.x = new_x;
+                        win.y = new_y;
+                        changed = true;
+                    }
                 }
                 if released & 1 != 0 {
                     wm.drag = Drag::None;
                     serial_println!("WM drag-end id={id}");
                     log_rect(wm, id);
                 }
-                compose(d, wm);
+                if changed || released & 1 != 0 {
+                    compose(d, wm);
+                } else {
+                    d.present();
+                }
                 return (cx, cy);
             }
             Drag::Resize { id, east, south, start_rect, start_cx, start_cy } => {
+                let mut changed = false;
                 if let Some(pos) = wm.find_pos(id) {
                     let win = &mut wm.windows[pos];
-                    if east {
-                        win.w = (start_rect.2 + (cx_i - start_cx)).clamp(MIN_W, d.dimensions().0 as i32 - win.x);
-                    }
-                    if south {
-                        win.h = (start_rect.3 + (cy_i - start_cy)).clamp(MIN_H, d.dimensions().1 as i32 - TASKBAR_H - win.y);
+                    let new_w = if east {
+                        (start_rect.2 + (cx_i - start_cx)).clamp(MIN_W, d.dimensions().0 as i32 - win.x)
+                    } else {
+                        win.w
+                    };
+                    let new_h = if south {
+                        (start_rect.3 + (cy_i - start_cy)).clamp(MIN_H, d.dimensions().1 as i32 - TASKBAR_H - win.y)
+                    } else {
+                        win.h
+                    };
+                    // Same coalescing as move-drag (see above): >=4px
+                    // change or release recomposes, otherwise cursor only.
+                    if released & 1 != 0 || (new_w - win.w).abs() >= 4 || (new_h - win.h).abs() >= 4 {
+                        win.w = new_w;
+                        win.h = new_h;
+                        changed = true;
                     }
                 }
                 if released & 1 != 0 {
@@ -1230,7 +1261,11 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
                     serial_println!("WM resize-end id={id}");
                     log_rect(wm, id);
                 }
-                compose(d, wm);
+                if changed || released & 1 != 0 {
+                    compose(d, wm);
+                } else {
+                    d.present();
+                }
                 return (cx, cy);
             }
             Drag::None => {}
