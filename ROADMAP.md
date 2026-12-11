@@ -135,15 +135,25 @@ regressions.
 
 ## Stage 11 — Control Panel, wallpapers/themes, Task Manager
 
-- [ ] Control Panel window with working sections only: Date & Time
+Status: implemented and tested on branch `stage11-control-panel`
+(pending acceptance before merge; direct branch push, no PR).
+Proof: `cargo run -- test11` ALL PASS (CP sections, Sunset theme
+saved to disk, loaded again after reboot, Task Manager closes a
+window by row button) plus test2/test5/test6/test7/test8/test9/
+test10 regressions. Note: the Start menu grew (MENU_H 352→430) for
+the two new pinned entries; harness menu coordinates updated.
+
+- [x] Control Panel window with working sections only: Date & Time
       (from RTC, IST display), Display (resolution info + wallpaper
-      selection among built-in procedural variants), System (memory/
+      selection among built-in variants: the embedded artwork with
+      Original/Dusk/Emerald/Sunset tint themes), System (memory/
       frame stats, uptime tick count).
-- [ ] Wallpaper/theme switching stored on disk so it survives reboot
-      (theme colours + wallpaper variant selection).
-- [ ] Task Manager window: live list of open windows with focus/
+- [x] Wallpaper/theme switching stored on disk so it survives reboot
+      (theme colours + wallpaper variant selection), persisted to
+      `/.config/theme.cfg` and loaded at boot.
+- [x] Task Manager window: live list of open windows with focus/
       minimize/close actions per row, memory stats from the allocator.
-- [ ] Regression + proof (theme change survives reboot).
+- [x] Regression + proof (theme change survives reboot).
 
 ## Stage 12 — Calculator, Paint, image viewer, Minesweeper, login screen
 

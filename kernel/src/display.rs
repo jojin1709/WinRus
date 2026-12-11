@@ -195,6 +195,11 @@ impl Display {
         (self.width, self.height)
     }
 
+    /// Real firmware framebuffer size (logical size may be capped).
+    pub fn real_dimensions(&self) -> (usize, usize) {
+        (self.real_width, self.real_height)
+    }
+
     pub fn cache_wallpaper(&mut self) {
         self.wallpaper = self.back.clone();
     }

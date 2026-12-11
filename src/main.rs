@@ -441,7 +441,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -698,7 +698,7 @@ fn main() {
         all &= check_step("close About", wait_log_contains(&slog, "WM close"));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start button
         all &= check_step("start menu opens", wait_log_contains(&slog, "WM start-menu open"));
-        click_at(&mut stdin, &slog, 146, sh - 267 + 4 * 38); // Clock pinned entry (row 4)
+        click_at(&mut stdin, &slog, 146, sh - 345 + 4 * 38); // Clock pinned entry (row 4)
         all &= check_step("Clock window opens from menu", wait_log_contains(&slog, "kind=Clock"));
         drag_to(&mut stdin, &slog, 926, 426, 1016, 486); // resize Clock corner
         all &= check_step(
@@ -709,12 +709,12 @@ fn main() {
         let _ = stdin.flush();
         sleep(Duration::from_millis(900));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 386, sh - 267 + 3 * 38); // Restart (right column row 3)
+        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart (right column row 3)
         let rebooted = wait_ready_count(&slog, 2, 120);
         all &= check_step("Restart really reboots (READY x2)", rebooted);
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start (post-restart)
-        click_at(&mut stdin, &slog, 386, sh - 267 + 4 * 38); // Shut Down (right column row 4)
+        click_at(&mut stdin, &slog, 386, sh - 345 + 4 * 38); // Shut Down (right column row 4)
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -825,7 +825,7 @@ fn main() {
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 267 + 38); // Terminal pinned entry (row 1)
+        click_at(&mut stdin, &slog, 146, sh - 345 + 38); // Terminal pinned entry (row 1)
         all &= check_step("Terminal opens from start menu", wait_log_contains(&slog, "kind=Terminal"));
         type_text(&mut stdin, &slog, "mkdir docs");
         send_line(&mut stdin, "sendkey ret", 600);
@@ -834,7 +834,7 @@ fn main() {
         send_line(&mut stdin, "sendkey ret", 600);
         all &= check_step("terminal ls shows docs/", wait_log_contains(&slog, "TERM-OUT docs/"));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files pinned entry (row 2)
+        click_at(&mut stdin, &slog, 146, sh - 345 + 2 * 38); // Files pinned entry (row 2)
         all &= check_step("Explorer opens from start menu", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 513, 165); // New File button (Stage 10 toolbar slot 2)
         type_text(&mut stdin, &slog, "note.txt");
@@ -857,11 +857,11 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_a_arg}"), 900);
         // Restart (reboot) - files must survive.
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 386, sh - 267 + 3 * 38); // Restart (right column row 3)
+        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart (right column row 3)
         all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 146, sh - 267 + 38); // Terminal again (fresh WM after reboot)
+        click_at(&mut stdin, &slog, 146, sh - 345 + 38); // Terminal again (fresh WM after reboot)
         type_text(&mut stdin, &slog, "cat note.txt");
         send_line(&mut stdin, "sendkey ret", 700);
         let after_reboot = {
@@ -891,7 +891,7 @@ fn main() {
         send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
         // Shut down - file must also survive power-off (same disk image).
         click_at(&mut stdin, &slog, 64, sh - 20);
-        click_at(&mut stdin, &slog, 386, sh - 267 + 4 * 38); // Shut Down (right column row 4)
+        click_at(&mut stdin, &slog, 386, sh - 345 + 4 * 38); // Shut Down (right column row 4)
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -1045,7 +1045,7 @@ fn main() {
             wait_log_contains(&slog, "WM start-search 'term'"),
         );
         send_line(&mut stdin, &format!("screendump {ppm_s_arg}"), 900);
-        click_at(&mut stdin, &slog, 146, sh - 267); // Terminal (only match -> row 0)
+        click_at(&mut stdin, &slog, 146, sh - 345); // Terminal (only match -> row 0)
         all &= check_step("filtered Terminal entry opens", wait_log_contains(&slog, "kind=Terminal"));
         click_at(&mut stdin, &slog, sw - 123, sh - 20); // tray clock (zone center)
         all &= check_step("calendar opens from tray", wait_log_contains(&slog, "WM calendar open"));
@@ -1221,7 +1221,7 @@ fn main() {
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files pinned entry
+        click_at(&mut stdin, &slog, 146, sh - 345 + 2 * 38); // Files pinned entry
         all &= check_step("Explorer opens", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 425, 165); // Folder button
         type_text(&mut stdin, &slog, "docs");
@@ -1276,11 +1276,11 @@ fn main() {
         all &= check_step("restore a.txt", wait_log_contains(&slog, "FS restore -> /a.txt"));
         // Reboot: docs must still be in the bin afterwards.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 386, sh - 267 + 3 * 38); // Restart
+        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart
         all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         sleep(Duration::from_millis(1500));
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files
+        click_at(&mut stdin, &slog, 146, sh - 345 + 2 * 38); // Files
         all &= check_step("Explorer reopens after reboot", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 218, 193); // Recycle Bin sidebar
         click_at(&mut stdin, &slog, 400, 271); // docs row in bin
@@ -1310,6 +1310,100 @@ fn main() {
             ppm_t.exists()
         );
         println!("test10 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test11 mode
+    if mode.as_deref() == Some("test11") {
+        // Stage 11 proof: Control Panel sections + persisted wallpaper
+        // theme (survives reboot), Task Manager row actions. Layout
+        // mirrors kernel/src/wm.rs: CP default (220,110,640x420),
+        // client (220,140); sidebar rows centers (298,185/213/241);
+        // theme rows centers (536, 279/315/351/387). TM default
+        // (260,130,620x420), client (260,160); row0 buttons y=220,
+        // Close center x=816. Start menu pinned rows: center y =
+        // sh-345+j*38 (CP j=5, TM j=6), side Restart i=3.
+        let ppm_cp = cwd.join("proof11-cp.ppm");
+        let ppm_th = cwd.join("proof11-theme.ppm");
+        let ppm_sy = cwd.join("proof11-sys.ppm");
+        let ppm_tm = cwd.join("proof11-tm.ppm");
+        let ppm_cp_arg = ppm_cp.display().to_string().replace('\\', "/");
+        let ppm_th_arg = ppm_th.display().to_string().replace('\\', "/");
+        let ppm_sy_arg = ppm_sy.display().to_string().replace('\\', "/");
+        let ppm_tm_arg = ppm_tm.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test11: control panel + persisted theme + task manager proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 345 + 5 * 38); // Control Panel pinned (row 5)
+        all &= check_step("Control Panel opens", wait_log_contains(&slog, "kind=ControlPanel"));
+        click_at(&mut stdin, &slog, 298, 213); // Display section
+        all &= check_step("Display section", wait_log_contains(&slog, "WM cp section Display"));
+        send_line(&mut stdin, &format!("screendump {ppm_cp_arg}"), 900);
+        click_at(&mut stdin, &slog, 536, 387); // Sunset theme row
+        all &= check_step(
+            "theme change persisted to disk",
+            wait_log_contains(&slog, "WM theme saved Sunset"),
+        );
+        send_line(&mut stdin, &format!("screendump {ppm_th_arg}"), 900);
+        click_at(&mut stdin, &slog, 298, 241); // System section
+        all &= check_step("System section", wait_log_contains(&slog, "WM cp section System"));
+        send_line(&mut stdin, &format!("screendump {ppm_sy_arg}"), 900);
+        // Reboot: theme must load from disk again.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 386, sh - 345 + 3 * 38); // Restart (side row 3)
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
+        all &= check_step(
+            "theme loaded from disk after reboot",
+            wait_log_contains(&slog, "WM wallpaper theme loaded Sunset"),
+        );
+        sleep(Duration::from_millis(800));
+        // Task Manager: close the Text window via its row button.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 345 + 6 * 38); // Task Manager pinned (row 6)
+        all &= check_step("Task Manager opens", wait_log_contains(&slog, "kind=TaskManager"));
+        send_line(&mut stdin, &format!("screendump {ppm_tm_arg}"), 900);
+        click_at(&mut stdin, &slog, 816, 220); // Close button, row 0 (Text Window)
+        all &= check_step("taskmgr Close closes Text window", wait_log_contains(&slog, "WM close id=1"));
+        all &= check_step(
+            "proof screendumps taken",
+            ppm_cp.exists() && ppm_th.exists() && ppm_sy.exists() && ppm_tm.exists(),
+        );
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!(
+            "qemu status={status} proof11-cp={} proof11-theme={} proof11-sys={} proof11-tm={}",
+            ppm_cp.exists(),
+            ppm_th.exists(),
+            ppm_sy.exists(),
+            ppm_tm.exists()
+        );
+        println!("test11 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

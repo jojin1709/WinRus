@@ -45,7 +45,7 @@ const TASKBTN_X0: i32 = 132;
 const TASKBTN_STRIDE: i32 = 176;
 const TASKBTN_W: i32 = 168;
 const MENU_W: i32 = 480;
-const MENU_H: i32 = 352;
+const MENU_H: i32 = 430;
 const MENU_X: i32 = 8;
 // Start-menu interior layout (Stage 8, two columns + search box).
 const MENU_SEARCH_Y: i32 = 56; // offset from menu top, height 30
@@ -155,6 +155,8 @@ pub enum WinKind {
     Explorer,
     Notepad,
     Terminal,
+    ControlPanel,
+    TaskManager,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -164,18 +166,22 @@ enum MenuAction {
     OpenExplorer,
     OpenAbout,
     OpenClock,
+    OpenControlPanel,
+    OpenTaskManager,
     Separator,
     Restart,
     Shutdown,
 }
 
 /// Left column ("Pinned"): launch entries, filtered by the search box.
-const PINNED_ITEMS: [(&str, MenuAction); 5] = [
+const PINNED_ITEMS: [(&str, MenuAction); 7] = [
     ("Text Window", MenuAction::OpenText),
     ("Terminal", MenuAction::OpenTerminal),
     ("Files", MenuAction::OpenExplorer),
     ("About WinRus", MenuAction::OpenAbout),
     ("Clock", MenuAction::OpenClock),
+    ("Control Panel", MenuAction::OpenControlPanel),
+    ("Task Manager", MenuAction::OpenTaskManager),
 ];
 
 /// Right column: places first, then system actions (always visible).
@@ -220,6 +226,8 @@ fn action_kind(action: MenuAction) -> Option<WinKind> {
         MenuAction::OpenExplorer => Some(WinKind::Explorer),
         MenuAction::OpenAbout => Some(WinKind::About),
         MenuAction::OpenClock => Some(WinKind::Clock),
+        MenuAction::OpenControlPanel => Some(WinKind::ControlPanel),
+        MenuAction::OpenTaskManager => Some(WinKind::TaskManager),
         _ => None,
     }
 }
@@ -247,6 +255,8 @@ impl Window {
             WinKind::Explorer => ("Files", 140, 90, 620, 440),
             WinKind::Notepad => ("Notepad", 240, 110, 640, 420),
             WinKind::Terminal => ("Terminal", 180, 120, 680, 420),
+            WinKind::ControlPanel => ("Control Panel", 220, 110, 640, 420),
+            WinKind::TaskManager => ("Task Manager", 260, 130, 620, 420),
         };
         Window {
             id,
@@ -378,6 +388,7 @@ pub struct WindowManager {
     ctx_hover: Option<usize>,
     wallpaper_theme: u8,
     alt_tab_sel: Option<usize>,
+    cp_section: u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -465,7 +476,27 @@ impl WindowManager {
             ctx_hover: None,
             wallpaper_theme: 0,
             alt_tab_sel: None,
+            cp_section: 0,
         };
+        // Load the persisted wallpaper theme (Stage 11): written by
+        // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
+        if let Some(idx) = crate::fs::resolve("/.config/theme.cfg", 0) {
+            let mut buf: Vec<u8> = Vec::new();
+            if crate::fs::read_file(idx, &mut buf).is_ok() {
+                let text = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(eq) = text.find('=') {
+                    if let Ok(n) = text[eq + 1..].trim().parse::<u8>() {
+                        if (n as usize) < WALLPAPER_THEMES.len() {
+                            wm.wallpaper_theme = n;
+                            serial_println!(
+                                "WM wallpaper theme loaded {}",
+                                WALLPAPER_THEMES[n as usize].0
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let text = Window::new(wm.next_id, WinKind::Text);
         wm.next_id += 1;
         wm.focused = Some(text.id);
@@ -908,6 +939,217 @@ fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
     d.draw_text(x + 14, y + ch as usize - 26, fstr, DIM, 1);
 }
 
+// --------------------------------------- Control Panel / Task Manager
+
+fn fmt_hms(secs: u32) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    alloc::format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn cp_section_rect(win: &Window, i: i32) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 8, cy + 32 + i * 28, 140, 26)
+}
+fn cp_theme_rect(win: &Window, i: i32) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 156, cy + 124 + i * 36, 320, 30)
+}
+
+fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, _cw, _ch) = win.client_rect();
+    let labels = ["Date & Time", "Display", "System"];
+    for (i, label) in labels.iter().enumerate() {
+        let r = cp_section_rect(win, i as i32);
+        if wm.cp_section as usize == i {
+            d.blend_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, WHITE, 55, 6);
+        }
+        d.draw_text((r.0 + 10).max(0) as usize, (r.1 + 6).max(0) as usize, label, PAPER, 1);
+    }
+    let mx = cx + 156;
+    match wm.cp_section {
+        0 => {
+            let dt = rtc::read();
+            let mut buf = [0u8; 16];
+            let n = rtc::format_time(&mut buf, &dt);
+            let t = core::str::from_utf8(&buf[..n]).unwrap_or("00:00:00");
+            d.draw_text(mx.max(0) as usize, (cy + 36).max(0) as usize, t, PAPER, 3);
+            let mut buf2 = [0u8; 16];
+            let n2 = rtc::format_date(&mut buf2, &dt);
+            let ds = core::str::from_utf8(&buf2[..n2]).unwrap_or("0000-00-00");
+            d.draw_text(mx.max(0) as usize, (cy + 100).max(0) as usize, ds, ACCENT, 2);
+            d.draw_text(mx.max(0) as usize, (cy + 140).max(0) as usize, "Hardware clock (CMOS RTC), IST (UTC+05:30)", DIM, 1);
+            d.draw_text(mx.max(0) as usize, (cy + 158).max(0) as usize, "Taskbar clock and calendar use this time.", DIM, 1);
+        }
+        1 => {
+            let (lw, lh) = d.dimensions();
+            let (rw, rh) = d.real_dimensions();
+            d.draw_text(mx.max(0) as usize, (cy + 32).max(0) as usize, &alloc::format!("Resolution (logical): {lw} x {lh}"), PAPER, 2);
+            d.draw_text(mx.max(0) as usize, (cy + 64).max(0) as usize, &alloc::format!("Framebuffer (real):   {rw} x {rh}"), PAPER, 2);
+            d.draw_text(mx.max(0) as usize, (cy + 100).max(0) as usize, "Wallpaper theme:", DIM, 1);
+            for (i, (name, _tint)) in WALLPAPER_THEMES.iter().enumerate() {
+                let r = cp_theme_rect(win, i as i32);
+                let selected = wm.wallpaper_theme as usize == i;
+                if selected {
+                    d.fill_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, 8, ACCENT);
+                    d.fill_rounded_rect((r.0 + 2).max(0) as usize, (r.1 + 2).max(0) as usize, (r.2 - 4) as usize, (r.3 - 4) as usize, 6, (40, 48, 70));
+                } else {
+                    d.fill_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, 8, (52, 60, 80));
+                }
+                d.draw_text((r.0 + 14).max(0) as usize, (r.1 + 7).max(0) as usize, name, PAPER, 2);
+                if selected {
+                    d.disc(r.0 + r.2 - 18, r.1 + 15, 5, ACCENT);
+                }
+            }
+            d.draw_text(mx.max(0) as usize, (cy + 124 + 4 * 36 + 8).max(0) as usize, "Saved to /.config/theme.cfg - survives reboot.", DIM, 1);
+        }
+        _ => {
+            let frames = memory::total_frames();
+            let (used_e, total_e, used_s, total_s) = crate::fs::stats();
+            let lines: [String; 6] = [
+                String::from("WinRus - Rust x86_64 kernel"),
+                alloc::format!("Total RAM: {frames} frames ({} MiB)", frames * 4 / 1024),
+                String::from("Kernel heap: 64 MiB"),
+                alloc::format!("Uptime: {}", fmt_hms(wm.tick_count)),
+                alloc::format!("Filesystem entries: {used_e}/{total_e} in use"),
+                alloc::format!("Data sectors used: {used_s}/{total_s}"),
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                d.draw_text(mx.max(0) as usize, (cy + 40 + (i as i32) * 34).max(0) as usize, line, PAPER, 2);
+            }
+        }
+    }
+}
+
+fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel).cloned() else { return };
+    for i in 0..3i32 {
+        if in_rect(x, y, cp_section_rect(&win, i)) {
+            wm.cp_section = i as u8;
+            let name = ["Date & Time", "Display", "System"][i as usize];
+            serial_println!("WM cp section {name}");
+            compose(d, wm);
+            return;
+        }
+    }
+    if wm.cp_section == 1 {
+        for i in 0..WALLPAPER_THEMES.len() as i32 {
+            if in_rect(x, y, cp_theme_rect(&win, i)) {
+                set_wallpaper_theme(d, wm, i as u8);
+                compose(d, wm);
+                return;
+            }
+        }
+    }
+    compose(d, wm);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TmBtn {
+    Focus,
+    Min,
+    Close,
+}
+
+fn tm_row_rect(win: &Window, i: i32) -> (i32, i32, i32, i32) {
+    let (cx, cy, cw, _) = win.client_rect();
+    (cx + 8, cy + 44 + i * 36, cw - 16, 32)
+}
+fn tm_btn_rect(win: &Window, i: i32, btn: TmBtn) -> (i32, i32, i32, i32) {
+    let (cx, _cy, cw, _) = win.client_rect();
+    let r = tm_row_rect(win, i);
+    let bx = match btn {
+        TmBtn::Focus => cx + cw - 240,
+        TmBtn::Min => cx + cw - 168,
+        TmBtn::Close => cx + cw - 96,
+    };
+    (bx, r.1 + 4, 64, 24)
+}
+
+fn draw_task_manager(d: &mut Display, wm: &WindowManager, win: &Window) {
+    let (cx, cy, _cw, ch) = win.client_rect();
+    d.draw_text((cx + 12).max(0) as usize, (cy + 14).max(0) as usize, "Window", DIM, 1);
+    d.draw_text((cx + 300).max(0) as usize, (cy + 14).max(0) as usize, "State", DIM, 1);
+    for (i, w) in wm.windows.iter().enumerate() {
+        let r = tm_row_rect(win, i as i32);
+        if wm.focused == Some(w.id) && !w.minimized {
+            d.blend_rounded_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, WHITE, 36, 7);
+        }
+        draw_kind_icon(d, w.kind, cx + 14, r.1 + 10);
+        d.draw_text((cx + 36).max(0) as usize, (r.1 + 8).max(0) as usize, &w.title, PAPER, 2);
+        let state = if wm.focused == Some(w.id) && !w.minimized {
+            "Focused"
+        } else if w.minimized {
+            "Minimized"
+        } else {
+            "Open"
+        };
+        d.draw_text((cx + 300).max(0) as usize, (r.1 + 10).max(0) as usize, state, DIM, 1);
+        for (btn, label) in [
+            (TmBtn::Focus, "Focus"),
+            (TmBtn::Min, if w.minimized { "Restore" } else { "Min" }),
+            (TmBtn::Close, "Close"),
+        ] {
+            let br = tm_btn_rect(win, i as i32, btn);
+            let col = if btn == TmBtn::Close { (150, 50, 44) } else { (52, 60, 80) };
+            d.fill_rounded_rect(br.0.max(0) as usize, br.1.max(0) as usize, br.2 as usize, br.3 as usize, 6, col);
+            let tw = (label.len() * 8) as i32;
+            d.draw_text((br.0 + (br.2 - tw) / 2).max(0) as usize, (br.1 + 7).max(0) as usize, label, PAPER, 1);
+        }
+    }
+    if wm.windows.is_empty() {
+        d.draw_text((cx + 12).max(0) as usize, (cy + 60).max(0) as usize, "(no windows open)", DIM, 2);
+    }
+    let frames = memory::total_frames();
+    let foot = alloc::format!(
+        "Memory: {frames} frames ({} MiB) | heap 64 MiB | {} windows | uptime {}",
+        frames * 4 / 1024,
+        wm.windows.len(),
+        fmt_hms(wm.tick_count)
+    );
+    d.draw_text((cx + 12).max(0) as usize, (cy + ch - 30).max(0) as usize, &foot, DIM, 1);
+}
+
+fn tm_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::TaskManager).cloned() else { return };
+    for i in 0..wm.windows.len() {
+        for btn in [TmBtn::Focus, TmBtn::Min, TmBtn::Close] {
+            if in_rect(x, y, tm_btn_rect(&win, i as i32, btn)) {
+                let id = wm.windows[i].id;
+                match btn {
+                    TmBtn::Focus => {
+                        if wm.windows[i].minimized {
+                            wm.windows[i].minimized = false;
+                        }
+                        wm.focus_window(i);
+                        serial_println!("WM taskmgr focus id={id}");
+                    }
+                    TmBtn::Min => {
+                        if wm.windows[i].minimized {
+                            wm.windows[i].minimized = false;
+                            wm.focus_window(i);
+                            serial_println!("WM taskmgr restore id={id}");
+                        } else {
+                            wm.windows[i].minimized = true;
+                            serial_println!("WM minimize id={id}");
+                            if wm.focused == Some(id) {
+                                wm.focused = wm.windows.iter().rev().find(|w| !w.minimized).map(|w| w.id);
+                            }
+                        }
+                    }
+                    TmBtn::Close => {
+                        close_window(wm, id);
+                    }
+                }
+                compose(d, wm);
+                return;
+            }
+        }
+    }
+    compose(d, wm);
+}
+
 // ---------------------------------------------- wallpaper themes (Stage 9)
 
 fn apply_wallpaper_theme(d: &mut Display, wm: &WindowManager) {
@@ -921,10 +1163,51 @@ fn apply_wallpaper_theme(d: &mut Display, wm: &WindowManager) {
 }
 
 fn cycle_wallpaper_theme(d: &mut Display, wm: &mut WindowManager) {
-    wm.wallpaper_theme = (wm.wallpaper_theme + 1) % WALLPAPER_THEMES.len() as u8;
-    let name = WALLPAPER_THEMES[wm.wallpaper_theme as usize].0;
+    let next = (wm.wallpaper_theme + 1) % WALLPAPER_THEMES.len() as u8;
+    set_wallpaper_theme(d, wm, next);
+}
+
+/// Apply a wallpaper theme and persist it to /.config/theme.cfg so
+/// it survives reboots (loaded again in WindowManager::new).
+fn set_wallpaper_theme(d: &mut Display, wm: &mut WindowManager, idx: u8) {
+    if (idx as usize) >= WALLPAPER_THEMES.len() {
+        return;
+    }
+    wm.wallpaper_theme = idx;
+    let name = WALLPAPER_THEMES[idx as usize].0;
     serial_println!("WM wallpaper theme {name}");
     apply_wallpaper_theme(d, wm);
+    match save_theme(idx) {
+        Ok(()) => {
+            serial_println!("WM theme saved {name}");
+        }
+        Err(e) => {
+            serial_println!("WM theme save FAILED: {e}");
+        }
+    }
+}
+
+fn save_theme(idx: u8) -> Result<(), &'static str> {
+    let cfg = match crate::fs::find_child(0, ".config") {
+        Some(i) => i,
+        None => crate::fs::create(0, ".config", true)?,
+    };
+    let file = match crate::fs::find_child(cfg, "theme.cfg") {
+        Some(i) => i,
+        None => crate::fs::create(cfg, "theme.cfg", false)?,
+    };
+    let content = alloc::format!("theme={idx}\n");
+    crate::fs::write_file(file, content.as_bytes())
+}
+
+/// Re-apply the theme loaded from disk (called once at boot).
+pub fn apply_saved_theme() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        if wm.wallpaper_theme != 0 {
+            apply_wallpaper_theme(d, wm);
+        }
+    });
 }
 
 // ------------------------------------------------- context menu (Stage 9)
@@ -1113,6 +1396,22 @@ fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
             d.fill_rect(x as usize, y as usize, 12, 12, (24, 28, 38));
             d.outline_rect(x as usize, y as usize, 12, 12, (120, 255, 190), 1);
             d.draw_text((x + 2) as usize, (y + 2) as usize, ">_", (120, 255, 190), 1);
+        }
+        WinKind::ControlPanel => {
+            // Sliders: three tracks with knobs.
+            for i in 0..3 {
+                let ry = y + 2 + i * 4;
+                d.fill_rect(x as usize, ry as usize, 12, 1, PAPER);
+                d.disc(x + 3 + i * 3, ry, 2, (255, 176, 66));
+            }
+        }
+        WinKind::TaskManager => {
+            // Activity pulse line.
+            d.line(x, y + 6, x + 3, y + 6, (120, 255, 190));
+            d.line(x + 3, y + 6, x + 5, y + 1, (120, 255, 190));
+            d.line(x + 5, y + 1, x + 7, y + 11, (120, 255, 190));
+            d.line(x + 7, y + 11, x + 9, y + 6, (120, 255, 190));
+            d.line(x + 9, y + 6, x + 12, y + 6, (120, 255, 190));
         }
     }
 }
@@ -1417,6 +1716,8 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::Explorer => draw_explorer_content(d, wm, win),
         WinKind::Notepad => draw_notepad_content(d, wm, win),
         WinKind::Terminal => draw_term_grid(d, wm, win),
+        WinKind::ControlPanel => draw_control_panel(d, wm, win),
+        WinKind::TaskManager => draw_task_manager(d, wm, win),
     }
 }
 
@@ -1567,6 +1868,12 @@ fn do_menu_action(d: &mut Display, wm: &mut WindowManager, action: MenuAction) {
         }
         MenuAction::OpenClock => {
             open_or_focus(wm, WinKind::Clock);
+        }
+        MenuAction::OpenControlPanel => {
+            open_or_focus(wm, WinKind::ControlPanel);
+        }
+        MenuAction::OpenTaskManager => {
+            open_or_focus(wm, WinKind::TaskManager);
         }
         MenuAction::Separator => {}
         MenuAction::Restart => do_restart(),
@@ -1839,6 +2146,14 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
         if win.kind == WinKind::Notepad {
             notepad_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::ControlPanel {
+            cp_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::TaskManager {
+            tm_client_click(d, wm, x, y);
             return;
         }
         // Client area: focus only (already raised above).
@@ -3889,6 +4204,18 @@ pub fn tick_second() {
             let (cx, cy, cw, ch) = win.client_rect();
             d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
             draw_clock_content(d, &win);
+        }
+        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel && !w.minimized).cloned() {
+            if wm.cp_section == 0 {
+                let (cx, cy, cw, ch) = win.client_rect();
+                d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+                draw_control_panel(d, wm, &win);
+            }
+        }
+        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::TaskManager && !w.minimized).cloned() {
+            let (cx, cy, cw, ch) = win.client_rect();
+            d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+            draw_task_manager(d, wm, &win);
         }
         d.present();
         d.show_cursor(was);

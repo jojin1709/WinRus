@@ -25,6 +25,7 @@ Please search existing [issues](https://github.com/jojin1709/WinRus/issues) befo
 - **Window manager** — drag, resize, minimize, maximize/restore and close windows; clicking raises a window to the front. Glass-like translucent title bars and taskbar in an original indigo/teal/amber theme.
 - **Two-column Start menu** — pinned apps (Text, Terminal, Files, About, Clock) on the left with a live search box that filters as you type (Enter opens the first match), places/system entries on the right, a system tray (disk state, open-window count, hardware clock) with a calendar popup, and a Show-desktop strip that minimizes/restores all windows.
 - **Desktop interactions** — right-click menu (Open Files / Terminal, wallpaper colour theme, About), single-click to select and double-click to open desktop icons, draggable icons, Aero-style edge snapping (top maximizes, sides halve, drag away unsnaps), and a working Alt+Tab window switcher.
+- **Control Panel & Task Manager** — Date & Time (hardware RTC, IST), Display (logical/real resolution + wallpaper theme picker), and System (RAM frames, heap, uptime) sections; the wallpaper theme (Original/Dusk/Emerald/Sunset) is saved to `/.config/theme.cfg` and survives reboots. Task Manager lists open windows with working Focus/Minimize/Close row actions and live memory stats.
 - **Taskbar and start menu** — start button with a working menu (Text window, Terminal, Files, About, Clock, Restart, Shut Down), one button per open window, and a live clock read from the hardware clock, shown in India Standard Time (UTC+05:30).
 - **Real Restart and Shut Down** — Restart pulses the keyboard-controller reset; Shut Down requests ACPI S5 power-off (with a QEMU debug-exit fallback). Both were verified end-to-end in QEMU.
 - **Persistent filesystem** — WinRusFS on a separate virtual disk (`winrus-disk.img`): folders, create/rename, copy/cut/paste, multi-select (Ctrl/Shift-click, Ctrl+A), and a working **Recycle Bin** (delete moves items to `/.recycle` with their original location recorded; Restore and Empty Bin really work, across reboots). Files survive Restarts, shutdowns and rebuilds. Explorer has a sidebar (Home, Recycle Bin, current folders, disk-usage summary) and list/icon views.
@@ -158,9 +159,11 @@ rounded windows, hover effects) is implemented on the
 `stage7-graphics` branch, Stage 8 (two-column Start menu with
 search, tray + calendar, Show desktop) on `stage8-start-menu`, and
 Stage 9 (right-click menu, icon interactions, snapping, Alt+Tab) on
-`stage9-desktop`, and Stage 10 (Explorer sidebar/views, copy/paste,
-multi-select, Recycle Bin) on `stage10-explorer`, all pending
-acceptance; Stages 11–18 are not implemented yet.
+`stage9-desktop`, Stage 10 (Explorer sidebar/views, copy/paste,
+multi-select, Recycle Bin) on `stage10-explorer`, the UI polish on
+`stage10-ui-polish`, and Stage 11 (Control Panel, persistent themes,
+Task Manager) on `stage11-control-panel`, all pending acceptance;
+Stages 12–18 are not implemented yet.
 
 ## Building from source
 

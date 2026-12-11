@@ -113,6 +113,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         d.compute_blurred_wallpaper();
     });
     wm::init();
+    wm::apply_saved_theme();
     wm::compose_all();
     display::with_display(|d| d.present_full());
 
