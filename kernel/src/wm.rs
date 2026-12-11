@@ -146,6 +146,19 @@ enum Drag {
     Resize { id: u32, east: bool, south: bool, start_rect: (i32, i32, i32, i32), start_cx: i32, start_cy: i32 },
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TitleBtn {
+    Min,
+    Max,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskHover {
+    Start,
+    Win(usize),
+}
+
 pub struct WindowManager {
     windows: Vec<Window>,
     focused: Option<u32>,
@@ -163,6 +176,8 @@ pub struct WindowManager {
     text_col: usize,
     text_row: usize,
     caret_visible: bool,
+    hover_title: Option<(u32, TitleBtn)>,
+    hover_task: Option<TaskHover>,
     // Explorer state.
     explorer_dir: usize,
     explorer_sel: Option<usize>,
@@ -232,6 +247,8 @@ impl WindowManager {
             text_col: 0,
             text_row: 0,
             caret_visible: true,
+            hover_title: None,
+            hover_task: None,
             explorer_dir: 0,
             explorer_sel: None,
             explorer_scroll: 0,
@@ -361,7 +378,7 @@ pub fn init() {
         *addr_of_mut!(WM) = Some(WindowManager::new());
     });
     let wm = unsafe { wm_mut() };
-    wm.write_grid_str("WinRus terminal - Milestone 5\n");
+    wm.write_grid_str("WinRus terminal - Milestone 7\n");
     wm.write_grid_str("Type here. Backspace + Enter work.\n");
     wm.write_grid_str("Open About / Clock from Start menu.\n");
     serial_println!("WM init: Text window id=1 open, focused");
@@ -370,46 +387,71 @@ pub fn init() {
 // ------------------------------------------------------------ drawing helpers
 
 fn draw_logo(d: &mut Display, x: i32, y: i32, size: i32) {
-    let r = (size / 5).max(2);
-    let q = size / 4;
-    let centers = [
-        (x + q, y + q, (255, 110, 90)),
-        (x + 3 * q, y + q, (255, 176, 66)),
-        (x + q, y + 3 * q, (120, 255, 190)),
-        (x + 3 * q, y + 3 * q, (80, 180, 255)),
+    // Four rounded diamonds (red, amber, green, blue) around a white
+    // centre - matching assets/branding/winrus-icon.png.
+    let off = size / 4;
+    let r = (size / 4).max(2);
+    let cx = x + size / 2;
+    let cy = y + size / 2;
+    let parts: [(i32, i32, Color); 4] = [
+        (cx - off, cy - off, (255, 59, 48)),
+        (cx + off, cy - off, (255, 176, 66)),
+        (cx - off, cy + off, (0, 230, 140)),
+        (cx + off, cy + off, (45, 127, 249)),
     ];
-    for (cx, cy, color) in centers {
-        d.disc(cx, cy, r, color);
+    for (qx, qy, color) in parts {
+        for dy in -r..=r {
+            let ady = dy.abs();
+            let mut hw = r - ady;
+            if ady > r - 3 {
+                hw = hw.min((r - 2).max(1));
+            }
+            if hw >= 0 {
+                d.fill_rect(
+                    (qx - hw).max(0) as usize,
+                    (qy + dy).max(0) as usize,
+                    (2 * hw + 1) as usize,
+                    1,
+                    color,
+                );
+            }
+        }
     }
-    d.disc(x + size / 2, y + size / 2, (size / 8).max(1), PAPER);
+    d.disc(cx, cy, (size / 5).max(1), PAPER);
 }
 
 fn draw_desktop_icons(d: &mut Display) {
     for (icon, label) in [(ICON_TEXT, "Text"), (ICON_ABOUT, "About"), (ICON_FILES, "Files")] {
         let (x, y, _, _) = icon;
-        d.blend_rect(x as usize + 4, y as usize, 56, 56, (24, 30, 46), 190);
+        // Glass tile over the (blurred) wallpaper.
+        d.blend_rect_glass((x + 4) as usize, y as usize, 56, 56, (24, 30, 46), 190);
         d.outline_rect(x as usize + 4, y as usize, 56, 56, (188, 198, 220), 1);
         match label {
             "Text" => {
                 let (px, py) = (x + 22, y + 12);
                 d.outline_rect(px as usize, py as usize, 20, 30, PAPER, 1);
+                // Folded corner.
+                d.line(px + 14, py, px + 20, py + 6, PAPER);
+                d.line(px + 20, py, px + 20, py + 6, PAPER);
                 for i in 0..3 {
-                    d.fill_rect((px + 4) as usize, (py + 8 + i * 7) as usize, 12, 2, DIM);
+                    d.fill_rect((px + 4) as usize, (py + 9 + i * 7) as usize, 12, 2, DIM);
                 }
             }
             "Files" => {
                 let (fx, fy) = (x + 8, y + 16);
                 d.fill_rect((fx + 8) as usize, fy as usize, 20, 8, (255, 176, 66));
-                d.fill_rect(fx as usize, (fy + 6) as usize, 44, 28, (255, 176, 66));
+                d.gradient_rect_v(fx as usize, (fy + 6) as usize, 44, 28, (255, 190, 90), (230, 130, 40));
+                d.outline_rect(fx as usize, (fy + 6) as usize, 44, 28, (160, 96, 24), 1);
                 d.fill_rect((fx + 4) as usize, (fy + 12) as usize, 36, 3, (120, 76, 20));
                 d.fill_rect((fx + 4) as usize, (fy + 20) as usize, 36, 3, (120, 76, 20));
             }
             _ => {
-                d.disc(x + 32, y + 28, 12, (120, 255, 190));
+                d.disc(x + 32, y + 28, 13, (120, 255, 190));
+                d.disc(x + 32, y + 28, 9, (170, 255, 215));
                 d.draw_text((x + 29) as usize, (y + 19) as usize, "i", (10, 26, 20), 2);
             }
         }
-        let label_w = (label.len() * 8) as i32;
+        let label_w = (label.len() * 7) as i32;
         d.draw_text((x + 32 - label_w / 2) as usize, (y + 62) as usize, label, PAPER, 1);
     }
 }
@@ -471,7 +513,7 @@ fn draw_about_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let (cx, cy, cw, _) = win.client_rect();
     let mut y = cy + 20;
     about_line(d, cx, &mut y, "WinRus OS", PAPER, 3);
-    about_line(d, cx, &mut y, "Window Manager - Milestone 5", (120, 255, 190), 2);
+    about_line(d, cx, &mut y, "Window Manager - Milestone 7", (120, 255, 190), 2);
     y += 6;
     about_line(d, cx, &mut y, "Drag the title bar to move a window.", DIM, 2);
     about_line(d, cx, &mut y, "Drag right/bottom edges to resize.", DIM, 2);
@@ -537,8 +579,7 @@ fn draw_taskbar_clock(d: &mut Display) {
     let (sw, sh) = d.dimensions();
     let y0 = (sh as i32 - TASKBAR_H) as usize;
     let x0 = sw.saturating_sub(170);
-    d.restore_wallpaper_rect(x0, y0, sw - x0, TASKBAR_H as usize);
-    d.blend_rect(x0, y0, sw - x0, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(x0, y0, sw - x0, TASKBAR_H as usize, TASKBAR_COLOR, 205);
     d.blend_rect(x0, y0, sw - x0, 2, WHITE, 60);
     let dt = rtc::read();
     let mut buf = [0u8; 16];
@@ -548,47 +589,110 @@ fn draw_taskbar_clock(d: &mut Display) {
     d.draw_text(sw - tw - 14, y0 + 10, s, PAPER, 2);
 }
 
+fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
+    match kind {
+        WinKind::Text => {
+            d.outline_rect((x + 1) as usize, y as usize, 10, 12, PAPER, 1);
+            d.fill_rect((x + 3) as usize, (y + 3) as usize, 6, 1, (120, 255, 190));
+            d.fill_rect((x + 3) as usize, (y + 6) as usize, 6, 1, (120, 255, 190));
+            d.fill_rect((x + 3) as usize, (y + 9) as usize, 4, 1, (120, 255, 190));
+        }
+        WinKind::About => {
+            d.disc(x + 6, y + 6, 6, (120, 255, 190));
+            d.draw_text((x + 5) as usize, (y + 2) as usize, "i", (10, 26, 20), 1);
+        }
+        WinKind::Clock => {
+            d.disc(x + 6, y + 6, 6, PAPER);
+            d.disc(x + 6, y + 6, 5, (16, 22, 34));
+            const DIRS: [(i32, i32); 12] = [
+                (0, -4), (2, -4), (4, -2), (4, 0), (4, 2), (2, 4),
+                (0, 4), (-2, 4), (-4, 2), (-4, 0), (-4, -2), (-2, -4),
+            ];
+            let dt = rtc::read();
+            let (hx, hy) = DIRS[(dt.hour % 12) as usize];
+            let (mx, my) = DIRS[((dt.min / 5) % 12) as usize];
+            d.line(x + 6, y + 6, x + 6 + hx, y + 6 + hy, PAPER);
+            d.line(x + 6, y + 6, x + 6 + mx * 5 / 4, y + 6 + my * 5 / 4, (255, 176, 66));
+        }
+        WinKind::Explorer => {
+            d.fill_rect(x as usize, (y + 2) as usize, 6, 3, (255, 176, 66));
+            d.fill_rect(x as usize, (y + 4) as usize, 12, 8, (255, 190, 90));
+            d.fill_rect(x as usize, (y + 9) as usize, 12, 3, (230, 130, 40));
+        }
+        WinKind::Notepad => {
+            d.outline_rect((x + 1) as usize, y as usize, 10, 12, PAPER, 1);
+            d.line(x + 2, y + 10, x + 9, y + 3, (120, 255, 190));
+        }
+        WinKind::Terminal => {
+            d.fill_rect(x as usize, y as usize, 12, 12, (24, 28, 38));
+            d.outline_rect(x as usize, y as usize, 12, 12, (120, 255, 190), 1);
+            d.draw_text((x + 2) as usize, (y + 2) as usize, ">_", (120, 255, 190), 1);
+        }
+    }
+}
+
+fn draw_start_button(d: &mut Display, wm: &WindowManager) {
+    let (_, sh) = d.dimensions();
+    let y0 = (sh as i32 - TASKBAR_H) as usize;
+    let (bx, by, bw, bh) = (
+        START_BTN.0 as usize,
+        y0 + START_BTN.1 as usize,
+        START_BTN.2 as usize,
+        START_BTN.3 as usize,
+    );
+    d.blend_rect_glass(bx, by, bw, bh, TASKBAR_COLOR, 205);
+    let hovered = wm.hover_task == Some(TaskHover::Start);
+    d.blend_rect(
+        bx,
+        by,
+        bw,
+        bh,
+        if wm.start_open { ACCENT } else { (70, 90, 140) },
+        if wm.start_open { 235 } else if hovered { 205 } else { 170 },
+    );
+    d.outline_rect(bx, by, bw, bh, (160, 170, 200), 1);
+    draw_logo(d, (bx + 10) as i32, (by + 5) as i32, 18);
+    d.draw_text_bold(bx + 34, by + 8, "Start", PAPER, 2);
+}
+
+fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
+    let Some(win) = wm.windows.get(i).cloned() else { return };
+    let (_, sh) = d.dimensions();
+    let y0 = (sh as i32 - TASKBAR_H) as usize;
+    let bx = (TASKBTN_X0 + (i as i32) * TASKBTN_STRIDE) as usize;
+    let by = y0 + 6;
+    d.blend_rect_glass(bx, by, TASKBTN_W as usize, 28, TASKBAR_COLOR, 205);
+    let mut alpha = if win.minimized {
+        40
+    } else if wm.focused == Some(win.id) {
+        95
+    } else {
+        55
+    };
+    if wm.hover_task == Some(TaskHover::Win(i)) {
+        alpha = (alpha + 35).min(180);
+    }
+    d.blend_rect(bx, by, TASKBTN_W as usize, 28, WHITE, alpha);
+    if wm.focused == Some(win.id) && !win.minimized {
+        d.fill_rect(bx, by + 28, TASKBTN_W as usize, 2, ACCENT);
+    }
+    draw_kind_icon(d, win.kind, (bx + 8) as i32, (by + 8) as i32);
+    let mut tbuf = [0u8; 16];
+    let title = win.title.as_bytes();
+    let take = title.len().min(16);
+    tbuf[..take].copy_from_slice(&title[..take]);
+    let tstr = core::str::from_utf8(&tbuf[..take]).unwrap_or("");
+    d.draw_text(bx + 26, by + 10, tstr, PAPER, 1);
+}
+
 fn draw_taskbar(d: &mut Display, wm: &WindowManager) {
     let (sw, sh) = d.dimensions();
     let y0 = (sh as i32 - TASKBAR_H) as usize;
-    d.blend_rect(0, y0, sw, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(0, y0, sw, TASKBAR_H as usize, TASKBAR_COLOR, 205);
     d.blend_rect(0, y0, sw, 2, WHITE, 60);
-    // Start button.
-    let (bx, by, bw, bh) = (START_BTN.0 as usize, y0 + START_BTN.1 as usize, START_BTN.2 as usize, START_BTN.3 as usize);
-    d.blend_rect(bx, by, bw, bh, if wm.start_open { ACCENT } else { (70, 90, 140) }, if wm.start_open { 235 } else { 170 });
-    d.outline_rect(bx, by, bw, bh, (160, 170, 200), 1);
-    draw_logo(d, (bx + 10) as i32, (by + 5) as i32, 18);
-    d.draw_text(bx + 34, by + 7, "Start", PAPER, 2);
-    // Window buttons (creation order).
-    for (i, win) in wm.windows.iter().enumerate() {
-        let bx = (TASKBTN_X0 + (i as i32) * TASKBTN_STRIDE) as usize;
-        let by = y0 + 6;
-        let alpha = if win.minimized {
-            40
-        } else if wm.focused == Some(win.id) {
-            95
-        } else {
-            55
-        };
-        d.blend_rect(bx, by, TASKBTN_W as usize, 28, WHITE, alpha);
-        if wm.focused == Some(win.id) && !win.minimized {
-            d.fill_rect(bx, by + 28, TASKBTN_W as usize, 2, ACCENT);
-        }
-        let icon_color: Color = match win.kind {
-            WinKind::Text => (120, 255, 190),
-            WinKind::About => (255, 176, 66),
-            WinKind::Clock => (255, 110, 90),
-            WinKind::Explorer => (255, 176, 66),
-            WinKind::Notepad => (240, 244, 255),
-            WinKind::Terminal => (120, 255, 190),
-        };
-        d.fill_rect(bx + 8, by + 8, 12, 12, icon_color);
-        let mut tbuf = [0u8; 16];
-        let title = win.title.as_bytes();
-        let take = title.len().min(16);
-        tbuf[..take].copy_from_slice(&title[..take]);
-        let tstr = core::str::from_utf8(&tbuf[..take]).unwrap_or("");
-        d.draw_text(bx + 26, by + 10, tstr, PAPER, 1);
+    draw_start_button(d, wm);
+    for i in 0..wm.windows.len() {
+        draw_taskbar_button(d, wm, i);
     }
     draw_taskbar_clock(d);
     let _ = sh;
@@ -599,7 +703,7 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
     let mx = MENU_X as usize;
     let my = menu_y(sh as i32) as usize;
     d.blend_rect(mx + 10, my + 12, MENU_W as usize, MENU_H as usize, BLACK, 90);
-    d.blend_rect(mx, my, MENU_W as usize, MENU_H as usize, (20, 26, 40), 218);
+    d.blend_rect_glass(mx, my, MENU_W as usize, MENU_H as usize, (20, 26, 40), 218);
     d.outline_rect(mx, my, MENU_W as usize, MENU_H as usize, (90, 140, 220), 1);
     draw_logo(d, (mx + 14) as i32, (my + 12) as i32, 24);
     d.draw_text(mx + 54, my + 10, "WinRus", PAPER, 3);
@@ -618,62 +722,152 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
     let _ = sw;
 }
 
-fn draw_title_buttons(d: &mut Display, win: &Window) {
-    let by = (win.y + 5) as usize;
-    let buttons: [(i32, char); 3] = [
-        (win.x + win.w - 112, '-'),
-        (win.x + win.w - 76, 'M'),
-        (win.x + win.w - 40, 'X'),
-    ];
-    for (bx, kind) in buttons {
-        let (bxu, byu) = (bx as usize, by);
-        let bg = if kind == 'X' { (200, 84, 72) } else { (255, 255, 255) };
-        let alpha = if kind == 'X' { 215 } else { 40 };
-        d.blend_rect(bxu, byu, 34, 20, bg, alpha);
-        match kind {
-            '-' => {
-                d.fill_rect(bxu + 8, byu + 10, 18, 3, WHITE);
+fn draw_one_title_button(d: &mut Display, win: &Window, btn: TitleBtn, hovered: bool) {
+    let bx = match btn {
+        TitleBtn::Min => win.x + win.w - 112,
+        TitleBtn::Max => win.x + win.w - 76,
+        TitleBtn::Close => win.x + win.w - 40,
+    };
+    let (bxu, byu) = (bx as usize, (win.y + 5) as usize);
+    let (bg, alpha) = match btn {
+        TitleBtn::Close => ((200, 84, 72), if hovered { 245 } else { 215 }),
+        _ => ((255, 255, 255), if hovered { 130 } else { 40 }),
+    };
+    d.blend_rect(bxu, byu, 34, 20, bg, alpha);
+    match btn {
+        TitleBtn::Min => {
+            d.fill_rect(bxu + 8, byu + 10, 18, 3, WHITE);
+        }
+        TitleBtn::Max => {
+            if win.maximized {
+                d.outline_rect(bxu + 6, byu + 8, 16, 11, WHITE, 2);
+                d.outline_rect(bxu + 12, byu + 3, 16, 11, WHITE, 2);
+            } else {
+                d.outline_rect(bxu + 8, byu + 5, 18, 12, WHITE, 2);
             }
-            'M' => {
-                if win.maximized {
-                    d.outline_rect(bxu + 6, byu + 8, 16, 11, WHITE, 2);
-                    d.outline_rect(bxu + 12, byu + 3, 16, 11, WHITE, 2);
-                } else {
-                    d.outline_rect(bxu + 8, byu + 5, 18, 12, WHITE, 2);
-                }
-            }
-            _ => {
-                for dy in 0..2 {
-                    d.line((bxu + 10) as i32, (byu + 5 + dy) as i32, (bxu + 24) as i32, (byu + 15 + dy) as i32, WHITE);
-                    d.line((bxu + 24) as i32, (byu + 5 + dy) as i32, (bxu + 10) as i32, (byu + 15 + dy) as i32, WHITE);
-                }
+        }
+        TitleBtn::Close => {
+            for dy in 0..2 {
+                d.line((bxu + 10) as i32, (byu + 5 + dy) as i32, (bxu + 24) as i32, (byu + 15 + dy) as i32, WHITE);
+                d.line((bxu + 24) as i32, (byu + 5 + dy) as i32, (bxu + 10) as i32, (byu + 15 + dy) as i32, WHITE);
             }
         }
     }
 }
 
+fn draw_title_buttons(d: &mut Display, win: &Window, hover: Option<TitleBtn>) {
+    for btn in [TitleBtn::Min, TitleBtn::Max, TitleBtn::Close] {
+        draw_one_title_button(d, win, btn, hover == Some(btn));
+    }
+}
+
+fn redraw_title_buttons_region(d: &mut Display, win: &Window, hover: Option<TitleBtn>, focused: bool) {
+    let bx = (win.x + win.w - 118).max(0) as usize;
+    let by = (win.y + 2).max(0) as usize;
+    d.blend_rect_glass(
+        bx,
+        by,
+        116,
+        (TITLE_H - 4) as usize,
+        if focused { GLASS_ACTIVE } else { GLASS_INACTIVE },
+        if focused { 200 } else { 165 },
+    );
+    draw_title_buttons(d, win, hover);
+}
+
+fn title_button_at(wm: &WindowManager, x: i32, y: i32) -> Option<(u32, TitleBtn)> {
+    for win in wm.windows.iter().rev() {
+        if win.minimized || !win.contains(x, y) {
+            continue;
+        }
+        // Only the topmost window under the cursor can be hovered.
+        if y < win.y || y >= win.y + TITLE_H {
+            return None;
+        }
+        let by = win.y + 5;
+        if y < by || y >= by + 20 {
+            return None;
+        }
+        for btn in [TitleBtn::Min, TitleBtn::Max, TitleBtn::Close] {
+            let bx = match btn {
+                TitleBtn::Min => win.x + win.w - 112,
+                TitleBtn::Max => win.x + win.w - 76,
+                TitleBtn::Close => win.x + win.w - 40,
+            };
+            if x >= bx && x < bx + 34 {
+                return Some((win.id, btn));
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn taskbar_hover_at(wm: &WindowManager, x: i32, y: i32, screen_h: i32) -> Option<TaskHover> {
+    let ty = taskbar_y(screen_h);
+    if y < ty {
+        return None;
+    }
+    if in_rect(x, y, (START_BTN.0, ty + START_BTN.1, START_BTN.2, START_BTN.3)) {
+        return Some(TaskHover::Start);
+    }
+    for i in 0..wm.windows.len() {
+        let bx = TASKBTN_X0 + (i as i32) * TASKBTN_STRIDE;
+        if in_rect(x, y, (bx, ty + 6, TASKBTN_W, 28)) {
+            return Some(TaskHover::Win(i));
+        }
+    }
+    None
+}
+
 fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let focused = wm.focused == Some(win.id);
-    // Soft shadow + frame.
-    d.blend_rect((win.x + 10).max(0) as usize, (win.y + 12).max(0) as usize, win.w as usize, win.h as usize, BLACK, 80);
-    d.fill_rect(win.x.max(0) as usize, win.y.max(0) as usize, win.w as usize, win.h as usize, (40, 44, 54));
-    d.outline_rect(
-        win.x.max(0) as usize,
-        win.y.max(0) as usize,
-        win.w as usize,
-        win.h as usize,
-        if focused { BORDER_ACTIVE } else { BORDER_INACTIVE },
-        2,
+    let (x, y, w, h) = (win.x, win.y, win.w, win.h);
+    // Soft rounded shadow + rounded frame.
+    d.blend_rounded_rect(
+        (x + 10).max(0) as usize,
+        (y + 12).max(0) as usize,
+        w as usize,
+        h as usize,
+        BLACK,
+        80,
+        10,
     );
-    // Glass title bar.
-    let (tx, ty, tw) = (win.x + 2, win.y + 2, win.w - 4);
-    d.blend_rect(tx.max(0) as usize, ty.max(0) as usize, tw as usize, (TITLE_H - 4) as usize, if focused { GLASS_ACTIVE } else { GLASS_INACTIVE }, if focused { 200 } else { 165 });
-    d.blend_rect(tx.max(0) as usize, ty.max(0) as usize, tw as usize, 2, WHITE, 70);
-    d.draw_text((win.x + 12) as usize, (win.y + 7) as usize, &win.title, if focused { WHITE } else { (175, 180, 195) }, 2);
-    draw_title_buttons(d, win);
-    // Client area.
+    d.fill_rounded_rect(
+        x.max(0) as usize,
+        y.max(0) as usize,
+        w as usize,
+        h as usize,
+        10,
+        if focused { BORDER_ACTIVE } else { BORDER_INACTIVE },
+    );
+    // Glass title bar (top corners rounded with the frame, blurred wallpaper behind).
+    let (tx, ty, tw) = (x + 2, y + 2, w - 4);
+    d.blend_rounded_rect_glass(
+        tx.max(0) as usize,
+        ty.max(0) as usize,
+        tw as usize,
+        (TITLE_H - 4) as usize,
+        if focused { GLASS_ACTIVE } else { GLASS_INACTIVE },
+        if focused { 200 } else { 165 },
+        8,
+        true,
+        false,
+    );
+    d.blend_rect((tx + 8).max(0) as usize, ty.max(0) as usize, (tw - 16).max(0) as usize, 2, WHITE, 70);
+    d.draw_text_bold((win.x + 12) as usize, (win.y + 7) as usize, &win.title, if focused { WHITE } else { (175, 180, 195) }, 2);
+    let hover = wm.hover_title.filter(|(id, _)| *id == win.id).map(|(_, b)| b);
+    draw_title_buttons(d, win, hover);
+    // Client area (rounded corners showing the frame colour beneath).
     let (cx, cy, cw, ch) = win.client_rect();
-    d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+    d.fill_rounded_rect(
+        cx.max(0) as usize,
+        cy.max(0) as usize,
+        cw.max(0) as usize,
+        ch.max(0) as usize,
+        8,
+        CLIENT_BG,
+    );
     match win.kind {
         WinKind::Text => draw_text_client(d, wm, win),
         WinKind::About => draw_about_content(d, wm, win),
@@ -685,6 +879,8 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
 }
 
 fn compose(d: &mut Display, wm: &mut WindowManager) {
+    wm.hover_title = None;
+    wm.hover_task = None;
     d.restore_wallpaper();
     draw_desktop_icons(d);
     let order: Vec<Window> = wm.windows.iter().filter(|w| !w.minimized).cloned().collect();
@@ -1045,13 +1241,53 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
             return (cx, cy);
         }
 
-        // Start-menu hover tracking (redraw menu only on change).
+        // Hover tracking: start menu items, title-bar buttons, taskbar
+        // buttons. Redraw only the affected elements.
         if wm.start_open {
             let hov = menu_item_at(cx_i, cy_i, d.dimensions().1 as i32);
             if hov != wm.hover {
                 wm.hover = hov;
                 compose(d, wm);
                 return (cx, cy);
+            }
+        } else {
+            let new_title = title_button_at(wm, cx_i, cy_i);
+            let new_task = taskbar_hover_at(wm, cx_i, cy_i, d.dimensions().1 as i32);
+            if new_title != wm.hover_title || new_task != wm.hover_task {
+                let old_title = wm.hover_title;
+                let old_task = wm.hover_task;
+                wm.hover_title = new_title;
+                wm.hover_task = new_task;
+                let was = d.hide_cursor();
+                // Title buttons of affected windows.
+                let mut ids: Vec<u32> = Vec::new();
+                if let Some((id, _)) = old_title {
+                    ids.push(id);
+                }
+                if let Some((id, _)) = new_title {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                for wid in ids {
+                    if let Some(win) = wm.windows.iter().find(|w| w.id == wid).cloned() {
+                        let hov = wm.hover_title.filter(|(i2, _)| *i2 == wid).map(|(_, b)| b);
+                        redraw_title_buttons_region(d, &win, hov, wm.focused == Some(wid));
+                    }
+                }
+                // Taskbar buttons.
+                if old_task == Some(TaskHover::Start) || new_task == Some(TaskHover::Start) {
+                    draw_start_button(d, wm);
+                }
+                if let Some(TaskHover::Win(i)) = old_task {
+                    draw_taskbar_button(d, wm, i);
+                }
+                if let Some(TaskHover::Win(i)) = new_task {
+                    if Some(TaskHover::Win(i)) != old_task {
+                        draw_taskbar_button(d, wm, i);
+                    }
+                }
+                d.show_cursor(was);
             }
         }
         d.present();

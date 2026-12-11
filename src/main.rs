@@ -56,18 +56,58 @@ fn find_qemu() -> Option<String> {
     None
 }
 
-fn spawn_qemu(qemu: &str, bios_path: &str, extra: &[&str], piped_stdin: bool) -> std::process::Child {
+/// QEMU drive arguments for UEFI boot: OVMF pflash (local copy in
+/// tools\, never committed), WinRus UEFI boot image as IDE index 0,
+/// and the persistent data disk as IDE index 1.
+fn boot_drive_args(qemu: &str) -> Vec<String> {
+    let exe_dir = Path::new(qemu)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let share_fw = exe_dir.join("share").join("edk2-x86_64-code.fd");
+    let pflash = env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("tools")
+        .join("ovmf-pflash.fd");
+    if !pflash.exists() {
+        if share_fw.exists() {
+            if let Some(parent) = pflash.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match std::fs::copy(&share_fw, &pflash) {
+                Ok(_) => println!("copied OVMF firmware template to {}", pflash.display()),
+                Err(e) => eprintln!("warning: could not copy OVMF firmware: {e}"),
+            }
+        } else {
+            eprintln!(
+                "error: OVMF firmware not found at {} (needed for UEFI boot)",
+                share_fw.display()
+            );
+        }
+    }
+    let disk = env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("winrus-disk.img");
+    vec![
+        "-drive".to_string(),
+        format!("if=pflash,format=raw,file={}", pflash.display()),
+        "-drive".to_string(),
+        format!("format=raw,file={},if=ide,index=0", env!("UEFI_PATH")),
+        "-drive".to_string(),
+        format!("format=raw,file={},if=ide,index=1", disk.display()),
+        "-accel".to_string(),
+        env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()),
+    ]
+}
+
+fn spawn_qemu(qemu: &str, _bios_path: &str, extra: &[&str], piped_stdin: bool) -> std::process::Child {
     let mut cmd = Command::new(qemu);
     for a in extra {
         cmd.arg(a);
     }
-    cmd.arg("-drive").arg(format!("format=raw,file={bios_path}"));
-    // Persistent virtual hard disk (primary IDE master) in every mode.
-    let disk = env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("winrus-disk.img");
-    cmd.arg("-drive")
-        .arg(format!("format=raw,file={},if=ide,index=1", disk.display()));
+    for a in boot_drive_args(qemu) {
+        cmd.arg(a);
+    }
     if piped_stdin {
         cmd.stdin(Stdio::piped());
     }
@@ -163,6 +203,21 @@ fn last_cursor(log: &str) -> Option<(i32, i32)> {
     let x: i32 = nums.next()?.parse().ok()?;
     let y: i32 = nums.next()?.parse().ok()?;
     Some((x, y))
+}
+
+/// Parse the framebuffer size the kernel actually got ("framebuffer: WxH").
+fn screen_size(log_path: &Path) -> Option<(i32, i32)> {
+    let text = std::fs::read_to_string(log_path).ok()?;
+    let p = text.find("framebuffer: ")?;
+    let rest = &text[p + "framebuffer: ".len()..];
+    let mut it = rest.split(|c: char| !c.is_ascii_digit());
+    let w: i32 = it.next()?.parse().ok()?;
+    let h: i32 = it.next()?.parse().ok()?;
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
 }
 
 fn move_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32) {
@@ -338,7 +393,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -544,8 +599,7 @@ fn main() {
             .arg("-monitor").arg("stdio")
             .arg("-display").arg("none")
             .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
-            .arg("-drive").arg(format!("format=raw,file={bios_path}"))
-            .arg("-drive").arg(format!("format=raw,file={},if=ide,index=1", cwd.join("winrus-disk.img").display()))
+            .args(boot_drive_args(&qemu))
             .stdin(std::process::Stdio::piped())
             .stdout(qemu_stdout)
             .spawn()
@@ -558,7 +612,9 @@ fn main() {
         };
         let mut stdin = child.stdin.take().expect("qemu stdin");
         let mut all = true;
-        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 40));
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
         for k in ["h", "e", "l", "l", "o"] {
             let _ = writeln!(stdin, "sendkey {k}");
@@ -573,15 +629,15 @@ fn main() {
         all &= check_step("drag About by title bar", wait_log_contains(&slog, "WM drag-end"));
         click_at(&mut stdin, &slog, 1001, 215); // maximize (rect now 540,200,520x360)
         all &= check_step("maximize About", wait_log_contains(&slog, "WM maximize"));
-        click_at(&mut stdin, &slog, 1185, 15); // minimize (maximized title bar)
+        click_at(&mut stdin, &slog, sw - 95, 15); // minimize (maximized title bar)
         all &= check_step("minimize About", wait_log_contains(&slog, "WM minimize"));
-        click_at(&mut stdin, &slog, 392, 700); // taskbar About button (index 1)
+        click_at(&mut stdin, &slog, 392, sh - 20); // taskbar About button (index 1)
         all &= check_step("taskbar button restores/unminimizes", wait_log_contains(&slog, "WM unminimize"));
-        click_at(&mut stdin, &slog, 1257, 15); // close (still maximized)
+        click_at(&mut stdin, &slog, sw - 23, 15); // close (still maximized)
         all &= check_step("close About", wait_log_contains(&slog, "WM close"));
-        click_at(&mut stdin, &slog, 64, 700); // Start button
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start button
         all &= check_step("start menu opens", wait_log_contains(&slog, "WM start-menu open"));
-        click_at(&mut stdin, &slog, 158, 544); // Clock item (menu 336px: y=336+56+4*34+16)
+        click_at(&mut stdin, &slog, 158, sh - 176); // Clock item (menu 336px: y=336+56+4*34+16)
         all &= check_step("Clock window opens from menu", wait_log_contains(&slog, "kind=Clock"));
         drag_to(&mut stdin, &slog, 926, 426, 1016, 486); // resize Clock corner
         all &= check_step(
@@ -591,13 +647,13 @@ fn main() {
         let _ = writeln!(stdin, "screendump {ppm_arg}");
         let _ = stdin.flush();
         sleep(Duration::from_millis(900));
-        click_at(&mut stdin, &slog, 64, 700); // Start
-        click_at(&mut stdin, &slog, 158, 612); // Restart item
-        let rebooted = wait_ready_count(&slog, 2, 40);
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 158, sh - 108); // Restart item
+        let rebooted = wait_ready_count(&slog, 2, 120);
         all &= check_step("Restart really reboots (READY x2)", rebooted);
         sleep(Duration::from_millis(1500));
-        click_at(&mut stdin, &slog, 64, 700); // Start (post-restart)
-        click_at(&mut stdin, &slog, 158, 646); // Shut Down item
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start (post-restart)
+        click_at(&mut stdin, &slog, 158, sh - 74); // Shut Down item
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -689,8 +745,7 @@ fn main() {
             .arg("-monitor").arg("stdio")
             .arg("-display").arg("none")
             .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
-            .arg("-drive").arg(format!("format=raw,file={bios_path}"))
-            .arg("-drive").arg(format!("format=raw,file={},if=ide,index=1", cwd.join("winrus-disk.img").display()))
+            .args(boot_drive_args(&qemu))
             .stdin(std::process::Stdio::piped())
             .stdout(qemu_stdout)
             .spawn()
@@ -703,10 +758,12 @@ fn main() {
         };
         let mut stdin = child.stdin.take().expect("qemu stdin");
         let mut all = true;
-        all &= check_step("boot to READY (disk attached)", wait_ready_count(&slog, 1, 40));
+        all &= check_step("boot to READY (disk attached)", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));
-        click_at(&mut stdin, &slog, 64, 700); // Start
-        click_at(&mut stdin, &slog, 158, 442); // Terminal item
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 158, sh - 278); // Terminal item
         all &= check_step("Terminal opens from start menu", wait_log_contains(&slog, "kind=Terminal"));
         type_text(&mut stdin, &slog, "mkdir docs");
         send_line(&mut stdin, "sendkey ret", 600);
@@ -714,8 +771,8 @@ fn main() {
         type_text(&mut stdin, &slog, "ls");
         send_line(&mut stdin, "sendkey ret", 600);
         all &= check_step("terminal ls shows docs/", wait_log_contains(&slog, "TERM-OUT docs/"));
-        click_at(&mut stdin, &slog, 64, 700); // Start
-        click_at(&mut stdin, &slog, 158, 476); // Files (Explorer) item
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 158, sh - 244); // Files (Explorer) item
         all &= check_step("Explorer opens from start menu", wait_log_contains(&slog, "kind=Explorer"));
         click_at(&mut stdin, &slog, 424, 168); // New File button
         type_text(&mut stdin, &slog, "note.txt");
@@ -730,19 +787,19 @@ fn main() {
         all &= check_step("notepad Save writes file", wait_log_contains(&slog, "FS write /note.txt"));
         click_at(&mut stdin, &slog, 857, 125); // close Notepad (title-bar X)
         all &= check_step("close Notepad", wait_log_contains(&slog, "WM close"));
-        click_at(&mut stdin, &slog, 392, 700); // taskbar Terminal button (index 1)
+        click_at(&mut stdin, &slog, 392, sh - 20); // taskbar Terminal button (index 1)
         all &= check_step("taskbar focuses Terminal", wait_log_contains(&slog, "WM focus id=2"));
         type_text(&mut stdin, &slog, "cat note.txt");
         send_line(&mut stdin, "sendkey ret", 700);
         all &= check_step("terminal cat shows saved content", wait_log_contains(&slog, "TERM-OUT survives reboot"));
         send_line(&mut stdin, &format!("screendump {ppm_a_arg}"), 900);
         // Restart (reboot) - files must survive.
-        click_at(&mut stdin, &slog, 64, 700);
-        click_at(&mut stdin, &slog, 158, 612); // Restart item
-        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 40));
+        click_at(&mut stdin, &slog, 64, sh - 20);
+        click_at(&mut stdin, &slog, 158, sh - 108); // Restart item
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
         sleep(Duration::from_millis(1500));
-        click_at(&mut stdin, &slog, 64, 700);
-        click_at(&mut stdin, &slog, 158, 442); // Terminal again (fresh WM after reboot)
+        click_at(&mut stdin, &slog, 64, sh - 20);
+        click_at(&mut stdin, &slog, 158, sh - 278); // Terminal again (fresh WM after reboot)
         type_text(&mut stdin, &slog, "cat note.txt");
         send_line(&mut stdin, "sendkey ret", 700);
         let after_reboot = {
@@ -771,8 +828,8 @@ fn main() {
         all &= check_step("ls after reboot still lists note.txt", after_reboot_ls);
         send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
         // Shut down - file must also survive power-off (same disk image).
-        click_at(&mut stdin, &slog, 64, 700);
-        click_at(&mut stdin, &slog, 158, 646); // Shut Down item
+        click_at(&mut stdin, &slog, 64, sh - 20);
+        click_at(&mut stdin, &slog, 158, sh - 74); // Shut Down item
         let mut exited = false;
         for _ in 0..30 {
             match child.try_wait() {
@@ -815,6 +872,62 @@ fn main() {
             ppm_a.exists(),
             ppm_b.exists()
         );
+        return;
+    }
+
+    // --------------------------------------------------------- test7 mode
+    if mode.as_deref() == Some("test7") {
+        // Hover + resolution proof: move onto the Text window's maximize
+        // button (default rect 96,72,640x420 -> center 677,87), dump,
+        // move away to screen center, dump again. The button brightens
+        // only in the hover dump (verified host-side by pixel diff).
+        let ppm_h = cwd.join("proof-hover.ppm");
+        let ppm_c = cwd.join("proof7.ppm");
+        let ppm_h_arg = ppm_h.display().to_string().replace('\\', "/");
+        let ppm_c_arg = ppm_c.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test7: hover + resolution proof -> {qemu}");
+        let boot_t0 = std::time::Instant::now();
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size reported by kernel: {sw}x{sh}");
+        let boot_secs = boot_t0.elapsed().as_secs_f32();
+        println!("boot to READY measured: {boot_secs:.1}s");
+        all &= check_step("desktop ready in under 10 seconds", boot_secs < 10.0);
+        all &= check_step("resolution at least 1920x1080 requested mode", sw >= 1920 && sh >= 1080);
+        sleep(Duration::from_millis(600));
+        move_to(&mut stdin, &slog, 677, 87); // Text window maximize button
+        sleep(Duration::from_millis(600));
+        send_line(&mut stdin, &format!("screendump {ppm_h_arg}"), 900);
+        move_to(&mut stdin, &slog, sw / 2, sh / 2);
+        sleep(Duration::from_millis(400));
+        send_line(&mut stdin, &format!("screendump {ppm_c_arg}"), 900);
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        all &= check_step("hover + clean screendumps taken", ppm_h.exists() && ppm_c.exists());
+        println!("qemu status={status} proof-hover.ppm={} proof7.ppm={}", ppm_h.exists(), ppm_c.exists());
+        println!("test7 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

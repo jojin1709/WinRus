@@ -7,5 +7,5 @@ description = "WinRus kernel (Milestone 1: boot and print WinRus)."
 [dependencies]
 bootloader_api = "0.11.17"
 x86_64 = "0.15"
-font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+fontdue = { version = "0.9", default-features = false, features = ["hashbrown"] }
 linked_list_allocator = "0.10"

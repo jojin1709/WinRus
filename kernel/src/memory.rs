@@ -4,7 +4,7 @@
 //! - Frames come only from regions the bootloader marks `Usable`.
 //! - Freed frames go on a LIFO free list, so free+alloc reuses the same
 //!   frame first (verified by the boot self-tests).
-//! - The heap is 8 MiB of identity-independent virtual pages at
+//! - The heap is 64 MiB of identity-independent virtual pages at
 //!   0xFFFF_9000_0000_0000, mapped through the bootloader's page tables
 //!   using the physical-memory offset mapping (bootloader config
 //!   `mappings.physical_memory = FixedAddress(0xFFFF_8000_0000_0000)`).
@@ -22,7 +22,7 @@ use x86_64::{PhysAddr, VirtAddr};
 use crate::serial_println;
 
 pub const HEAP_START: u64 = 0xFFFF_9000_0000_0000;
-pub const HEAP_PAGES: usize = 2048; // 8 MiB (framebuffer back buffer lives here)
+pub const HEAP_PAGES: usize = 16384; // 64 MiB (framebuffer back + wallpaper buffers live here)
 
 const MAX_RANGES: usize = 64;
 const MAX_FREE: usize = 1024;

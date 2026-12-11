@@ -12,14 +12,20 @@ this file records them for attribution. Version numbers refer to
 | `bootloader` | 0.11.17 | MIT OR Apache-2.0 | Host-side bootable disk-image creation (build only) |
 | `bootloader_api` | 0.11.17 | MIT OR Apache-2.0 | Kernel entry point, `BootInfo`, bootloader config |
 | `x86_64` | 0.15.5 | MIT/Apache-2.0 | IDT/GDT/TSS, paging types, port I/O, segment registers |
-| `font8x8` | 0.3.1 | MIT | 8x8 bitmap font for all on-screen text |
+| `fontdue` | 0.9.5 | MIT OR Apache-2.0 OR Zlib | TrueType rasterizer for smooth UI and console text (scalar path, `hashbrown` feature) |
 | `linked_list_allocator` | 0.10.6 | Apache-2.0/MIT | Kernel heap (`LockedHeap` global allocator) |
 
-Notes on individual crates:
+Notes on individual crates and fonts:
 
-- `font8x8`: the glyph data originates from the public-domain font8x8
-  font by Daniel Hepper, distributed through the `font8x8` crate under
-  the MIT license.
+- Fonts (in `kernel/assets/fonts/`, embedded in the kernel image):
+  Noto Sans Regular (SIL Open Font License 1.1, see `NOTO-OFL.txt`)
+  for UI text, and JetBrains Mono Regular (SIL Open Font License 1.1,
+  see `JETBRAINS-OFL.txt`) for console grids. Both are rasterized at
+  runtime by `fontdue`.
+- `fontdue` transitive dependencies: `ttf-parser` (MIT OR Apache-2.0),
+  `hashbrown` (MIT OR Apache-2.0), `foldhash` (Zlib), `core_maths`
+  (MIT), `libm` (MIT), `allocator-api2` (MIT OR Apache-2.0) and
+  `equivalent` (Apache-2.0 OR MIT).
 - `bootloader` / `bootloader_api`: from the rust-osdev bootloader
   project. The bootloader binaries it builds at image-creation time are
   part of that project and remain under its MIT OR Apache-2.0 license.

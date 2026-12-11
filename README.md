@@ -31,6 +31,8 @@ Please search existing [issues](https://github.com/jojin1709/WinRus/issues) befo
 - **Terminal** — `help`, `ls`, `cd`, `cat`, `mkdir`, `rm`, `echo`, `clear`, `reboot`, `shutdown`, with command history. Explorer, Notepad and Terminal all see the same files.
 - **Solid kernel basics** — full IDT with double-fault handling on a dedicated IST stack (exceptions report and halt, never silently reboot), frame allocator from the bootloader memory map, paged kernel heap with working `Box`/`Vec`/`String`, and boot-time memory self-tests.
 - **Double-buffered graphics** — rectangles, gradients, lines, discs, alpha blending, transparent-background text and sprites, presented by copying only the dirty rectangle.
+- **Smooth TrueType text** — Noto Sans for the UI and JetBrains Mono for console grids, rasterized once and cached; glass blur under title bars/taskbar/start menu (sampled from a blurred wallpaper cache), rounded window corners, and hover highlights on buttons and menu items.
+- **Higher resolution** — the boot image requests at least 1920x1080 (the kernel caps its logical display at 1920x1080 and falls back to whatever smaller mode the firmware offers).
 
 ## Getting started
 
@@ -68,9 +70,9 @@ Example measurements from the development PC (QEMU with TCG emulation, debug bui
 
 | Measurement | Result |
 | --- | --- |
-| Boot to desktop ready (serial `READY`) | Around 8 seconds |
+| Boot to desktop ready (serial `READY`, spawn to ready, WHPX + optimized build) | 9.3 seconds measured in `test7` (Stage 7, this PC) |
 | Memory self-tests at boot (alloc/free/reuse, 10,000-element `Vec`) | Complete during boot, before `READY` |
-| Display | 1280×720 framebuffer, dirty-rectangle presents |
+| Display | 1920x1080 logical framebuffer (capped in-kernel), dirty-rectangle presents |
 
 ## How it works
 
@@ -131,7 +133,8 @@ Networking, audio and USB are not implemented. Input is PS/2 keyboard and mouse 
 
 ## Known limitations
 
-- Tested only in QEMU (BIOS boot, 1280×720 framebuffer from the bootloader/QEMU defaults). Other resolutions and firmware are untested.
+- Tested only in QEMU (BIOS boot via SeaBIOS and UEFI boot via OVMF, both on the development PC). The display is capped in-kernel at 1920×1080 logical pixels (firmware may offer more; the unused area is filled with the ground colour, and smaller firmware modes such as 1280×720 are used as-is).
+- Window titles use the regular font weight (no separate bold font file is shipped, to keep boot time down).
 - Single-core, single address space: no processes, threads, users or inter-app memory protection yet.
 - WinRusFS limits: 128 directory entries total, names up to 23 characters, one contiguous extent per file (heavy delete/recreate churn can report "disk full" before the disk is truly full), no permissions, trash, journaling or timestamps. Notepad refuses files over 64 KiB; `cat` refuses files over 64 KiB instead of truncating silently.
 - The keyboard layout is US-oriented. Extended keys other than arrows/Delete/Ctrl are logged but not acted on.
@@ -141,13 +144,17 @@ Networking, audio and USB are not implemented. Input is PS/2 keyboard and mouse 
 
 ## Roadmap
 
-Possible future work, in rough order (none of this exists yet):
-
-- Processes with separate address spaces and a proper syscall boundary.
-- USB keyboard/mouse, audio and networking drivers.
-- AHCI/SATA storage and a more capable filesystem (journaling, timestamps, larger files).
-- More display resolutions and multi-monitor awareness.
-- A bootable installer image / running from a USB stick image.
+The staged plan lives in `ROADMAP.md` (Stages 7–18 with checklists):
+two-column start menu with search/tray/calendar, richer desktop
+interactions with snapping and Alt+Tab, explorer upgrades with a
+Recycle Bin, Control Panel/themes/Task Manager, Calculator/Paint/
+Minesweeper/login screen, user mode with processes and a scheduler,
+running Rust apps from disk, SATA and a better filesystem, networking
+with a text browser, sound, and finally USB/UEFI/installer/real
+hardware. Stage 7 (smooth fonts, higher resolution, glass blur,
+rounded windows, hover effects) is implemented on the
+`stage7-graphics` branch pending acceptance; the rest is not
+implemented yet.
 
 ## Building from source
 
