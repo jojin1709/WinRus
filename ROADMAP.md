@@ -89,16 +89,27 @@ yet merged.)
 
 ## Stage 9 — Desktop interactions: right-click, double-click, drag icons, snapping, Alt+Tab
 
-- [ ] Desktop right-click menu with only working entries (open Files,
+Status: implemented and tested on branch `stage9-desktop`
+(pending acceptance before merge; direct branch push, no PR).
+Proof: `cargo run -- test9` ALL PASS (ctx menu, icon
+select/double-click/drag, left-edge snap rect 640x680@0,0 on
+1280x720, Alt+Tab select+activate), plus test2/test5/test6/test7/
+test8 regressions. Also fixed a pre-existing kernel bug found by
+test9 debugging: mouse `released` was computed as
+`prev & buttons` instead of `prev & !buttons`, which ended drags
+on the first held-move packet.
+
+- [x] Desktop right-click menu with only working entries (open Files,
       open Terminal, change wallpaper colour theme, About).
-- [ ] Double-click desktop icons to open; single-click selects.
-- [ ] Drag desktop icons to rearrange (positions persist for the
-      session; persistence to disk only if implemented honestly).
-- [ ] Window snapping: drag to left/right edge halves, top edge or
+- [x] Double-click desktop icons to open; single-click selects.
+- [x] Drag desktop icons to rearrange (session positions only;
+      not persisted to disk).
+- [x] Window snapping: drag to left/right edge halves, top edge or
       corner maximizes; unsnap restores the previous rect.
-- [ ] Alt+Tab switcher: hold Alt, Tab cycles windows, release selects;
-      also a clickable taskbar-thumbnail style strip if practical.
-- [ ] Regression + interaction proof (screendumps of snap/menu).
+- [x] Alt+Tab switcher: hold Alt, Tab cycles windows, release selects
+      (centered switcher strip drawn while Alt is held; no clickable
+      thumbnail strip — taskbar buttons serve that role).
+- [x] Regression + interaction proof (screendumps of snap/menu).
 
 ## Stage 10 — Explorer upgrades and Recycle Bin
 

@@ -10,6 +10,7 @@ use crate::{serial_println, wm};
 static mut SHIFT: bool = false;
 static mut CAPS: bool = false;
 static mut CTRL: bool = false;
+static mut ALT: bool = false;
 static mut EXTENDED: bool = false;
 static mut BREAK_NEXT: bool = false;
 
@@ -86,6 +87,14 @@ pub fn on_scancode(code: u8) {
             unsafe { *core::ptr::addr_of_mut!(CTRL) = !is_break };
             return;
         }
+        if code == 0x11 {
+            // Extended (right) Alt make/break.
+            unsafe { *core::ptr::addr_of_mut!(ALT) = !is_break };
+            if is_break {
+                wm::on_alt_release();
+            }
+            return;
+        }
         if !is_break {
             match code {
                 0x75 => { serial_println!("KEY ARROW UP"); wm::on_arrow(crate::wm::Arrow::Up); }
@@ -105,6 +114,10 @@ pub fn on_scancode(code: u8) {
         if code == 0x14 {
             unsafe { *core::ptr::addr_of_mut!(CTRL) = false };
         }
+        if code == 0x11 {
+            unsafe { *core::ptr::addr_of_mut!(ALT) = false };
+            wm::on_alt_release();
+        }
         return;
     }
     if code == 0x12 || code == 0x59 {
@@ -113,6 +126,10 @@ pub fn on_scancode(code: u8) {
     }
     if code == 0x14 {
         unsafe { *core::ptr::addr_of_mut!(CTRL) = true };
+        return;
+    }
+    if code == 0x11 {
+        unsafe { *core::ptr::addr_of_mut!(ALT) = true };
         return;
     }
     if code == 0x58 {
@@ -136,6 +153,15 @@ pub fn on_scancode(code: u8) {
     if code == 0x78 {
         serial_println!("KEY F11 -> triggering deliberate STACK OVERFLOW test");
         crate::interrupts::trigger_stack_overflow_test();
+    }
+    // Alt held: Tab (set-2 0x0D) cycles the Alt+Tab switcher; other
+    // keys are swallowed so nothing types into windows mid-chord.
+    let alt = unsafe { *core::ptr::addr_of!(ALT) };
+    if alt {
+        if code == 0x0D {
+            wm::on_alt_tab();
+        }
+        return;
     }
     let shift = unsafe { *core::ptr::addr_of!(SHIFT) };
     let caps = unsafe { *core::ptr::addr_of!(CAPS) };

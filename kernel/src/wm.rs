@@ -62,6 +62,58 @@ const SHOW_DESKTOP_W: i32 = 16;
 const ICON_TEXT: (i32, i32, i32, i32) = (24, 24, 64, 100);
 const ICON_ABOUT: (i32, i32, i32, i32) = (24, 132, 64, 100);
 const ICON_FILES: (i32, i32, i32, i32) = (24, 240, 64, 100);
+/// Desktop icons in order: (kind, label). Positions live in the WM
+/// (`icon_pos`) so icons can be dragged within the session.
+const DESKTOP_ICONS: [(WinKind, &str); 3] = [
+    (WinKind::Text, "Text"),
+    (WinKind::About, "About"),
+    (WinKind::Explorer, "Files"),
+];
+const ICON_W: i32 = 64;
+const ICON_H: i32 = 100;
+
+/// Wallpaper colour themes (Stage 9): full-screen translucent tint
+/// over the embedded artwork. Session-only (persisting them is a
+/// Stage 11 feature).
+const WALLPAPER_THEMES: [(&str, Option<(Color, u8)>); 4] = [
+    ("Original", None),
+    ("Dusk", Some(((88, 44, 150), 64))),
+    ("Emerald", Some(((20, 110, 80), 58))),
+    ("Sunset", Some(((170, 74, 30), 54))),
+];
+
+/// Right-click context menu geometry.
+const CTX_W: i32 = 288;
+const CTX_ROW_H: i32 = 34;
+const CTX_PAD: i32 = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CtxAction {
+    OpenFiles,
+    OpenTerminal,
+    CycleTheme,
+    About,
+}
+
+const CTX_ITEMS: [CtxAction; 4] = [
+    CtxAction::OpenFiles,
+    CtxAction::OpenTerminal,
+    CtxAction::CycleTheme,
+    CtxAction::About,
+];
+
+fn ctx_height() -> i32 {
+    CTX_PAD * 2 + (CTX_ITEMS.len() as i32) * CTX_ROW_H
+}
+
+fn ctx_item_rect(at: (i32, i32), i: usize) -> (i32, i32, i32, i32) {
+    (at.0 + 4, at.1 + CTX_PAD + (i as i32) * CTX_ROW_H, CTX_W - 8, CTX_ROW_H - 4)
+}
+
+fn icon_rect(wm: &WindowManager, idx: usize) -> (i32, i32, i32, i32) {
+    let (x, y) = wm.icon_pos[idx];
+    (x, y, ICON_W, ICON_H)
+}
 
 fn menu_y(screen_h: i32) -> i32 {
     screen_h - TASKBAR_H - MENU_H - 8
@@ -217,11 +269,26 @@ impl Window {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SnapKind {
+    Left,
+    Right,
+    Max,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
     None,
-    Move { id: u32, off_x: i32, off_y: i32 },
+    Move {
+        id: u32,
+        off_x: i32,
+        off_y: i32,
+        /// Rect to restore when dragging away from a snapped edge
+        /// (the window's pre-snap rect; None while freely floating).
+        pre_snap: Option<(i32, i32, i32, i32)>,
+    },
     Resize { id: u32, east: bool, south: bool, start_rect: (i32, i32, i32, i32), start_cx: i32, start_cy: i32 },
+    Icon { idx: usize, off_x: i32, off_y: i32, start_cx: i32, start_cy: i32, moved: bool },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -294,6 +361,15 @@ pub struct WindowManager {
     term_history: Vec<String>,
     term_hist_idx: Option<usize>,
     term_started: bool,
+    // Stage 9: desktop icons, context menu, wallpaper themes, Alt+Tab.
+    icon_pos: [(i32, i32); 3],
+    icon_selected: Option<usize>,
+    icon_last_click: Option<(usize, u32)>,
+    packet_count: u32,
+    ctx_menu: Option<(i32, i32)>,
+    ctx_hover: Option<usize>,
+    wallpaper_theme: u8,
+    alt_tab_sel: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -365,6 +441,14 @@ impl WindowManager {
             term_history: Vec::new(),
             term_hist_idx: None,
             term_started: false,
+            icon_pos: [(ICON_TEXT.0, ICON_TEXT.1), (ICON_ABOUT.0, ICON_ABOUT.1), (ICON_FILES.0, ICON_FILES.1)],
+            icon_selected: None,
+            icon_last_click: None,
+            packet_count: 0,
+            ctx_menu: None,
+            ctx_hover: None,
+            wallpaper_theme: 0,
+            alt_tab_sel: None,
         };
         let text = Window::new(wm.next_id, WinKind::Text);
         wm.next_id += 1;
@@ -506,9 +590,13 @@ fn draw_logo(d: &mut Display, x: i32, y: i32, size: i32) {
     d.disc(cx, cy, (size / 5).max(1), PAPER);
 }
 
-fn draw_desktop_icons(d: &mut Display) {
-    for (icon, label) in [(ICON_TEXT, "Text"), (ICON_ABOUT, "About"), (ICON_FILES, "Files")] {
-        let (x, y, _, _) = icon;
+fn draw_desktop_icons(d: &mut Display, wm: &WindowManager) {
+    for idx in 0..DESKTOP_ICONS.len() {
+        let label = DESKTOP_ICONS[idx].1;
+        let (x, y, _, _) = icon_rect(wm, idx);
+        if wm.icon_selected == Some(idx) {
+            d.outline_rect((x + 1).max(0) as usize, y.max(0) as usize, 62, 74, ACCENT, 2);
+        }
         // Glass tile over the (blurred) wallpaper.
         d.blend_rect_glass((x + 4) as usize, y as usize, 56, 56, (24, 30, 46), 190);
         d.outline_rect(x as usize + 4, y as usize, 56, 56, (188, 198, 220), 1);
@@ -790,6 +878,173 @@ fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
     let fn2 = rtc::format_date(&mut fbuf, &dt);
     let fstr = core::str::from_utf8(&fbuf[..fn2]).unwrap_or("");
     d.draw_text(x + 14, y + ch as usize - 26, fstr, DIM, 1);
+}
+
+// ---------------------------------------------- wallpaper themes (Stage 9)
+
+fn apply_wallpaper_theme(d: &mut Display, wm: &WindowManager) {
+    d.draw_wallpaper_scene();
+    if let Some((color, alpha)) = WALLPAPER_THEMES[wm.wallpaper_theme as usize].1 {
+        let (sw, sh) = d.dimensions();
+        d.blend_rect(0, 0, sw, sh, color, alpha);
+    }
+    d.cache_wallpaper();
+    d.compute_blurred_wallpaper();
+}
+
+fn cycle_wallpaper_theme(d: &mut Display, wm: &mut WindowManager) {
+    wm.wallpaper_theme = (wm.wallpaper_theme + 1) % WALLPAPER_THEMES.len() as u8;
+    let name = WALLPAPER_THEMES[wm.wallpaper_theme as usize].0;
+    serial_println!("WM wallpaper theme {name}");
+    apply_wallpaper_theme(d, wm);
+}
+
+// ------------------------------------------------- context menu (Stage 9)
+
+fn ctx_item_label(wm: &WindowManager, action: CtxAction) -> String {
+    match action {
+        CtxAction::OpenFiles => String::from("Open Files"),
+        CtxAction::OpenTerminal => String::from("Open Terminal"),
+        CtxAction::CycleTheme => {
+            let name = WALLPAPER_THEMES[wm.wallpaper_theme as usize].0;
+            let mut s = String::from("Wallpaper theme: ");
+            s.push_str(name);
+            s
+        }
+        CtxAction::About => String::from("About WinRus"),
+    }
+}
+
+fn ctx_item_at(wm: &WindowManager, x: i32, y: i32) -> Option<usize> {
+    let at = wm.ctx_menu?;
+    for i in 0..CTX_ITEMS.len() {
+        if in_rect(x, y, ctx_item_rect(at, i)) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn draw_ctx_menu(d: &mut Display, wm: &WindowManager) {
+    let Some((cx, cy)) = wm.ctx_menu else { return };
+    let (x, y) = (cx.max(0) as usize, cy.max(0) as usize);
+    let h = ctx_height() as usize;
+    d.blend_rect(x + 8, y + 10, CTX_W as usize, h, BLACK, 90);
+    d.blend_rect_glass(x, y, CTX_W as usize, h, (20, 26, 40), 225);
+    d.outline_rect(x, y, CTX_W as usize, h, (90, 140, 220), 1);
+    for (i, &action) in CTX_ITEMS.iter().enumerate() {
+        let (ix, iy, iw, ih) = ctx_item_rect((cx, cy), i);
+        if wm.ctx_hover == Some(i) {
+            d.blend_rect(ix as usize, iy as usize, iw as usize, ih as usize, WHITE, 55);
+        }
+        let label = ctx_item_label(wm, action);
+        d.draw_text((ix + 14) as usize, (iy + 8) as usize, &label, PAPER, 2);
+    }
+}
+
+fn do_ctx_action(d: &mut Display, wm: &mut WindowManager, action: CtxAction) {
+    match action {
+        CtxAction::OpenFiles => {
+            open_or_focus(wm, WinKind::Explorer);
+        }
+        CtxAction::OpenTerminal => {
+            open_or_focus(wm, WinKind::Terminal);
+            ensure_term_started(wm);
+        }
+        CtxAction::CycleTheme => cycle_wallpaper_theme(d, wm),
+        CtxAction::About => {
+            open_or_focus(wm, WinKind::About);
+        }
+    }
+}
+
+fn handle_right_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    if y >= taskbar_y(sh) && wm.ctx_menu.is_none() {
+        return; // taskbar right-clicks do nothing (no dead entries shown)
+    }
+    let mx = x.clamp(2, (sw - CTX_W - 4).max(2));
+    let my = y.clamp(2, (sh - TASKBAR_H - ctx_height() - 4).max(2));
+    // Opening the desktop menu dismisses the other popups.
+    set_start_open(wm, false);
+    wm.calendar_open = false;
+    wm.ctx_menu = Some((mx, my));
+    wm.ctx_hover = None;
+    serial_println!("WM ctx-menu open @{mx},{my}");
+    compose(d, wm);
+}
+
+// --------------------------------------------------- Alt+Tab switcher
+
+fn draw_alt_tab_switcher(d: &mut Display, wm: &WindowManager) {
+    let Some(sel) = wm.alt_tab_sel else { return };
+    let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    let n = wm.windows.len();
+    if n == 0 {
+        return;
+    }
+    let bw = 320i32;
+    let bh = 52 + (n as i32) * 36 + 12;
+    let bx = ((sw - bw) / 2).max(0);
+    let by = ((sh - TASKBAR_H - bh) / 2).max(20);
+    d.blend_rect((bx + 8) as usize, (by + 10) as usize, bw as usize, bh as usize, BLACK, 100);
+    d.blend_rect_glass(bx as usize, by as usize, bw as usize, bh as usize, (20, 26, 40), 230);
+    d.outline_rect(bx as usize, by as usize, bw as usize, bh as usize, (90, 140, 220), 1);
+    d.draw_text((bx + 16) as usize, (by + 14) as usize, "Alt+Tab - release Alt to switch", DIM, 1);
+    for (i, win) in wm.windows.iter().enumerate() {
+        let ry = by + 44 + (i as i32) * 36;
+        if i == sel {
+            d.blend_rect((bx + 8) as usize, ry as usize, (bw - 16) as usize, 32, ACCENT, 190);
+        }
+        draw_kind_icon(d, win.kind, bx + 16, ry + 8);
+        let colr = if i == sel { (20, 16, 8) } else { PAPER };
+        d.draw_text((bx + 40) as usize, (ry + 9) as usize, &win.title, colr, 2);
+    }
+}
+
+pub fn on_alt_tab() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        let n = wm.windows.len();
+        if n == 0 {
+            return;
+        }
+        if wm.alt_tab_sel.is_none() {
+            // First press of the chord: dismiss other popups and start
+            // from the focused (most recent) window.
+            set_start_open(wm, false);
+            wm.calendar_open = false;
+            wm.ctx_menu = None;
+            wm.ctx_hover = None;
+            let start = wm
+                .focused
+                .and_then(|id| wm.windows.iter().position(|w| w.id == id))
+                .unwrap_or(n - 1);
+            wm.alt_tab_sel = Some(start);
+        }
+        let cur = wm.alt_tab_sel.unwrap_or(n - 1);
+        let next = (cur + n - 1) % n;
+        wm.alt_tab_sel = Some(next);
+        let win = &wm.windows[next];
+        serial_println!("WM alt-tab select id={} '{}'", win.id, win.title);
+        compose(d, wm);
+    });
+}
+
+pub fn on_alt_release() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        let Some(sel) = wm.alt_tab_sel.take() else { return };
+        if sel < wm.windows.len() {
+            if wm.windows[sel].minimized {
+                wm.windows[sel].minimized = false;
+            }
+            let id = wm.windows[sel].id;
+            wm.focus_window(sel);
+            serial_println!("WM alt-tab activate id={id}");
+        }
+        compose(d, wm);
+    });
 }
 
 fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
@@ -1132,7 +1387,7 @@ fn compose(d: &mut Display, wm: &mut WindowManager) {
     wm.hover_title = None;
     wm.hover_task = None;
     d.restore_wallpaper();
-    draw_desktop_icons(d);
+    draw_desktop_icons(d, wm);
     let order: Vec<Window> = wm.windows.iter().filter(|w| !w.minimized).cloned().collect();
     for win in order.iter() {
         draw_window(d, wm, win);
@@ -1143,6 +1398,12 @@ fn compose(d: &mut Display, wm: &mut WindowManager) {
     }
     if wm.start_open {
         draw_start_menu(d, wm);
+    }
+    if wm.ctx_menu.is_some() {
+        draw_ctx_menu(d, wm);
+    }
+    if wm.alt_tab_sel.is_some() {
+        draw_alt_tab_switcher(d, wm);
     }
     d.mouse_draw();
     d.present();
@@ -1338,8 +1599,49 @@ fn toggle_show_desktop(wm: &mut WindowManager) {
     }
 }
 
+/// Desktop icon click decided on release: first click selects,
+/// second click within a short packet window opens the app.
+fn icon_click(d: &mut Display, wm: &mut WindowManager, idx: usize) {
+    if idx >= DESKTOP_ICONS.len() {
+        return;
+    }
+    let (kind, label) = DESKTOP_ICONS[idx];
+    let now = wm.packet_count;
+    let is_double = wm
+        .icon_last_click
+        .map(|(i, t)| i == idx && now.wrapping_sub(t) <= 800)
+        .unwrap_or(false);
+    wm.icon_last_click = Some((idx, now));
+    wm.icon_selected = Some(idx);
+    if is_double {
+        wm.icon_last_click = None;
+        serial_println!("WM icon-dblclick {label}");
+        open_or_focus(wm, kind);
+    } else {
+        serial_println!("WM icon-select {label}");
+    }
+    compose(d, wm);
+}
+
 fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
     let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+    // Context menu is topmost: item click runs it, any other left
+    // click just dismisses the menu (consumed).
+    if wm.ctx_menu.is_some() {
+        if let Some(i) = ctx_item_at(wm, x, y) {
+            let action = CTX_ITEMS[i];
+            wm.ctx_menu = None;
+            wm.ctx_hover = None;
+            serial_println!("WM ctx-menu closed");
+            do_ctx_action(d, wm, action);
+        } else {
+            wm.ctx_menu = None;
+            wm.ctx_hover = None;
+            serial_println!("WM ctx-menu closed");
+        }
+        compose(d, wm);
+        return;
+    }
     if wm.start_open {
         if let Some(target) = menu_target_at(wm, x, y, sh) {
             let action = menu_action_of(target);
@@ -1420,21 +1722,21 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
         return;
     }
-    // Desktop icons.
-    if in_rect(x, y, ICON_TEXT) {
-        open_or_focus(wm, WinKind::Text);
-        compose(d, wm);
-        return;
-    }
-    if in_rect(x, y, ICON_ABOUT) {
-        open_or_focus(wm, WinKind::About);
-        compose(d, wm);
-        return;
-    }
-    if in_rect(x, y, ICON_FILES) {
-        open_or_focus(wm, WinKind::Explorer);
-        compose(d, wm);
-        return;
+    // Desktop icons: press starts a potential drag; the click
+    // (select / double-click open) is decided on release.
+    for idx in 0..DESKTOP_ICONS.len() {
+        let r = icon_rect(wm, idx);
+        if in_rect(x, y, r) {
+            wm.drag = Drag::Icon {
+                idx,
+                off_x: x - r.0,
+                off_y: y - r.1,
+                start_cx: x,
+                start_cy: y,
+                moved: false,
+            };
+            return;
+        }
     }
     // Windows, topmost first.
     for idx in (0..wm.windows.len()).rev() {
@@ -1468,7 +1770,12 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
                 compose(d, wm);
                 return;
             }
-            wm.drag = Drag::Move { id, off_x: x - x0, off_y: y - y0 };
+            wm.drag = Drag::Move {
+                id,
+                off_x: x - x0,
+                off_y: y - y0,
+                pre_snap: win.saved,
+            };
             compose(d, wm);
             return;
         }
@@ -1501,6 +1808,12 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         compose(d, wm);
         return;
     }
+    // Click on empty desktop: clear the icon selection.
+    if wm.icon_selected.is_some() {
+        wm.icon_selected = None;
+        serial_println!("WM icon-deselect");
+        compose(d, wm);
+    }
 }
 
 // -------------------------------------------------------------------- events
@@ -1509,46 +1822,142 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
         let (cx, cy) = d.mouse_move_rel(dx, dy);
+        wm.packet_count = wm.packet_count.wrapping_add(1);
         let (cx_i, cy_i) = (cx as i32, cy as i32);
         let pressed = buttons & !wm.prev_buttons;
-        let released = wm.prev_buttons & buttons;
+        let released = wm.prev_buttons & !buttons;
         wm.prev_buttons = buttons;
 
         // Continue an active drag/resize (also on the release packet,
         // so the final position is applied before logging the end).
         let drag = wm.drag;
         match drag {
-            Drag::Move { id, off_x, off_y } => {
+            Drag::Move { id, off_x, off_y, pre_snap } => {
                 let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+                let avail_h = sh - TASKBAR_H;
                 let mut changed = false;
+                let mut new_pre_snap = pre_snap;
+                // Edge snapping (Stage 9): top edge maximizes, left/
+                // right edges halve the window. Dragging away from
+                // the edge restores the pre-snap rect at the cursor.
+                let edge = if cy_i <= 1 {
+                    Some(SnapKind::Max)
+                } else if cx_i <= 1 {
+                    Some(SnapKind::Left)
+                } else if cx_i >= sw - 2 {
+                    Some(SnapKind::Right)
+                } else {
+                    None
+                };
                 if let Some(pos) = wm.find_pos(id) {
-                    let new_x = (cx_i - off_x).clamp(0, (sw - 60).max(0));
-                    let new_y = (cy_i - off_y).clamp(0, (sh - TASKBAR_H - TITLE_H).max(0));
-                    let win = &mut wm.windows[pos];
-                    // Coalesce drag recomposes: a full desktop recompose
-                    // per mouse packet is the main drag-lag source.
-                    // Only recompose once the window moved >=3px from
-                    // the last composed position (or on release, for
-                    // the exact final position); interim packets just
-                    // present the moved cursor.
-                    if released & 1 != 0
-                        || (new_x - win.x).abs() >= 3
-                        || (new_y - win.y).abs() >= 3
-                    {
-                        win.x = new_x;
-                        win.y = new_y;
+                    let free_x = (cx_i - off_x).clamp(0, (sw - 60).max(0));
+                    let free_y = (cy_i - off_y).clamp(0, (avail_h - TITLE_H).max(0));
+                    if let Some(kind) = edge {
+                        if new_pre_snap.is_none() {
+                            let w = &wm.windows[pos];
+                            new_pre_snap = Some((w.x, w.y, w.w, w.h));
+                        }
+                        let target = match kind {
+                            SnapKind::Left => (0, 0, sw / 2, avail_h),
+                            SnapKind::Right => (sw / 2, 0, sw - sw / 2, avail_h),
+                            SnapKind::Max => (0, 0, sw, avail_h),
+                        };
+                        let win = &mut wm.windows[pos];
+                        if (win.x, win.y, win.w, win.h) != target {
+                            win.x = target.0;
+                            win.y = target.1;
+                            win.w = target.2;
+                            win.h = target.3;
+                            win.saved = new_pre_snap;
+                            win.maximized = true;
+                            changed = true;
+                            serial_println!("WM snap {kind:?} id={id}");
+                        }
+                    } else if let Some(pre) = new_pre_snap {
+                        let win = &mut wm.windows[pos];
+                        win.x = free_x.clamp(0, (sw - pre.2).max(0));
+                        win.y = free_y.clamp(0, (avail_h - pre.3).max(0));
+                        win.w = pre.2;
+                        win.h = pre.3;
+                        win.maximized = false;
+                        win.saved = None;
+                        new_pre_snap = None;
                         changed = true;
+                        serial_println!("WM unsnap id={id}");
+                    } else {
+                        let win = &mut wm.windows[pos];
+                        // Coalesce free-drag recomposes (>=3px or release).
+                        if released & 1 != 0
+                            || (free_x - win.x).abs() >= 3
+                            || (free_y - win.y).abs() >= 3
+                        {
+                            win.x = free_x;
+                            win.y = free_y;
+                            changed = true;
+                        }
                     }
                 }
                 if released & 1 != 0 {
                     wm.drag = Drag::None;
                     serial_println!("WM drag-end id={id}");
                     log_rect(wm, id);
+                } else {
+                    wm.drag = Drag::Move { id, off_x, off_y, pre_snap: new_pre_snap };
                 }
                 if changed || released & 1 != 0 {
                     compose(d, wm);
                 } else {
                     d.present();
+                }
+                return (cx, cy);
+            }
+            Drag::Icon { idx, off_x, off_y, start_cx, start_cy, moved } => {
+                let (sw, sh) = (d.dimensions().0 as i32, d.dimensions().1 as i32);
+                let now_moved = moved
+                    || (cx_i - start_cx).abs() > 6
+                    || (cy_i - start_cy).abs() > 6;
+                let mut changed = false;
+                if now_moved && idx < wm.icon_pos.len() {
+                    let nx = (cx_i - off_x).clamp(0, (sw - ICON_W).max(0));
+                    let ny = (cy_i - off_y).clamp(0, (sh - TASKBAR_H - ICON_H).max(0));
+                    let (ox, oy) = wm.icon_pos[idx];
+                    if released & 1 != 0
+                        || (nx - ox).abs() >= 3
+                        || (ny - oy).abs() >= 3
+                    {
+                        wm.icon_pos[idx] = (nx, ny);
+                        changed = true;
+                    }
+                }
+                if released & 1 != 0 {
+                    wm.drag = Drag::None;
+                    if now_moved {
+                        if idx < wm.icon_pos.len() {
+                            let (ix, iy) = wm.icon_pos[idx];
+                            serial_println!("WM icon-drag-end idx={idx} @{ix},{iy}");
+                        }
+                        if changed {
+                            compose(d, wm);
+                        } else {
+                            d.present();
+                        }
+                    } else {
+                        icon_click(d, wm, idx);
+                    }
+                } else {
+                    wm.drag = Drag::Icon {
+                        idx,
+                        off_x,
+                        off_y,
+                        start_cx,
+                        start_cy,
+                        moved: now_moved,
+                    };
+                    if changed {
+                        compose(d, wm);
+                    } else {
+                        d.present();
+                    }
                 }
                 return (cx, cy);
             }
@@ -1589,14 +1998,25 @@ pub fn on_mouse_packet(dx: i32, dy: i32, buttons: u8) -> (usize, usize) {
             Drag::None => {}
         }
 
+        if pressed & 2 != 0 {
+            handle_right_press(d, wm, cx_i, cy_i);
+            return (cx, cy);
+        }
         if pressed & 1 != 0 {
             handle_press(d, wm, cx_i, cy_i);
             return (cx, cy);
         }
 
-        // Hover tracking: start menu items, title-bar buttons, taskbar
-        // buttons. Redraw only the affected elements.
-        if wm.start_open {
+        // Hover tracking: context menu, start menu items, title-bar
+        // buttons, taskbar buttons. Redraw only affected elements.
+        if wm.ctx_menu.is_some() {
+            let hov = ctx_item_at(wm, cx_i, cy_i);
+            if hov != wm.ctx_hover {
+                wm.ctx_hover = hov;
+                compose(d, wm);
+                return (cx, cy);
+            }
+        } else if wm.start_open {
             let hov = menu_target_at(wm, cx_i, cy_i, d.dimensions().1 as i32);
             if hov != wm.hover_menu {
                 wm.hover_menu = hov;
@@ -2125,6 +2545,11 @@ pub fn on_escape() {
         } else if wm.calendar_open {
             wm.calendar_open = false;
             serial_println!("WM calendar closed (Esc)");
+            compose(d, wm);
+        } else if wm.ctx_menu.is_some() {
+            wm.ctx_menu = None;
+            wm.ctx_hover = None;
+            serial_println!("WM ctx-menu closed (Esc)");
             compose(d, wm);
         } else if wm.start_open {
             set_start_open(wm, false);
