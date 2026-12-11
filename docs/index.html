@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WinRus — A desktop operating system built from scratch in Rust</title>
+<meta name="description" content="WinRus is a hobby x86_64 desktop operating system written from scratch in Rust: window manager, glass UI, persistent filesystem, terminal, text editor and file explorer — tested in QEMU.">
+<link rel="icon" href="assets/icon.png">
+<style>
+  :root{
+    --bg:#070d1a;
+    --bg2:#0b1424;
+    --card:#0e1a30;
+    --card2:#12233f;
+    --line:#1d3355;
+    --text:#e8f1fc;
+    --muted:#93a7c4;
+    --accent:#38bdf8;
+    --accent2:#2563eb;
+    --accent3:#818cf8;
+    --good:#34d399;
+    --radius:14px;
+    --maxw:1140px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html{scroll-behavior:smooth}
+  body{
+    font-family:"Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;
+    background:
+      radial-gradient(1100px 520px at 85% -10%, rgba(37,99,235,.28), transparent 60%),
+      radial-gradient(900px 500px at -10% 10%, rgba(56,189,248,.16), transparent 55%),
+      linear-gradient(180deg,var(--bg2),var(--bg) 340px);
+    color:var(--text);
+    line-height:1.6;
+  }
+  a{color:var(--accent);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:var(--maxw);margin:0 auto;padding:0 22px}
+
+  /* ---------- header ---------- */
+  header{
+    position:sticky;top:0;z-index:50;
+    background:rgba(7,13,26,.86);backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--line);
+  }
+  .nav{display:flex;align-items:center;gap:26px;height:64px}
+  .brand{display:flex;align-items:center;gap:11px;color:var(--text);font-weight:700;font-size:1.18rem;letter-spacing:.02em}
+  .brand:hover{text-decoration:none}
+  .brand img{width:34px;height:34px;border-radius:8px}
+  .nav nav{display:flex;gap:22px;margin-left:auto}
+  .nav nav a{color:var(--muted);font-size:.95rem;font-weight:600}
+  .nav nav a:hover{color:var(--text);text-decoration:none}
+  .btn{
+    display:inline-flex;align-items:center;gap:8px;
+    padding:10px 20px;border-radius:9px;font-weight:700;font-size:.95rem;
+    border:1px solid transparent;transition:transform .12s ease,background .12s ease;
+  }
+  .btn:hover{text-decoration:none;transform:translateY(-1px)}
+  .btn-primary{background:linear-gradient(90deg,var(--accent2),var(--accent));color:#fff}
+  .btn-ghost{background:transparent;border-color:var(--line);color:var(--text)}
+  .btn-ghost:hover{border-color:var(--accent)}
+
+  /* ---------- hero ---------- */
+  .hero{padding:74px 0 30px;text-align:center}
+  .badge{
+    display:inline-block;padding:5px 14px;border-radius:999px;
+    background:rgba(56,189,248,.12);border:1px solid rgba(56,189,248,.45);
+    color:var(--accent);font-size:.82rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+  }
+  .hero h1{
+    font-size:clamp(2.1rem,5vw,3.6rem);line-height:1.12;font-weight:800;
+    margin:22px auto 16px;max-width:880px;letter-spacing:-.01em;
+  }
+  .hero h1 .grad{background:linear-gradient(90deg,var(--accent),var(--accent3));-webkit-background-clip:text;background-clip:text;color:transparent}
+  .hero p.lead{color:var(--muted);font-size:1.13rem;max-width:690px;margin:0 auto 28px}
+  .hero .cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin-bottom:46px}
+  .hero-shot{
+    max-width:940px;margin:0 auto;border-radius:var(--radius);overflow:hidden;
+    border:1px solid var(--line);
+    box-shadow:0 30px 80px rgba(0,0,0,.55),0 0 0 1px rgba(56,189,248,.06),0 0 90px rgba(37,99,235,.25);
+  }
+  .hero-shot img{display:block;width:100%}
+
+  /* ---------- stats ---------- */
+  .stats{
+    display:grid;grid-template-columns:repeat(4,1fr);gap:16px;
+    margin:44px auto 8px;max-width:var(--maxw);
+  }
+  .stat{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:var(--radius);padding:20px 16px;text-align:center}
+  .stat .num{font-size:1.55rem;font-weight:800;color:var(--accent)}
+  .stat .lbl{color:var(--muted);font-size:.88rem;margin-top:4px}
+
+  /* ---------- sections ---------- */
+  section{padding:64px 0 8px}
+  .sec-head{text-align:center;margin-bottom:36px}
+  .sec-head h2{font-size:clamp(1.6rem,3.4vw,2.3rem);font-weight:800}
+  .sec-head h2::after{content:"";display:block;width:64px;height:4px;border-radius:2px;margin:14px auto 0;background:linear-gradient(90deg,var(--accent2),var(--accent))}
+  .sec-head p{color:var(--muted);max-width:640px;margin:14px auto 0}
+
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+  .grid2{display:grid;grid-template-columns:repeat(2,1fr);gap:18px}
+  .card{
+    background:linear-gradient(180deg,var(--card2),var(--card));
+    border:1px solid var(--line);border-radius:var(--radius);padding:26px 24px;
+    transition:border-color .15s ease,transform .15s ease;
+  }
+  .card:hover{border-color:rgba(56,189,248,.55);transform:translateY(-3px)}
+  .card .ico{font-size:1.7rem;line-height:1;margin-bottom:14px}
+  .card h3{font-size:1.08rem;margin-bottom:8px}
+  .card p{color:var(--muted);font-size:.94rem}
+  .card code{color:var(--accent);font-size:.88em}
+
+  .shots .shot{border-radius:var(--radius);overflow:hidden;border:1px solid var(--line);background:var(--card)}
+  .shots img{display:block;width:100%}
+  .shots figcaption{padding:12px 16px;color:var(--muted);font-size:.9rem;border-top:1px solid var(--line)}
+
+  .mods{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .mod{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+  .mod code{color:var(--accent);font-weight:700;font-size:.92rem}
+  .mod p{color:var(--muted);font-size:.9rem;margin-top:5px}
+
+  .road{grid-template-columns:1fr 1fr}
+  .road .done li::marker{color:var(--good)}
+  .road .next li::marker{color:var(--accent3)}
+  .road ul{list-style:none;margin-top:6px}
+  .road li{padding:7px 0 7px 26px;position:relative;color:var(--muted);font-size:.95rem;border-bottom:1px dashed rgba(29,51,85,.6)}
+  .road li:last-child{border-bottom:none}
+  .road li::before{position:absolute;left:2px;top:7px;font-weight:800}
+  .road .done li::before{content:"✓";color:var(--good)}
+  .road .next li::before{content:"→";color:var(--accent3)}
+  .road li b{color:var(--text)}
+
+  pre.code{
+    background:#050b16;border:1px solid var(--line);border-radius:var(--radius);
+    padding:22px 24px;overflow-x:auto;font-size:.92rem;line-height:1.7;
+    color:#bfe3ff;max-width:760px;margin:0 auto;text-align:left;
+  }
+  pre.code .c{color:#5f7a9e}
+  .start-notes{max-width:760px;margin:18px auto 0;color:var(--muted);font-size:.93rem}
+  .start-notes li{margin:4px 0 4px 18px}
+  .start-notes code{color:var(--accent)}
+
+  footer{margin-top:80px;border-top:1px solid var(--line);background:rgba(5,10,20,.7)}
+  .foot{display:flex;flex-wrap:wrap;gap:18px;align-items:center;padding:30px 0}
+  .foot .brand img{width:28px;height:28px}
+  .foot p{color:var(--muted);font-size:.88rem;flex:1 1 420px}
+  .foot nav{display:flex;gap:20px}
+  .foot nav a{color:var(--muted);font-size:.9rem;font-weight:600}
+
+  @media (max-width:920px){
+    .grid3,.mods{grid-template-columns:repeat(2,1fr)}
+    .stats{grid-template-columns:repeat(2,1fr)}
+    .nav nav{display:none}
+  }
+  @media (max-width:600px){
+    .grid3,.grid2,.mods,.road{grid-template-columns:1fr}
+    .hero{padding-top:48px}
+    section{padding-top:46px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#"><img src="assets/icon.png" alt="WinRus logo">WinRus</a>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#screenshots">Screenshots</a>
+      <a href="#architecture">Architecture</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="#get-started">Get Started</a>
+    </nav>
+    <a class="btn btn-primary" href="https://github.com/jojin1709/WinRust">GitHub</a>
+  </div>
+</header>
+
+<main>
+  <!-- ============ HERO ============ -->
+  <div class="wrap hero">
+    <span class="badge">Stage 7 complete · smooth fonts · glass UI</span>
+    <h1>A desktop operating system built <span class="grad">from scratch in Rust</span></h1>
+    <p class="lead">WinRus is an independent hobby OS for x86_64 PCs — its own kernel, window manager,
+      filesystem and apps, written in pure Rust and tested live in QEMU. No borrowed operating-system code:
+      every driver, pixel and file on screen is original work.</p>
+    <div class="cta">
+      <a class="btn btn-primary" href="https://github.com/jojin1709/WinRust">View on GitHub</a>
+      <a class="btn btn-ghost" href="#get-started">Run it in QEMU ↓</a>
+    </div>
+    <figure class="hero-shot">
+      <img src="assets/desktop.png" alt="WinRus desktop with the owner-supplied night-lake wallpaper, Text window, desktop icons and glass taskbar">
+    </figure>
+
+    <div class="stats">
+      <div class="stat"><div class="num">100% Rust</div><div class="lbl">kernel, drivers, WM and apps — <code>no_std</code></div></div>
+      <div class="stat"><div class="num">~9.7s</div><div class="lbl">cold boot to desktop-ready (measured in QEMU)</div></div>
+      <div class="stat"><div class="num">1280×720</div><div class="lbl">display sized to fit a real laptop screen, with zoom-to-fit</div></div>
+      <div class="stat"><div class="num">BIOS + UEFI</div><div class="lbl">boot images for legacy and modern firmware</div></div>
+    </div>
+  </div>
+
+  <!-- ============ FEATURES ============ -->
+  <section id="features" class="wrap">
+    <div class="sec-head">
+      <h2>What's inside</h2>
+      <p>Seven completed stages — from bare-metal boot to a persistent desktop — each one tested in QEMU before moving on.</p>
+    </div>
+    <div class="grid3">
+      <div class="card">
+        <div class="ico">🪟</div>
+        <h3>Window manager</h3>
+        <p>Drag, resize, minimize, maximize, close and focus real windows, with a taskbar that collects them and a Start menu that actually works — including a Restart that truly reboots the machine.</p>
+      </div>
+      <div class="card">
+        <div class="ico">✨</div>
+        <h3>Glass interface</h3>
+        <p>Translucent title bars, taskbar and Start menu sample a pre-blurred copy of the wallpaper. Rounded window corners, hover highlights, and redraws coalesced so dragging stays smooth.</p>
+      </div>
+      <div class="card">
+        <div class="ico">🔤</div>
+        <h3>Smooth TrueType text</h3>
+        <p>Noto Sans for the interface and JetBrains Mono for console grids, rasterized by <code>fontdue</code> and cached per glyph — crisp text at any window size with no repeated rasterization.</p>
+      </div>
+      <div class="card">
+        <div class="ico">💾</div>
+        <h3>Persistent filesystem</h3>
+        <p><code>WinRusFS</code> lives on its own virtual disk: folders, files, save, reopen, reboot — your documents are still there. Explorer, editor and terminal all share the same files.</p>
+      </div>
+      <div class="card">
+        <div class="ico">⌨️</div>
+        <h3>Terminal &amp; Text</h3>
+        <p>A working terminal (<code>mkdir</code>, <code>ls</code>, <code>cat</code>, <code>cd</code>, <code>help</code>) and a word-wrapping text editor with caret, selection-free editing and real saves to disk.</p>
+      </div>
+      <div class="card">
+        <div class="ico">🧰</div>
+        <h3>Bare-metal foundation</h3>
+        <p>Own GDT/IDT, remapped PIC interrupts, PS/2 keyboard and mouse, RTC hardware clock (IST), IDE disk driver, frame allocator and a paged kernel heap — all from first principles.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ SCREENSHOTS ============ -->
+  <section id="screenshots" class="wrap shots">
+    <div class="sec-head">
+      <h2>Screenshots</h2>
+      <p>Captured from the real OS running in QEMU — nothing here is mocked up.</p>
+    </div>
+    <div class="grid2">
+      <figure class="shot">
+        <img src="assets/desktop.png" alt="WinRus desktop with night-lake wallpaper">
+        <figcaption>Desktop — owner-supplied wallpaper, glass taskbar with live clock, four-diamond Start logo.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="assets/terminal.png" alt="WinRus terminal window">
+        <figcaption>Terminal — real commands against the persistent WinRusFS disk.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="assets/desktop-classic.png" alt="WinRus desktop icons and windows">
+        <figcaption>Desktop icons, overlapping windows and hover-highlighted controls.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="assets/desktop.png" alt="WinRus desktop at 1280 by 800">
+        <figcaption>Running at 1280×800 (UEFI) or 1280×720 (BIOS) — sized to fit inside your host screen.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ============ ARCHITECTURE ============ -->
+  <section id="architecture" class="wrap">
+    <div class="sec-head">
+      <h2>How it's built</h2>
+      <p>A single <code>no_std</code> Rust kernel. Inline assembly appears only where the CPU demands it (port I/O, <code>hlt</code>).</p>
+    </div>
+    <div class="mods">
+      <div class="mod"><code>kernel/src/main.rs</code><p>Boot order: serial, GDT/IDT, page tables and heap, filesystem, display, window manager, then interrupts on.</p></div>
+      <div class="mod"><code>kernel/src/memory.rs</code><p>Physical frame allocator from the firmware memory map, plus a 64&nbsp;MiB paged kernel heap for <code>Box</code>/<code>Vec</code>/<code>String</code>.</p></div>
+      <div class="mod"><code>kernel/src/interrupts.rs</code><p>Full IDT with an IST double-fault stack, remapped PIC, RTC ticks and fault reporting.</p></div>
+      <div class="mod"><code>kernel/src/ps2.rs · keyboard.rs · mouse.rs</code><p>PS/2 set-2 keyboard (Shift/Caps/Ctrl/arrows) and a sub-pixel mouse cursor with save/restore.</p></div>
+      <div class="mod"><code>kernel/src/ata.rs · fs.rs</code><p>IDE PIO disk driver and WinRusFS — directories and files that survive reboots on a 16&nbsp;MiB virtual disk.</p></div>
+      <div class="mod"><code>kernel/src/display.rs · wm.rs</code><p>Double-buffered graphics with dirty-rectangle presents, cached TrueType glyphs, blurred-glass compositing, windows, taskbar, Start menu and apps.</p></div>
+    </div>
+  </section>
+
+  <!-- ============ ROADMAP ============ -->
+  <section id="roadmap" class="wrap">
+    <div class="sec-head">
+      <h2>Roadmap</h2>
+      <p>Built one stage at a time, each on its own branch and merged only after it passes in QEMU.</p>
+    </div>
+    <div class="grid2 road">
+      <div class="card done">
+        <h3>Completed</h3>
+        <ul>
+          <li><b>Boot &amp; display</b> — framebuffer graphics from the first line of code</li>
+          <li><b>Interrupts &amp; input</b> — keyboard echo, mouse cursor and clicks</li>
+          <li><b>Memory</b> — frame allocator, paging, kernel heap</li>
+          <li><b>Graphics</b> — double buffering, dirty-rectangle presents, wallpaper</li>
+          <li><b>Window manager</b> — glass taskbar, hardware clock, working Start menu</li>
+          <li><b>Filesystem &amp; apps</b> — Explorer, Text editor, Terminal on WinRusFS</li>
+          <li><b>Polish</b> — TrueType fonts, glass blur, rounded corners, hover effects</li>
+        </ul>
+      </div>
+      <div class="card next">
+        <h3>Coming next</h3>
+        <ul>
+          <li><b>Stage 8</b> — two-column Start menu with search, tray and calendar</li>
+          <li><b>Stage 9</b> — right-click menus, icon dragging, window snapping, Alt+Tab</li>
+          <li><b>Stage 10</b> — Explorer upgrades and a Recycle Bin that really restores</li>
+          <li><b>Stage 11</b> — Control Panel, themes that persist, Task Manager</li>
+          <li><b>Stage 12</b> — Calculator, Paint, image viewer, Minesweeper, login screen</li>
+          <li><b>Stages 13–14</b> — user mode, syscalls, scheduler; running Rust apps from disk</li>
+          <li><b>Stages 15–18</b> — SATA + filesystem v2, networking &amp; browser, sound, USB &amp; installer</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ GET STARTED ============ -->
+  <section id="get-started" class="wrap">
+    <div class="sec-head">
+      <h2>Get started</h2>
+      <p>You need Rust and QEMU. One command builds the boot images and opens the desktop in a QEMU window.</p>
+    </div>
+    <pre class="code"><span class="c"># clone and enter the project</span>
+git clone https://github.com/jojin1709/WinRust.git
+cd WinRus
+
+<span class="c"># open the interactive QEMU window (BIOS boot, WHPX if available)</span>
+cargo run
+
+<span class="c"># or prove a feature headlessly:</span>
+cargo run -- test7    <span class="c"># boot time, resolution fit, hover effect</span>
+cargo run -- test5    <span class="c"># window manager: drag, resize, restart, shutdown</span>
+cargo run -- test6    <span class="c"># filesystem: create, save, reboot, read back</span></pre>
+    <ul class="start-notes">
+      <li>Close the QEMU window (or press Ctrl+C) to stop; your files stay in <code>winrus-disk.img</code>.</li>
+      <li><code>QEMU_BOOT=uefi</code> selects the UEFI boot image; <code>QEMU_ACCEL=tcg</code> forces software emulation.</li>
+      <li>Modern note: under UEFI + WHPX a warm reset currently hangs inside the firmware, so the default is BIOS boot, whose reset is verified working.</li>
+    </ul>
+    <div style="text-align:center;margin-top:30px">
+      <a class="btn btn-primary" href="https://github.com/jojin1709/WinRust">Star &amp; follow on GitHub</a>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap foot">
+    <a class="brand" href="#"><img src="assets/icon.png" alt="">WinRus</a>
+    <p>WinRus is an independent hobby project by JOJIN JOHN, released under the
+      <a href="https://github.com/jojin1709/WinRust/blob/master/LICENSE">PolyForm Strict License 1.0.0</a> (noncommercial use).
+      All artwork, icons and the wallpaper are original — no Microsoft code or assets are used anywhere.
+      Third-party crates and fonts keep their own licences (see <a href="https://github.com/jojin1709/WinRust/blob/master/THIRD-PARTY-LICENSES.md">THIRD-PARTY-LICENSES.md</a>).</p>
+    <nav>
+      <a href="#features">Features</a>
+      <a href="#roadmap">Roadmap</a>
+      <a href="https://github.com/jojin1709/WinRust">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>
