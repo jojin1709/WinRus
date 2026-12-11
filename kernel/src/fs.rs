@@ -10,7 +10,7 @@
 //! at 32, size bytes (u32 LE) at 36, in-use flag at 40.
 //! The directory table is cached in RAM and written back on every change.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
 
@@ -32,6 +32,11 @@ const PARENT_OFF: usize = 28;
 const START_OFF: usize = 32;
 const SIZE_OFF: usize = 36;
 const USED_OFF: usize = 40;
+// Stage 10 recycle-bin metadata, stored in spare entry bytes:
+// original parent entry index (u16) and "name had a ~N suffix" flag.
+const ORIG_PARENT_OFF: usize = 42;
+const TRASH_SUFFIX_FLAG_OFF: usize = 44;
+pub const RECYCLE_NAME: &str = ".recycle";
 
 const KIND_FILE: u8 = 1;
 const KIND_DIR: u8 = 2;
@@ -91,6 +96,156 @@ impl Fs {
         self.dir[o + PARENT_OFF..o + PARENT_OFF + 2].copy_from_slice(&(parent as u16).to_le_bytes());
         self.dir[o + START_OFF..o + START_OFF + 4].copy_from_slice(&start.to_le_bytes());
         self.dir[o + SIZE_OFF..o + SIZE_OFF + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    fn orig_parent(&self, idx: usize) -> usize {
+        let o = Self::entry_off(idx) + ORIG_PARENT_OFF;
+        u16::from_le_bytes([self.dir[o], self.dir[o + 1]]) as usize
+    }
+    fn set_orig_parent(&mut self, idx: usize, parent: usize) {
+        let o = Self::entry_off(idx) + ORIG_PARENT_OFF;
+        self.dir[o..o + 2].copy_from_slice(&(parent as u16).to_le_bytes());
+    }
+    fn set_parent(&mut self, idx: usize, parent: usize) {
+        let o = Self::entry_off(idx) + PARENT_OFF;
+        self.dir[o..o + 2].copy_from_slice(&(parent as u16).to_le_bytes());
+    }
+    fn clear_trash_meta(&mut self, idx: usize) {
+        let o = Self::entry_off(idx);
+        self.dir[o + ORIG_PARENT_OFF] = 0;
+        self.dir[o + ORIG_PARENT_OFF + 1] = 0;
+        self.dir[o + TRASH_SUFFIX_FLAG_OFF] = 0;
+    }
+    /// Allocate a fresh entry (name forced unique by caller checks).
+    /// Does not save; caller saves after any follow-up field writes
+    /// that must be atomic with the allocation... except `create`,
+    /// which saves immediately. Zeroes spare bytes so no stale
+    /// recycle metadata leaks from a previous occupant.
+    fn alloc_entry(&mut self, parent: usize, name: &str, is_dir_entry: bool) -> Result<usize, &'static str> {
+        if self.kind(parent) != KIND_DIR {
+            return Err("parent is not a folder");
+        }
+        let Some(idx) = (1..ENTRY_COUNT).find(|&i| !self.in_use(i)) else {
+            return Err("directory table full");
+        };
+        let o = Self::entry_off(idx);
+        for b in &mut self.dir[o + USED_OFF + 1..o + ENTRY_SIZE] {
+            *b = 0;
+        }
+        self.set_name(idx, name);
+        self.set_fields(idx, if is_dir_entry { KIND_DIR } else { KIND_FILE }, parent, 0, 0);
+        Ok(idx)
+    }
+    fn recycle_idx(&self) -> Option<usize> {
+        self.find_child(0, RECYCLE_NAME).filter(|&i| self.kind(i) == KIND_DIR)
+    }
+    fn ensure_recycle(&mut self) -> Result<usize, &'static str> {
+        if let Some(i) = self.recycle_idx() {
+            return Ok(i);
+        }
+        let idx = self.alloc_entry(0, RECYCLE_NAME, true)?;
+        if !self.save_dir() {
+            return Err("disk write failed");
+        }
+        serial_println!("FS recycle bin created /.recycle");
+        Ok(idx)
+    }
+    /// First free name for `desired` in `parent`: the name itself, or
+    /// with a " (copy)" / " (copy N)" suffix (base truncated to fit).
+    fn unique_name(&self, parent: usize, desired: &str) -> String {
+        if self.find_child(parent, desired).is_none() {
+            return String::from(desired);
+        }
+        for n in 1..100u32 {
+            let suffix = if n == 1 {
+                String::from(" (copy)")
+            } else {
+                let mut s = String::from(" (copy ");
+                s.push_str(&n.to_string());
+                s.push(')');
+                s
+            };
+            let keep = (NAME_LEN - 1).saturating_sub(suffix.len());
+            let mut cand: String = desired.chars().take(keep).collect();
+            cand.push_str(&suffix);
+            if self.find_child(parent, &cand).is_none() {
+                return cand;
+            }
+        }
+        String::from(desired)
+    }
+    fn is_descendant_of(&self, mut idx: usize, ancestor: usize) -> bool {
+        loop {
+            if idx == ancestor {
+                return true;
+            }
+            if idx == 0 {
+                return false;
+            }
+            idx = self.parent(idx);
+        }
+    }
+    fn copy_inner(&mut self, src: usize, dest_parent: usize, depth: usize) -> Result<usize, &'static str> {
+        if depth > 8 {
+            return Err("folders nested too deeply to copy");
+        }
+        if src == 0 || !self.in_use(src) {
+            return Err("entry not found");
+        }
+        if self.kind(dest_parent) != KIND_DIR {
+            return Err("destination is not a folder");
+        }
+        if self.is_descendant_of(dest_parent, src) {
+            return Err("cannot copy a folder into itself");
+        }
+        let src_name = self.name(src);
+        let new_name = self.unique_name(dest_parent, &src_name);
+        let is_dir_entry = self.kind(src) == KIND_DIR;
+        let new_idx = self.alloc_entry(dest_parent, &new_name, is_dir_entry)?;
+        if is_dir_entry {
+            let children: Vec<usize> = (1..ENTRY_COUNT)
+                .filter(|&i| self.in_use(i) && self.parent(i) == src)
+                .collect();
+            for child in children {
+                self.copy_inner(child, new_idx, depth + 1)?;
+            }
+            return Ok(new_idx);
+        }
+        let size = self.size(src);
+        let needed = size.div_ceil(512);
+        let Some(start) = self.find_extent(needed, None) else {
+            return Err("disk full");
+        };
+        let src_start = self.start_sector(src);
+        let mut sector = [0u8; 512];
+        for i in 0..needed {
+            if !ata::read_sector(src_start + i, &mut sector) {
+                return Err("disk read failed");
+            }
+            let rem = size - i * 512;
+            if rem < 512 {
+                for b in &mut sector[rem as usize..] {
+                    *b = 0;
+                }
+            }
+            if !ata::write_sector(start + i, &sector) {
+                return Err("disk write failed");
+            }
+        }
+        self.set_fields(new_idx, KIND_FILE, dest_parent, start, size);
+        Ok(new_idx)
+    }
+    fn delete_recursive(&mut self, idx: usize, count: &mut u32) {
+        let children: Vec<usize> = (1..ENTRY_COUNT)
+            .filter(|&i| self.in_use(i) && self.parent(i) == idx)
+            .collect();
+        for child in children {
+            self.delete_recursive(child, count);
+        }
+        let o = Self::entry_off(idx);
+        for b in &mut self.dir[o..o + ENTRY_SIZE] {
+            *b = 0;
+        }
+        *count += 1;
     }
 
     fn save_dir(&mut self) -> bool {
@@ -344,11 +499,7 @@ pub fn create(parent: usize, name: &str, is_dir_entry: bool) -> Result<usize, &'
         if fs.find_child(parent, name).is_some() {
             return Err("name already exists");
         }
-        let Some(idx) = (1..ENTRY_COUNT).find(|&i| !fs.in_use(i)) else {
-            return Err("directory table full");
-        };
-        fs.set_name(idx, name);
-        fs.set_fields(idx, if is_dir_entry { KIND_DIR } else { KIND_FILE }, parent, 0, 0);
+        let idx = fs.alloc_entry(parent, name, is_dir_entry)?;
         if !fs.save_dir() {
             return Err("disk write failed");
         }
@@ -409,6 +560,239 @@ pub fn rename(idx: usize, new_name: &str) -> Result<(), &'static str> {
         Ok(())
     })
     .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+pub fn parent_of(idx: usize) -> usize {
+    with_fs(|fs| fs.parent(idx)).unwrap_or(0)
+}
+
+/// Permanently delete an entry and its whole subtree (used by the
+/// Recycle Bin view's Delete; normal Delete trashes instead).
+pub fn delete_permanent(idx: usize) -> Result<(), &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        if idx == 0 || !fs.in_use(idx) {
+            return Err("entry not found");
+        }
+        let path = fs.path_of_inner(idx);
+        let mut count = 0u32;
+        fs.delete_recursive(idx, &mut count);
+        if !fs.save_dir() {
+            return Err("disk write failed");
+        }
+        serial_println!("FS delete-permanent {path} ({count} entries)");
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// Entry index of the hidden `/.recycle` folder, if it exists yet.
+pub fn recycle_dir() -> Option<usize> {
+    with_fs(|fs| if fs.mounted { fs.recycle_idx() } else { None }).flatten()
+}
+
+/// Create `/.recycle` if needed and return its entry index.
+pub fn ensure_recycle_dir() -> Result<usize, &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        fs.ensure_recycle()
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// Move an entry to the recycle bin (keeps data; records its original
+/// parent and name so `restore` can put it back). Folders keep their
+/// subtree. Name collisions in the bin get a `~N` suffix (recorded).
+pub fn trash(idx: usize) -> Result<(), &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        if idx == 0 || !fs.in_use(idx) {
+            return Err("entry not found");
+        }
+        if idx == fs.recycle_idx().unwrap_or(usize::MAX) {
+            return Err("cannot recycle the recycle bin");
+        }
+        let orig_parent = fs.parent(idx);
+        if Some(orig_parent) == fs.recycle_idx() {
+            return Err("already in recycle bin");
+        }
+        let bin = fs.ensure_recycle()?;
+        let orig_name = fs.name(idx);
+        let mut final_name = orig_name.clone();
+        let mut suffixed = false;
+        if fs.find_child(bin, &final_name).is_some() {
+            suffixed = true;
+            let mut placed = false;
+            for n in 1..10u32 {
+                let suffix = alloc::format!("~{n}");
+                let keep = (NAME_LEN - 1).saturating_sub(suffix.len());
+                let cand: String = orig_name.chars().take(keep).collect::<String>() + &suffix;
+                if fs.find_child(bin, &cand).is_none() {
+                    final_name = cand;
+                    placed = true;
+                    break;
+                }
+            }
+            if !placed {
+                return Err("recycle bin name collision");
+            }
+        }
+        let old_path = fs.path_of_inner(idx);
+        if suffixed {
+            fs.set_name(idx, &final_name);
+        }
+        fs.set_orig_parent(idx, orig_parent);
+        let o = Fs::entry_off(idx);
+        fs.dir[o + TRASH_SUFFIX_FLAG_OFF] = if suffixed { 1 } else { 0 };
+        fs.set_parent(idx, bin);
+        if !fs.save_dir() {
+            return Err("disk write failed");
+        }
+        serial_println!("FS trash {old_path} -> /.recycle/{final_name}");
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// Restore a trashed entry to its original folder under its original
+/// name. Fails if that folder is gone or the name is taken again.
+pub fn restore(idx: usize) -> Result<(), &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        let bin = fs.recycle_idx().ok_or("recycle bin is empty or missing")?;
+        if !fs.in_use(idx) || fs.parent(idx) != bin {
+            return Err("entry is not in the recycle bin");
+        }
+        let orig_parent = fs.orig_parent(idx);
+        if !fs.in_use(orig_parent) || fs.kind(orig_parent) != KIND_DIR {
+            return Err("original folder no longer exists");
+        }
+        let mut name = fs.name(idx);
+        let o = Fs::entry_off(idx);
+        if fs.dir[o + TRASH_SUFFIX_FLAG_OFF] != 0 {
+            if let Some(pos) = name.rfind('~') {
+                if name[pos + 1..].chars().all(|c| c.is_ascii_digit()) && pos > 0 {
+                    name.truncate(pos);
+                }
+            }
+        }
+        if fs.find_child(orig_parent, &name).is_some() {
+            return Err("name already exists at original location");
+        }
+        fs.set_name(idx, &name);
+        fs.set_parent(idx, orig_parent);
+        fs.clear_trash_meta(idx);
+        if !fs.save_dir() {
+            return Err("disk write failed");
+        }
+        serial_println!("FS restore -> {}", fs.path_of_inner(idx));
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// Permanently delete everything in the recycle bin (recursive).
+/// Returns the number of entries removed.
+pub fn empty_trash() -> Result<u32, &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        let Some(bin) = fs.recycle_idx() else {
+            return Ok(0);
+        };
+        let children: Vec<usize> = (1..ENTRY_COUNT)
+            .filter(|&i| fs.in_use(i) && fs.parent(i) == bin)
+            .collect();
+        let mut count = 0u32;
+        for child in children {
+            fs.delete_recursive(child, &mut count);
+        }
+        if !fs.save_dir() {
+            return Err("disk write failed");
+        }
+        serial_println!("FS empty-trash {count} entries");
+        Ok(count)
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// Deep-copy an entry (file contents or folder subtree) into another
+/// folder. Name collisions get " (copy)" suffixes. Returns new index.
+pub fn copy_entry(src: usize, dest_parent: usize) -> Result<usize, &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        let from = fs.path_of_inner(src);
+        let new_idx = fs.copy_inner(src, dest_parent, 0)?;
+        serial_println!("FS copy {from} -> {}", fs.path_of_inner(new_idx));
+        Ok(new_idx)
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// Move an entry to another folder (cut/paste). Name collisions in
+/// the destination get " (copy)" suffixes. Clears recycle metadata.
+pub fn move_entry(idx: usize, dest_parent: usize) -> Result<usize, &'static str> {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return Err("no disk mounted");
+        }
+        if idx == 0 || !fs.in_use(idx) {
+            return Err("entry not found");
+        }
+        if fs.kind(dest_parent) != KIND_DIR {
+            return Err("destination is not a folder");
+        }
+        if idx == fs.recycle_idx().unwrap_or(usize::MAX) {
+            return Err("cannot move the recycle bin");
+        }
+        if fs.is_descendant_of(dest_parent, idx) {
+            return Err("cannot move a folder into itself");
+        }
+        let old_path = fs.path_of_inner(idx);
+        let cur_name = fs.name(idx);
+        let new_name = fs.unique_name(dest_parent, &cur_name);
+        fs.set_name(idx, &new_name);
+        fs.set_parent(idx, dest_parent);
+        fs.clear_trash_meta(idx);
+        if !fs.save_dir() {
+            return Err("disk write failed");
+        }
+        serial_println!("FS move {old_path} -> {}", fs.path_of_inner(idx));
+        Ok(idx)
+    })
+    .unwrap_or_else(|| Err("filesystem unavailable"))
+}
+
+/// (used entries, total entries, used data sectors, total data sectors)
+pub fn stats() -> (u32, u32, u32, u32) {
+    with_fs(|fs| {
+        if !fs.mounted {
+            return (0, ENTRY_COUNT as u32, 0, TOTAL_SECTORS - DATA_START);
+        }
+        let mut used_entries = 0u32;
+        let mut used_sectors = 0u32;
+        for i in 0..ENTRY_COUNT {
+            if fs.in_use(i) {
+                used_entries += 1;
+                if fs.kind(i) == KIND_FILE {
+                    used_sectors += fs.size(i).div_ceil(512);
+                }
+            }
+        }
+        (used_entries, ENTRY_COUNT as u32, used_sectors, TOTAL_SECTORS - DATA_START)
+    })
+    .unwrap_or((0, ENTRY_COUNT as u32, 0, TOTAL_SECTORS - DATA_START))
 }
 
 pub fn read_file(idx: usize, out: &mut Vec<u8>) -> Result<(), &'static str> {

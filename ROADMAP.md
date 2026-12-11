@@ -113,15 +113,25 @@ on the first held-move packet.
 
 ## Stage 10 — Explorer upgrades and Recycle Bin
 
-- [ ] Explorer sidebar (Home/root, folders in current path, storage
+Status: implemented and tested on branch `stage10-explorer`
+(pending acceptance before merge; direct branch push, no PR).
+Proof: `cargo run -- test10` ALL PASS (22 steps: create
+folder/file, icon/list views, copy+paste into folder, Ctrl+A
+multi-select, trash both, restore one, reboot, trashed folder
+still present, empty bin) plus test2/test5/test6/test7/test8/test9
+regressions.
+
+- [x] Explorer sidebar (Home/root, folders in current path, storage
       summary) with working navigation.
-- [ ] Icon view in addition to details list (toggle button that works).
-- [ ] Copy/paste files and folders (clipboard in memory; paste creates
-      real copies on disk), cut maybe.
-- [ ] Multi-select (Ctrl/Shift click) for open/delete/copy groups.
-- [ ] Recycle Bin: delete moves entries to `/.recycle` with original
+- [x] Icon view in addition to details list (toggle button that works).
+- [x] Copy/paste files and folders (clipboard in memory; paste creates
+      real copies on disk), cut maybe. (Cut implemented via move.)
+- [x] Multi-select (Ctrl/Shift click) for open/delete/copy groups.
+      (Open acts on the anchor item and reports the group size;
+      Ctrl+A selects all.)
+- [x] Recycle Bin: delete moves entries to `/.recycle` with original
       path recorded; Restore and Empty-bin actions that really work.
-- [ ] Regression + proof (create/copy/delete/restore across reboot).
+- [x] Regression + proof (create/copy/delete/restore across reboot).
 
 ## Stage 11 — Control Panel, wallpapers/themes, Task Manager
 

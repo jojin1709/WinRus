@@ -11,6 +11,12 @@ static mut SHIFT: bool = false;
 static mut CAPS: bool = false;
 static mut CTRL: bool = false;
 static mut ALT: bool = false;
+
+fn push_mods() {
+    let s = unsafe { *core::ptr::addr_of!(SHIFT) };
+    let c = unsafe { *core::ptr::addr_of!(CTRL) };
+    wm::set_mods(s, c);
+}
 static mut EXTENDED: bool = false;
 static mut BREAK_NEXT: bool = false;
 
@@ -85,6 +91,7 @@ pub fn on_scancode(code: u8) {
         if code == 0x14 {
             // Extended (right) Ctrl make/break.
             unsafe { *core::ptr::addr_of_mut!(CTRL) = !is_break };
+            push_mods();
             return;
         }
         if code == 0x11 {
@@ -114,6 +121,7 @@ pub fn on_scancode(code: u8) {
         if code == 0x14 {
             unsafe { *core::ptr::addr_of_mut!(CTRL) = false };
         }
+        push_mods();
         if code == 0x11 {
             unsafe { *core::ptr::addr_of_mut!(ALT) = false };
             wm::on_alt_release();
@@ -122,10 +130,12 @@ pub fn on_scancode(code: u8) {
     }
     if code == 0x12 || code == 0x59 {
         unsafe { *core::ptr::addr_of_mut!(SHIFT) = true };
+        push_mods();
         return;
     }
     if code == 0x14 {
         unsafe { *core::ptr::addr_of_mut!(CTRL) = true };
+        push_mods();
         return;
     }
     if code == 0x11 {

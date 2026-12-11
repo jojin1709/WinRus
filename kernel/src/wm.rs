@@ -331,6 +331,13 @@ pub struct WindowManager {
     // Explorer state.
     explorer_dir: usize,
     explorer_sel: Option<usize>,
+    explorer_multi: Vec<usize>,
+    explorer_view_icons: bool,
+    clipboard: Vec<usize>,
+    clipboard_cut: bool,
+    confirm_empty: bool,
+    mods_shift: bool,
+    mods_ctrl: bool,
     explorer_scroll: usize,
     explorer_prompt: Option<PromptKind>,
     prompt_buf: Vec<char>,
@@ -413,6 +420,13 @@ impl WindowManager {
             hover_task: None,
             explorer_dir: 0,
             explorer_sel: None,
+            explorer_multi: Vec::new(),
+            explorer_view_icons: false,
+            clipboard: Vec::new(),
+            clipboard_cut: false,
+            confirm_empty: false,
+            mods_shift: false,
+            mods_ctrl: false,
             explorer_scroll: 0,
             explorer_prompt: None,
             prompt_buf: Vec::new(),
@@ -2204,6 +2218,13 @@ pub fn on_key_char(ch: char, ctrl: bool) {
                     redraw_term_cmdline(d, wm, &win);
                     d.present();
                 }
+            } else if ch == 'a' && kind == Some(WinKind::Explorer) {
+                let entries = explorer_entries(wm);
+                wm.explorer_multi = entries.iter().map(|e| e.0).collect();
+                wm.explorer_sel = entries.first().map(|e| e.0);
+                wm.explorer_msg = alloc::format!("Selected {} item(s)", wm.explorer_multi.len());
+                serial_println!("WM explorer select-all {}", wm.explorer_multi.len());
+                compose(d, wm);
             }
             return;
         }
@@ -2561,19 +2582,154 @@ pub fn on_escape() {
 
 // ------------------------------------------------------- Milestone 6: files
 
-fn explorer_btn_rect(i: usize, win: &Window) -> (i32, i32, i32, i32) {
-    let (cx, cy, _, _) = win.client_rect();
-    (cx + 8 + (i as i32) * 112, cy + 32, 104, 28)
+// Stage 10 layout: sidebar (140px) + main area. Toolbar two rows,
+// prompt bar, message line, then the entry list / icon grid.
+const EXP_SIDEBAR_W: i32 = 140;
+const EXP_MAIN_X_OFF: i32 = 156;
+const EXP_BTN_PITCH: i32 = 88;
+const EXP_BTN_W: i32 = 82;
+const EXP_BTN_H: i32 = 26;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExpBtn {
+    Open,
+    NewFolder,
+    NewFile,
+    Rename,
+    Delete,
+    Copy,
+    Paste,
+    Cut,
+    View,
+    Restore,
+    Empty,
 }
+
+fn explorer_in_trash(wm: &WindowManager) -> bool {
+    crate::fs::path_of(wm.explorer_dir).starts_with("/.recycle")
+}
+
+fn explorer_entries(wm: &WindowManager) -> Vec<(usize, String, bool, u32)> {
+    let recycle = crate::fs::recycle_dir().unwrap_or(usize::MAX);
+    crate::fs::list(wm.explorer_dir)
+        .into_iter()
+        .filter(|(idx, _, _, _)| *idx != recycle)
+        .collect()
+}
+
+fn explorer_navigate(wm: &mut WindowManager, dir: usize) {
+    wm.explorer_dir = dir;
+    wm.explorer_sel = None;
+    wm.explorer_multi.clear();
+    wm.explorer_scroll = 0;
+    wm.confirm_delete = None;
+    wm.confirm_empty = false;
+    wm.explorer_prompt = None;
+    wm.explorer_msg.clear();
+    let p = crate::fs::path_of(dir);
+    serial_println!("WM explorer cd {p}");
+}
+
+fn select_single(wm: &mut WindowManager, idx: usize) {
+    wm.explorer_sel = Some(idx);
+    wm.explorer_multi.clear();
+    wm.explorer_multi.push(idx);
+}
+
+/// Entries the toolbar acts on: the multi-selection, else the anchor.
+fn explorer_targets(wm: &WindowManager) -> Vec<usize> {
+    if !wm.explorer_multi.is_empty() {
+        wm.explorer_multi.clone()
+    } else if let Some(sel) = wm.explorer_sel {
+        alloc::vec![sel]
+    } else {
+        Vec::new()
+    }
+}
+
+/// (x, y, w, h) per sidebar row: Home, Recycle Bin, then folder rows
+/// (None = ".." parent row, shown when below root).
+fn sidebar_layout(wm: &WindowManager, win: &Window) -> ((i32, i32, i32, i32), (i32, i32, i32, i32), Vec<(Option<usize>, (i32, i32, i32, i32))>) {
+    let (cx, cy, _, _) = win.client_rect();
+    let sx = cx + 8;
+    let sy = cy + 32;
+    let home = (sx, sy, EXP_SIDEBAR_W, 26);
+    let recycle = (sx, sy + 28, EXP_SIDEBAR_W, 26);
+    let mut rows: Vec<(Option<usize>, (i32, i32, i32, i32))> = Vec::new();
+    let mut ry = sy + 84;
+    if wm.explorer_dir != 0 {
+        rows.push((None, (sx, ry, EXP_SIDEBAR_W, 24)));
+        ry += 24;
+    }
+    let bin = crate::fs::recycle_dir().unwrap_or(usize::MAX);
+    for (idx, _name, is_dir, _) in crate::fs::list(wm.explorer_dir) {
+        if is_dir && idx != bin {
+            rows.push((Some(idx), (sx, ry, EXP_SIDEBAR_W, 24)));
+            ry += 24;
+        }
+    }
+    (home, recycle, rows)
+}
+
+fn explorer_buttons(wm: &WindowManager, win: &Window) -> Vec<(i32, i32, i32, i32, ExpBtn, String)> {
+    let (cx, cy, _, _) = win.client_rect();
+    let x0 = cx + EXP_MAIN_X_OFF;
+    let mut out: Vec<(i32, i32, i32, i32, ExpBtn, String)> = Vec::new();
+    let row1: [(ExpBtn, &str); 5] = [
+        (ExpBtn::Open, "Open"),
+        (ExpBtn::NewFolder, "Folder"),
+        (ExpBtn::NewFile, "File"),
+        (ExpBtn::Rename, "Rename"),
+        (ExpBtn::Delete, "Delete"),
+    ];
+    for (i, (btn, label)) in row1.iter().enumerate() {
+        out.push((x0 + (i as i32) * EXP_BTN_PITCH, cy + 32, EXP_BTN_W, EXP_BTN_H, *btn, String::from(*label)));
+    }
+    let view_label = if wm.explorer_view_icons { "V: Icons" } else { "V: List" };
+    if explorer_in_trash(wm) {
+        let row2: [(ExpBtn, &str); 4] = [
+            (ExpBtn::Restore, "Restore"),
+            (ExpBtn::Empty, "Empty"),
+            (ExpBtn::Copy, "Copy"),
+            (ExpBtn::View, view_label),
+        ];
+        for (i, (btn, label)) in row2.iter().enumerate() {
+            let l = if *btn == ExpBtn::View { String::from(view_label) } else { String::from(*label) };
+            out.push((x0 + (i as i32) * EXP_BTN_PITCH, cy + 62, EXP_BTN_W, EXP_BTN_H, *btn, l));
+        }
+    } else {
+        let row2: [(ExpBtn, &str); 4] = [
+            (ExpBtn::Copy, "Copy"),
+            (ExpBtn::Paste, "Paste"),
+            (ExpBtn::Cut, "Cut"),
+            (ExpBtn::View, view_label),
+        ];
+        for (i, (btn, label)) in row2.iter().enumerate() {
+            let l = if *btn == ExpBtn::View { String::from(view_label) } else { String::from(*label) };
+            out.push((x0 + (i as i32) * EXP_BTN_PITCH, cy + 62, EXP_BTN_W, EXP_BTN_H, *btn, l));
+        }
+    }
+    out
+}
+
 fn explorer_list_top(win: &Window) -> i32 {
-    win.client_rect().1 + 122
+    win.client_rect().1 + 140
+}
+
+pub fn set_mods(shift: bool, ctrl: bool) {
+    crate::display::with_display(|_| {
+        let wm = unsafe { wm_mut() };
+        wm.mods_shift = shift;
+        wm.mods_ctrl = ctrl;
+    });
 }
 
 fn draw_explorer_prompt_bar(d: &mut Display, wm: &WindowManager, win: &Window) {
     let (cx, cy, cw, _) = win.client_rect();
-    let (bx, by, bw) = (cx + 8, cy + 66, cw - 16);
+    let mp = cx + EXP_MAIN_X_OFF;
+    let (bx, by, bw) = (mp, cy + 94, (cw.max(0) - EXP_MAIN_X_OFF - 8).max(0));
     if let Some(kind) = wm.explorer_prompt {
-        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 26, (40, 48, 70));
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 24, (40, 48, 70));
         let label = match kind {
             PromptKind::NewFolder => "New folder name: ",
             PromptKind::NewFile => "New file name: ",
@@ -2583,15 +2739,19 @@ fn draw_explorer_prompt_bar(d: &mut Display, wm: &WindowManager, win: &Window) {
         s.extend(wm.prompt_buf.iter());
         s.push('_');
         d.draw_text((bx + 8) as usize, (by + 5) as usize, &s, PAPER, 2);
+    } else if wm.confirm_empty {
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 24, (90, 30, 26));
+        let shown = "Empty the Recycle Bin permanently? Click Empty again to confirm.";
+        d.draw_text((bx + 8) as usize, (by + 5) as usize, shown, (255, 210, 200), 1);
     } else if let Some(idx) = wm.confirm_delete {
-        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 26, (90, 30, 26));
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 24, (90, 30, 26));
         let name = crate::fs::entry_name(idx);
         let msg = alloc::format!("Delete {}? Click Delete again to confirm.", name);
         let max_chars = ((bw - 16) / 8).max(0) as usize;
         let shown: String = msg.chars().take(max_chars).collect();
         d.draw_text((bx + 8) as usize, (by + 9) as usize, &shown, (255, 210, 200), 1);
     } else {
-        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 26, CLIENT_BG);
+        d.fill_rect(bx.max(0) as usize, by as usize, bw.max(0) as usize, 24, CLIENT_BG);
     }
 }
 
@@ -2601,51 +2761,121 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
         d.draw_text((cx + 16) as usize, (cy + 16) as usize, "No disk attached (winrus-disk.img)", RED, 2);
         return;
     }
+    let main_x = cx + EXP_MAIN_X_OFF;
+    let main_w = (cw - EXP_MAIN_X_OFF - 8).max(0);
     // Path bar.
     d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, 26, (30, 36, 54));
     let path = crate::fs::path_of(wm.explorer_dir);
     d.draw_text((cx + 10) as usize, (cy + 5) as usize, &path, PAPER, 2);
-    // Buttons.
-    for (i, label) in ["Open", "New Folder", "New File", "Rename", "Delete"].iter().enumerate() {
-        let (bx, by, bw, bh) = explorer_btn_rect(i, win);
-        let armed = i == 4 && wm.confirm_delete.is_some();
+    // Sidebar: Home / Recycle Bin / folders in current path.
+    let (home_r, recycle_r, folder_rows) = sidebar_layout(wm, win);
+    let sx = cx + 8;
+    let storage_top = cy + ch - 78;
+    d.fill_rect(sx.max(0) as usize, (cy + 32).max(0) as usize, EXP_SIDEBAR_W as usize, (ch - 40).max(0) as usize, (26, 32, 48));
+    d.outline_rect(sx.max(0) as usize, (cy + 32).max(0) as usize, EXP_SIDEBAR_W as usize, (ch - 40).max(0) as usize, (70, 82, 110), 1);
+    let side_row = |d: &mut Display, r: (i32, i32, i32, i32), label: &str, active: bool| {
+        if active {
+            d.blend_rect(r.0.max(0) as usize, r.1.max(0) as usize, r.2 as usize, r.3 as usize, WHITE, 55);
+        }
+        d.draw_text((r.0 + 8).max(0) as usize, (r.1 + 5).max(0) as usize, label, PAPER, 1);
+    };
+    side_row(d, home_r, "Home", wm.explorer_dir == 0);
+    let bin_count = crate::fs::recycle_dir().map(|b| crate::fs::list(b).len()).unwrap_or(0);
+    let bin_label = alloc::format!("Recycle Bin ({bin_count})");
+    side_row(d, recycle_r, &bin_label, explorer_in_trash(wm));
+    d.fill_rect(sx.max(0) as usize, (cy + 90).max(0) as usize, EXP_SIDEBAR_W as usize, 1, (70, 82, 110));
+    d.draw_text((sx + 8).max(0) as usize, (cy + 96).max(0) as usize, "Folders", DIM, 1);
+    for (dir_idx, r) in folder_rows.iter() {
+        if r.1 + r.3 > storage_top {
+            break;
+        }
+        let label = match dir_idx {
+            None => String::from(".."),
+            Some(i) => crate::fs::entry_name(*i),
+        };
+        side_row(d, *r, &label, false);
+    }
+    // Storage summary (real numbers from the filesystem).
+    let (used_e, total_e, used_s, total_s) = crate::fs::stats();
+    let pct = if total_s > 0 { (used_s * 100 / total_s) as i32 } else { 0 };
+    d.draw_text(sx.max(0) as usize, storage_top.max(0) as usize, &alloc::format!("Disk {pct}% used"), DIM, 1);
+    d.fill_rect(sx.max(0) as usize, (storage_top + 16).max(0) as usize, 124, 8, (52, 60, 80));
+    let fill_w = (124 * pct / 100).max(0) as usize;
+    if fill_w > 0 {
+        d.fill_rect(sx.max(0) as usize, (storage_top + 16).max(0) as usize, fill_w, 8, (120, 255, 190));
+    }
+    d.draw_text(sx.max(0) as usize, (storage_top + 30).max(0) as usize, &alloc::format!("{used_e}/{total_e} entries"), DIM, 1);
+    // Toolbar buttons (two rows, layout shared with click handling).
+    for (bx, by, bw, bh, btn, label) in explorer_buttons(wm, win) {
+        let armed = (btn == ExpBtn::Delete && wm.confirm_delete.is_some())
+            || (btn == ExpBtn::Empty && wm.confirm_empty);
         d.fill_rect(bx as usize, by as usize, bw as usize, bh as usize, if armed { (150, 50, 44) } else { (52, 60, 80) });
         d.outline_rect(bx as usize, by as usize, bw as usize, bh as usize, (130, 140, 170), 1);
-        d.draw_text((bx + 10) as usize, (by + 10) as usize, label, PAPER, 1);
+        d.draw_text((bx + 8) as usize, (by + 9) as usize, &label, PAPER, 1);
     }
     draw_explorer_prompt_bar(d, wm, win);
     if !wm.explorer_msg.is_empty() {
-        let max_chars = ((cw - 16) / 8).max(0) as usize;
+        let max_chars = ((main_w - 8) / 8).max(0) as usize;
         let shown: String = wm.explorer_msg.chars().take(max_chars).collect();
-        d.draw_text((cx + 8) as usize, (cy + 100) as usize, &shown, DIM, 1);
+        d.draw_text(main_x.max(0) as usize, (cy + 122) as usize, &shown, DIM, 1);
     }
-    // Entry list.
-    let entries = crate::fs::list(wm.explorer_dir);
+    // Entries: details list or icon grid.
+    let entries = explorer_entries(wm);
     let top = explorer_list_top(win);
     if entries.is_empty() {
-        d.draw_text((cx + 16) as usize, top as usize, "(empty folder)", DIM, 2);
+        let msg = if explorer_in_trash(wm) { "(recycle bin is empty)" } else { "(empty folder)" };
+        d.draw_text((main_x + 8).max(0) as usize, top as usize, msg, DIM, 2);
+        return;
+    }
+    if wm.explorer_view_icons {
+        let cols = (main_w / 88).max(1);
+        for (vi, (idx, name, is_dir, _size)) in entries.iter().enumerate() {
+            let col = (vi % cols as usize) as i32;
+            let row = (vi / cols as usize) as i32;
+            let tx = main_x + col * 88;
+            let ty = top + row * 92;
+            if ty + 88 > cy + ch - 4 {
+                break;
+            }
+            if wm.explorer_multi.contains(idx) {
+                d.blend_rect(tx.max(0) as usize, ty.max(0) as usize, 80, 84, WHITE, 45);
+            }
+            if *is_dir {
+                d.fill_rect((tx + 22) as usize, (ty + 12) as usize, 22, 8, (255, 176, 66));
+                d.fill_rect((tx + 16) as usize, (ty + 20) as usize, 48, 30, (255, 190, 90));
+                d.outline_rect((tx + 16) as usize, (ty + 20) as usize, 48, 30, (160, 96, 24), 1);
+            } else {
+                d.outline_rect((tx + 24) as usize, (ty + 10) as usize, 32, 42, (120, 255, 190), 1);
+                d.fill_rect((tx + 30) as usize, (ty + 20) as usize, 20, 3, (120, 255, 190));
+                d.fill_rect((tx + 30) as usize, (ty + 30) as usize, 20, 3, (120, 255, 190));
+                d.fill_rect((tx + 30) as usize, (ty + 40) as usize, 14, 3, (120, 255, 190));
+            }
+            let label: String = name.chars().take(10).collect();
+            let lw = (label.len() * 7) as i32;
+            d.draw_text((tx + 40 - lw / 2).max(tx) as usize, (ty + 62) as usize, &label, PAPER, 1);
+        }
         return;
     }
     let visible = (((cy + ch - 8) - top) / 22).max(0) as usize;
     let start = wm.explorer_scroll.min(entries.len());
     for (vi, (idx, name, is_dir, size)) in entries.iter().skip(start).take(visible.max(1)).enumerate() {
         let ry = top + (vi as i32) * 22;
-        if wm.explorer_sel == Some(*idx) {
-            d.blend_rect((cx + 8) as usize, ry as usize, (cw - 16).max(0) as usize, 20, WHITE, 45);
+        if wm.explorer_multi.contains(idx) {
+            d.blend_rect(main_x.max(0) as usize, ry as usize, main_w.max(0) as usize, 20, WHITE, 45);
         }
         if *is_dir {
-            d.fill_rect((cx + 12) as usize, (ry + 4) as usize, 18, 6, (255, 176, 66));
-            d.fill_rect((cx + 10) as usize, (ry + 8) as usize, 26, 10, (255, 176, 66));
+            d.fill_rect((main_x + 4) as usize, (ry + 4) as usize, 18, 6, (255, 176, 66));
+            d.fill_rect((main_x + 2) as usize, (ry + 8) as usize, 26, 10, (255, 176, 66));
         } else {
-            d.outline_rect((cx + 12) as usize, (ry + 2) as usize, 16, 18, (120, 255, 190), 1);
-            d.fill_rect((cx + 15) as usize, (ry + 6) as usize, 10, 2, (120, 255, 190));
-            d.fill_rect((cx + 15) as usize, (ry + 11) as usize, 10, 2, (120, 255, 190));
+            d.outline_rect((main_x + 4) as usize, (ry + 2) as usize, 16, 18, (120, 255, 190), 1);
+            d.fill_rect((main_x + 7) as usize, (ry + 6) as usize, 10, 2, (120, 255, 190));
+            d.fill_rect((main_x + 7) as usize, (ry + 11) as usize, 10, 2, (120, 255, 190));
         }
-        d.draw_text((cx + 44) as usize, (ry + 2) as usize, name, PAPER, 2);
+        d.draw_text((main_x + 36) as usize, (ry + 2) as usize, name, PAPER, 2);
         if !*is_dir {
             let sz = alloc::format!("{} B", size);
             let tw = (sz.len() * 8) as i32;
-            d.draw_text((cx + cw - 12 - tw).max(cx) as usize, (ry + 6) as usize, &sz, DIM, 1);
+            d.draw_text((main_x + main_w - 12 - tw).max(main_x) as usize, (ry + 6) as usize, &sz, DIM, 1);
         }
     }
 }
@@ -3257,96 +3487,315 @@ fn explorer_open_selected(d: &mut Display, wm: &mut WindowManager) {
         return;
     };
     if crate::fs::is_dir(sel) {
-        wm.explorer_dir = sel;
-        wm.explorer_sel = None;
-        wm.explorer_scroll = 0;
-        wm.confirm_delete = None;
-        wm.explorer_msg.clear();
-        let p = crate::fs::path_of(sel);
-        serial_println!("WM explorer cd {p}");
+        explorer_navigate(wm, sel);
     } else {
+        let n = wm.explorer_multi.len();
         open_notepad_file(wm, sel);
+        if n > 1 {
+            wm.explorer_msg = alloc::format!("Opened first of {n} selected items");
+        }
     }
+}
+
+fn explorer_entry_click(d: &mut Display, wm: &mut WindowManager, eidx: usize, entries: &[(usize, String, bool, u32)]) {
+    let _ = d;
+    let now = wm.packet_count;
+    let dbl = wm
+        .last_list_click
+        .map(|(li, lt)| li == eidx && now.wrapping_sub(lt) <= 800)
+        .unwrap_or(false);
+    wm.last_list_click = Some((eidx, now));
+    wm.confirm_delete = None;
+    wm.confirm_empty = false;
+    if wm.mods_shift {
+        let order: Vec<usize> = entries.iter().map(|e| e.0).collect();
+        let anchor = wm.explorer_sel.unwrap_or(eidx);
+        let a_pos = order.iter().position(|&i| i == anchor).unwrap_or(0);
+        let b_pos = order.iter().position(|&i| i == eidx).unwrap_or(0);
+        let (lo, hi) = (a_pos.min(b_pos), a_pos.max(b_pos));
+        wm.explorer_multi = order[lo..=hi].to_vec();
+        wm.explorer_sel = Some(eidx);
+        serial_println!("WM explorer range-select {}", wm.explorer_multi.len());
+    } else if wm.mods_ctrl {
+        if wm.explorer_multi.contains(&eidx) {
+            wm.explorer_multi.retain(|&i| i != eidx);
+        } else {
+            wm.explorer_multi.push(eidx);
+        }
+        wm.explorer_sel = Some(eidx);
+        serial_println!("WM explorer multi-select {}", wm.explorer_multi.len());
+    } else {
+        select_single(wm, eidx);
+        if dbl {
+            if crate::fs::is_dir(eidx) {
+                explorer_navigate(wm, eidx);
+            } else {
+                open_notepad_file(wm, eidx);
+            }
+        }
+    }
+}
+
+fn explorer_toolbar_click(d: &mut Display, wm: &mut WindowManager, btn: ExpBtn) {
+    let in_trash = explorer_in_trash(wm);
+    match btn {
+        ExpBtn::Open => explorer_open_selected(d, wm),
+        ExpBtn::NewFolder | ExpBtn::NewFile => {
+            if in_trash {
+                wm.explorer_msg = alloc::string::String::from("Cannot create items in the Recycle Bin");
+            } else {
+                wm.explorer_prompt = Some(if btn == ExpBtn::NewFolder {
+                    PromptKind::NewFolder
+                } else {
+                    PromptKind::NewFile
+                });
+                wm.prompt_buf.clear();
+                wm.confirm_delete = None;
+                wm.confirm_empty = false;
+            }
+        }
+        ExpBtn::Rename => {
+            let targets = explorer_targets(wm);
+            if targets.len() == 1 {
+                wm.explorer_prompt = Some(PromptKind::Rename(targets[0]));
+                wm.prompt_buf.clear();
+                wm.confirm_delete = None;
+                wm.confirm_empty = false;
+            } else if targets.is_empty() {
+                wm.explorer_msg = alloc::string::String::from("Nothing selected");
+            } else {
+                wm.explorer_msg = alloc::string::String::from("Select exactly one item to rename");
+            }
+        }
+        ExpBtn::Delete => {
+            let targets = explorer_targets(wm);
+            if targets.is_empty() {
+                wm.explorer_msg = alloc::string::String::from("Nothing selected");
+            } else if wm.confirm_delete == wm.explorer_sel && wm.explorer_sel.is_some() {
+                let mut ok = 0usize;
+                let mut first_err = "";
+                for t in &targets {
+                    let r = if in_trash {
+                        crate::fs::delete_permanent(*t)
+                    } else {
+                        crate::fs::trash(*t)
+                    };
+                    match r {
+                        Ok(()) => ok += 1,
+                        Err(e) => {
+                            if first_err.is_empty() {
+                                first_err = e;
+                            }
+                        }
+                    }
+                }
+                serial_println!(
+                    "WM explorer-delete {ok} items ({})",
+                    if in_trash { "permanent" } else { "trashed" }
+                );
+                wm.explorer_msg = if ok == targets.len() {
+                    if in_trash {
+                        alloc::format!("Deleted {ok} item(s) permanently")
+                    } else {
+                        alloc::format!("Moved {ok} item(s) to Recycle Bin")
+                    }
+                } else if ok > 0 {
+                    alloc::format!("Deleted {ok}/{} items ({first_err})", targets.len())
+                } else {
+                    alloc::string::String::from(first_err)
+                };
+                wm.explorer_sel = None;
+                wm.explorer_multi.clear();
+                wm.confirm_delete = None;
+            } else {
+                wm.confirm_delete = wm.explorer_sel;
+                wm.confirm_empty = false;
+                wm.explorer_msg = alloc::format!(
+                    "Delete {} item(s)? Click Delete again to confirm.",
+                    targets.len()
+                );
+            }
+        }
+        ExpBtn::Copy | ExpBtn::Cut => {
+            let targets = explorer_targets(wm);
+            if targets.is_empty() {
+                wm.explorer_msg = alloc::string::String::from("Nothing selected");
+            } else if btn == ExpBtn::Cut && in_trash {
+                wm.explorer_msg = alloc::string::String::from("Use Restore in the Recycle Bin");
+            } else {
+                let n = targets.len();
+                wm.clipboard = targets;
+                wm.clipboard_cut = btn == ExpBtn::Cut;
+                wm.explorer_msg = alloc::format!(
+                    "{} {n} item(s)",
+                    if wm.clipboard_cut { "Cut" } else { "Copied" }
+                );
+                serial_println!(
+                    "WM explorer {} {n}",
+                    if wm.clipboard_cut { "cut" } else { "copy" }
+                );
+            }
+        }
+        ExpBtn::Paste => {
+            if in_trash {
+                wm.explorer_msg = alloc::string::String::from("Cannot paste into the Recycle Bin");
+            } else if wm.clipboard.is_empty() {
+                wm.explorer_msg = alloc::string::String::from("Clipboard is empty");
+            } else {
+                let items = wm.clipboard.clone();
+                let cut = wm.clipboard_cut;
+                let mut ok = 0usize;
+                let mut first_err = "";
+                for t in &items {
+                    let r = if cut {
+                        crate::fs::move_entry(*t, wm.explorer_dir).map(|_| ())
+                    } else {
+                        crate::fs::copy_entry(*t, wm.explorer_dir).map(|_| ())
+                    };
+                    match r {
+                        Ok(()) => ok += 1,
+                        Err(e) => {
+                            if first_err.is_empty() {
+                                first_err = e;
+                            }
+                        }
+                    }
+                }
+                serial_println!(
+                    "WM explorer paste {ok} of {} ({})",
+                    items.len(),
+                    if cut { "cut" } else { "copy" }
+                );
+                wm.explorer_msg = if ok == items.len() {
+                    alloc::format!("Pasted {ok} item(s)")
+                } else if ok > 0 {
+                    alloc::format!("Pasted {ok}/{} items ({first_err})", items.len())
+                } else {
+                    alloc::string::String::from(first_err)
+                };
+                if cut {
+                    wm.clipboard.clear();
+                    wm.clipboard_cut = false;
+                }
+                wm.explorer_multi.clear();
+                wm.explorer_sel = None;
+            }
+        }
+        ExpBtn::View => {
+            wm.explorer_view_icons = !wm.explorer_view_icons;
+            serial_println!(
+                "WM explorer view {}",
+                if wm.explorer_view_icons { "icons" } else { "list" }
+            );
+        }
+        ExpBtn::Restore => {
+            let targets = explorer_targets(wm);
+            if targets.is_empty() {
+                wm.explorer_msg = alloc::string::String::from("Nothing selected");
+            } else {
+                let mut ok = 0usize;
+                let mut first_err = "";
+                for t in &targets {
+                    match crate::fs::restore(*t) {
+                        Ok(()) => ok += 1,
+                        Err(e) => {
+                            if first_err.is_empty() {
+                                first_err = e;
+                            }
+                        }
+                    }
+                }
+                serial_println!("WM explorer restore {ok} of {}", targets.len());
+                wm.explorer_msg = if ok == targets.len() {
+                    alloc::format!("Restored {ok} item(s)")
+                } else if ok > 0 {
+                    alloc::format!("Restored {ok}/{} items ({first_err})", targets.len())
+                } else {
+                    alloc::string::String::from(first_err)
+                };
+                wm.explorer_sel = None;
+                wm.explorer_multi.clear();
+            }
+        }
+        ExpBtn::Empty => {
+            if wm.confirm_empty {
+                match crate::fs::empty_trash() {
+                    Ok(n) => {
+                        serial_println!("WM explorer empty-trash {n}");
+                        wm.explorer_msg = alloc::format!("Recycle Bin emptied ({n} items)");
+                    }
+                    Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+                }
+                wm.confirm_empty = false;
+                wm.explorer_sel = None;
+                wm.explorer_multi.clear();
+            } else {
+                wm.confirm_empty = true;
+                wm.confirm_delete = None;
+            }
+        }
+    }
+    let _ = d;
 }
 
 fn explorer_client_click(d: &mut Display, wm: &mut WindowManager, _win_id: u32, x: i32, y: i32) {
     let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Explorer).cloned() else { return };
-    // Buttons row.
-    for i in 0..5 {
-        if in_rect(x, y, explorer_btn_rect(i, &win)) {
-            match i {
-                0 => explorer_open_selected(d, wm),
-                1 => {
-                    wm.explorer_prompt = Some(PromptKind::NewFolder);
-                    wm.prompt_buf.clear();
-                    wm.confirm_delete = None;
-                }
-                2 => {
-                    wm.explorer_prompt = Some(PromptKind::NewFile);
-                    wm.prompt_buf.clear();
-                    wm.confirm_delete = None;
-                }
-                3 => {
-                    if let Some(sel) = wm.explorer_sel {
-                        wm.explorer_prompt = Some(PromptKind::Rename(sel));
-                        wm.prompt_buf.clear();
-                        wm.confirm_delete = None;
-                    } else {
-                        wm.explorer_msg = alloc::string::String::from("Nothing selected");
-                    }
-                }
-                _ => {
-                    // Delete with confirmation.
-                    if let Some(sel) = wm.explorer_sel {
-                        if wm.confirm_delete == Some(sel) {
-                            match crate::fs::delete(sel) {
-                                Ok(()) => {
-                                    wm.explorer_msg = alloc::format!("Deleted {}", crate::fs::entry_name(sel));
-                                    wm.explorer_sel = None;
-                                }
-                                Err(e) => {
-                                    wm.explorer_msg = alloc::string::String::from(e);
-                                }
-                            }
-                            wm.confirm_delete = None;
-                        } else {
-                            wm.confirm_delete = Some(sel);
-                        }
-                    } else {
-                        wm.explorer_msg = alloc::string::String::from("Nothing selected");
-                    }
-                }
-            }
+    let (cx, _cy, cw, _ch) = win.client_rect();
+    // Sidebar navigation.
+    let (home_r, recycle_r, folder_rows) = sidebar_layout(wm, &win);
+    if in_rect(x, y, home_r) {
+        explorer_navigate(wm, 0);
+        compose(d, wm);
+        return;
+    }
+    if in_rect(x, y, recycle_r) {
+        match crate::fs::ensure_recycle_dir() {
+            Ok(b) => explorer_navigate(wm, b),
+            Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+        }
+        compose(d, wm);
+        return;
+    }
+    for (dir_idx, r) in folder_rows.iter() {
+        if in_rect(x, y, *r) {
+            let dest = match dir_idx {
+                None => crate::fs::parent_of(wm.explorer_dir),
+                Some(i) => *i,
+            };
+            explorer_navigate(wm, dest);
             compose(d, wm);
             return;
         }
     }
-    // List rows.
+    // Toolbar buttons.
+    for (bx, by, bw, bh, btn, _label) in explorer_buttons(wm, &win) {
+        if in_rect(x, y, (bx, by, bw, bh)) {
+            explorer_toolbar_click(d, wm, btn);
+            compose(d, wm);
+            return;
+        }
+    }
+    // Entries (details rows or icon tiles).
     let top = explorer_list_top(&win);
-    if y >= top {
-        let vi = ((y - top) / 22).max(0) as usize;
-        let entries = crate::fs::list(wm.explorer_dir);
-        let idx = wm.explorer_scroll + vi;
-        if idx < entries.len() {
-            let (eidx, _name, is_dir, _) = entries[idx].clone();
-            let tick = wm.tick_count;
-            let dbl = wm
-                .last_list_click
-                .map(|(li, lt)| li == eidx && tick <= lt + 1)
-                .unwrap_or(false);
-            wm.last_list_click = Some((eidx, tick));
-            wm.explorer_sel = Some(eidx);
-            wm.confirm_delete = None;
-            if dbl {
-                if is_dir {
-                    wm.explorer_dir = eidx;
-                    wm.explorer_scroll = 0;
-                    wm.explorer_msg.clear();
-                    let p = crate::fs::path_of(eidx);
-                    serial_println!("WM explorer cd {p}");
-                } else {
-                    open_notepad_file(wm, eidx);
-                }
+    let main_x = cx + EXP_MAIN_X_OFF;
+    let main_w = (cw - EXP_MAIN_X_OFF - 8).max(0);
+    if x >= main_x && y >= top {
+        let entries = explorer_entries(wm);
+        let hit: Option<usize> = if wm.explorer_view_icons {
+            let cols = (main_w / 88).max(1) as usize;
+            let col = ((x - main_x) / 88).max(0) as usize;
+            let row = ((y - top) / 92).max(0) as usize;
+            entries.get(row * cols + col).map(|e| e.0)
+        } else {
+            let vi = ((y - top) / 22).max(0) as usize;
+            entries.get(wm.explorer_scroll + vi).map(|e| e.0)
+        };
+        match hit {
+            Some(eidx) => explorer_entry_click(d, wm, eidx, &entries),
+            None => {
+                wm.explorer_sel = None;
+                wm.explorer_multi.clear();
+                wm.confirm_delete = None;
             }
         }
     }
@@ -3361,7 +3810,7 @@ fn explorer_prompt_confirm(d: &mut Display, wm: &mut WindowManager) {
         PromptKind::NewFolder => match crate::fs::create(wm.explorer_dir, &name, true) {
             Ok(idx) => {
                 wm.explorer_msg = alloc::format!("Created folder {name}");
-                wm.explorer_sel = Some(idx);
+                select_single(wm, idx);
             }
             Err(e) => wm.explorer_msg = alloc::string::String::from(e),
         },
