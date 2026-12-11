@@ -13,9 +13,16 @@
 //! save/restore on the back buffer) also lives here; the window manager
 //! (`wm.rs`) owns windows, taskbar and start menu.
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use bootloader_api::info::{FrameBufferInfo, PixelFormat};
 use core::ptr::addr_of_mut;
+use fontdue::{Font as TtfFont, FontSettings};
+
+const NOTO_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+// Note: no separate bold font file is loaded (boot-time saving); the
+// "bold" slot reuses the regular face (titles remain clearly readable).
+const MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
 use crate::serial_println;
 
@@ -51,12 +58,34 @@ const CURSOR_BITMAP: [&str; CURSOR_H] = [
     "#............",
 ];
 
-pub fn glyph_for(c: char) -> [u8; 8] {
-    font8x8::BASIC_UNICODE
-        .iter()
-        .find(|entry| entry.0 == c)
-        .map(|entry| entry.1)
-        .unwrap_or([0; 8])
+#[derive(Clone)]
+struct Glyph {
+    w: u16,
+    h: u16,
+    xmin: i16,
+    ymin: i16,
+    advance: f32,
+    alpha: Vec<u8>,
+}
+
+/// Map the historical integer text "scale" used by call sites to a
+/// TrueType pixel size.
+fn scale_to_px(scale: usize) -> u16 {
+    match scale {
+        1 => 14,
+        2 => 18,
+        3 => 24,
+        4 => 30,
+        6 => 54,
+        _ => (scale * 8) as u16,
+    }
+}
+
+fn load_font(bytes: &'static [u8]) -> TtfFont {
+    crate::serial_println!("font: parsing {} bytes", bytes.len());
+    let f = TtfFont::from_bytes(bytes, FontSettings::default()).expect("embedded TrueType font failed to load");
+    crate::serial_println!("font: parsed ok");
+    f
 }
 
 fn lerp(a: u8, b: u8, num: i32, den: i32) -> u8 {
@@ -82,16 +111,36 @@ fn isqrt(n: u32) -> u32 {
     r
 }
 
+/// Corner inset for a rounded rect row `dy` pixels from the nearest
+/// rounded edge (0 = top/left row of the corner band).
+fn rounded_inset(dy: i32, r: i32) -> i32 {
+    if r <= 0 || dy >= r {
+        0
+    } else {
+        r - isqrt(((r * r - (r - dy) * (r - dy)).max(0)) as u32) as i32
+    }
+}
+
 pub struct Display {
     front: &'static mut [u8],
     back: Vec<u8>,
     wallpaper: Vec<u8>,
+    /// Logical drawing size (capped at 1920x1080).
     width: usize,
     height: usize,
+    real_width: usize,
+    real_height: usize,
     stride: usize,
     bpp: usize,
     format: PixelFormat,
     dirty: Option<(usize, usize, usize, usize)>, // x, y, w, h
+    blurred: Vec<u8>,
+    blurred_w: usize,
+    blurred_h: usize,
+    font_ui: TtfFont,
+    font_bold: TtfFont,
+    font_mono: TtfFont,
+    glyph_cache: BTreeMap<(u8, char, u16), Glyph>,
     mouse_x_e8: i32, // fixed-point cursor position (8.8)
     mouse_y_e8: i32,
     cursor_saved: [u8; CURSOR_H * CURSOR_W * 4],
@@ -102,18 +151,32 @@ static mut DISPLAY: Option<Display> = None;
 
 impl Display {
     pub fn new(front: &'static mut [u8], info: FrameBufferInfo) -> Self {
+        let font_ui = load_font(NOTO_REGULAR);
+        let font_bold = font_ui.clone();
+        let font_mono = load_font(MONO_REGULAR);
+        let logical_w = info.width.min(1920);
+        let logical_h = info.height.min(1080);
         Display {
             front,
             back: alloc::vec![0u8; info.byte_len],
             wallpaper: Vec::new(),
-            width: info.width,
-            height: info.height,
+            width: logical_w,
+            height: logical_h,
+            real_width: info.width,
+            real_height: info.height,
             stride: info.stride,
             bpp: info.bytes_per_pixel,
             format: info.pixel_format,
             dirty: None,
-            mouse_x_e8: (info.width as i32 / 2) << 8,
-            mouse_y_e8: (info.height as i32 / 2) << 8,
+            blurred: Vec::new(),
+            blurred_w: 0,
+            blurred_h: 0,
+            font_ui,
+            font_bold,
+            font_mono,
+            glyph_cache: BTreeMap::new(),
+            mouse_x_e8: (logical_w as i32 / 2) << 8,
+            mouse_y_e8: (logical_h as i32 / 2) << 8,
             cursor_saved: [0; CURSOR_H * CURSOR_W * 4],
             cursor_drawn: false,
         }
@@ -127,23 +190,44 @@ impl Display {
         self.wallpaper = self.back.clone();
     }
 
-    pub fn restore_wallpaper_rect(&mut self, x: usize, y: usize, w: usize, h: usize) {
-        if self.wallpaper.len() != self.back.len() {
-            return;
-        }
-        let x_end = (x + w).min(self.width);
-        let y_end = (y + h).min(self.height);
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let row_bytes = (x_end - x) * self.bpp;
-        for row in y..y_end {
-            let off = (row * self.stride + x) * self.bpp;
-            if off + row_bytes <= self.back.len() {
-                self.back[off..off + row_bytes].copy_from_slice(&self.wallpaper[off..off + row_bytes]);
+    /// Fill a rectangle in the *real* framebuffer (including any area
+    /// outside the logical 1920x1080-capped drawing area).
+    fn fill_real_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color) {
+        let (r, g, b) = color;
+        for yy in y..(y + h).min(self.real_height) {
+            let mut idx = (yy * self.stride + x) * self.bpp;
+            for _ in x..(x + w).min(self.real_width) {
+                if idx + self.bpp > self.back.len() {
+                    return;
+                }
+                match self.format {
+                    PixelFormat::Rgb => {
+                        self.back[idx] = r;
+                        if self.bpp > 1 { self.back[idx + 1] = g; }
+                        if self.bpp > 2 { self.back[idx + 2] = b; }
+                    }
+                    PixelFormat::Bgr => {
+                        self.back[idx] = b;
+                        if self.bpp > 1 { self.back[idx + 1] = g; }
+                        if self.bpp > 2 { self.back[idx + 2] = r; }
+                    }
+                    PixelFormat::U8 => {
+                        self.back[idx] = ((r as u16 + g as u16 + b as u16) / 3) as u8;
+                    }
+                    _ => {}
+                }
+                idx += self.bpp;
             }
         }
-        self.mark_dirty(x, y, x_end - x, y_end - y);
+    }
+
+    /// Copy the entire back buffer to the front (used once at init so
+    /// any capped-out strips show the filled ground colour).
+    pub fn present_full(&mut self) {
+        if self.front.len() == self.back.len() {
+            self.front.copy_from_slice(&self.back);
+        }
+        self.dirty = None;
     }
 
     pub fn restore_wallpaper(&mut self) {
@@ -369,6 +453,193 @@ impl Display {
         self.mark_dirty(x, y, x_end - x, y_end - y);
     }
 
+    /// Build the blurred wallpaper used for glass: 4x box-downscaled
+    /// average of the cached wallpaper (1/16 the memory of a full-size
+    /// blur buffer; glass sampling nearest-neighbour upscales it).
+    pub fn compute_blurred_wallpaper(&mut self) {
+        if self.wallpaper.len() != self.back.len() || self.wallpaper.is_empty() || self.bpp == 0 || self.bpp > 4 {
+            return;
+        }
+        let bw = (self.width + 3) / 4;
+        let bh = (self.height + 3) / 4;
+        self.blurred = alloc::vec![0u8; bw * bh * self.bpp];
+        self.blurred_w = bw;
+        self.blurred_h = bh;
+        for by in 0..bh {
+            for bx in 0..bw {
+                let mut sums = [0u32; 4];
+                let mut count = 0u32;
+                for dy in 0..4 {
+                    let yy = (by * 4 + dy).min(self.height - 1);
+                    for dx in 0..4 {
+                        let xx = (bx * 4 + dx).min(self.width - 1);
+                        let idx = (yy * self.stride + xx) * self.bpp;
+                        for c in 0..self.bpp {
+                            sums[c] += self.wallpaper[idx + c] as u32;
+                        }
+                        count += 1;
+                    }
+                }
+                let out = (by * bw + bx) * self.bpp;
+                for c in 0..self.bpp {
+                    self.blurred[out + c] = (sums[c] / count) as u8;
+                }
+            }
+        }
+        serial_println!("display: blurred wallpaper {bw}x{bh} for glass");
+    }
+
+    fn glass_src_pixel(&self, x: usize, y: usize) -> Color {
+        if self.blurred.is_empty() || self.blurred_w == 0 {
+            return self.read_pixel(x, y);
+        }
+        let sx = (x / 4).min(self.blurred_w - 1);
+        let sy = (y / 4).min(self.blurred_h - 1);
+        let idx = (sy * self.blurred_w + sx) * self.bpp;
+        if idx + self.bpp > self.blurred.len() {
+            return BLACK;
+        }
+        let px = &self.blurred[idx..idx + self.bpp];
+        match self.format {
+            PixelFormat::Rgb => (px[0], if self.bpp > 1 { px[1] } else { 0 }, if self.bpp > 2 { px[2] } else { 0 }),
+            PixelFormat::Bgr => (if self.bpp > 2 { px[2] } else { 0 }, if self.bpp > 1 { px[1] } else { 0 }, px[0]),
+            PixelFormat::U8 => (px[0], px[0], px[0]),
+            _ => BLACK,
+        }
+    }
+
+    /// Translucent glass fill sampled from the blurred wallpaper cache.
+    pub fn blend_rect_glass(&mut self, x: usize, y: usize, w: usize, h: usize, tint: Color, alpha: u8) {
+        if self.blurred.is_empty() {
+            self.blend_rect(x, y, w, h, tint, alpha);
+            return;
+        }
+        if alpha == 255 {
+            self.fill_rect(x, y, w, h, tint);
+            return;
+        }
+        if alpha == 0 {
+            return;
+        }
+        let x_end = (x + w).min(self.width);
+        let y_end = (y + h).min(self.height);
+        if x >= self.width || y >= self.height || x_end <= x || y_end <= y {
+            return;
+        }
+        let a = alpha as u32;
+        let ia = 255 - a;
+        let (tr, tg, tb) = tint;
+        match self.format {
+            PixelFormat::Bgr if self.bpp >= 3 => {
+                for yy in y..y_end {
+                    let sy = (yy / 4).min(self.blurred_h - 1);
+                    let mut didx = (yy * self.stride + x) * self.bpp;
+                    for xx in x..x_end {
+                        let sx = (xx / 4).min(self.blurred_w - 1);
+                        let sidx = (sy * self.blurred_w + sx) * self.bpp;
+                        self.back[didx] = ((tb as u32 * a + self.blurred[sidx] as u32 * ia) / 255) as u8;
+                        self.back[didx + 1] = ((tg as u32 * a + self.blurred[sidx + 1] as u32 * ia) / 255) as u8;
+                        self.back[didx + 2] = ((tr as u32 * a + self.blurred[sidx + 2] as u32 * ia) / 255) as u8;
+                        didx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::Rgb if self.bpp >= 3 => {
+                for yy in y..y_end {
+                    let sy = (yy / 4).min(self.blurred_h - 1);
+                    let mut didx = (yy * self.stride + x) * self.bpp;
+                    for xx in x..x_end {
+                        let sx = (xx / 4).min(self.blurred_w - 1);
+                        let sidx = (sy * self.blurred_w + sx) * self.bpp;
+                        self.back[didx] = ((tr as u32 * a + self.blurred[sidx] as u32 * ia) / 255) as u8;
+                        self.back[didx + 1] = ((tg as u32 * a + self.blurred[sidx + 1] as u32 * ia) / 255) as u8;
+                        self.back[didx + 2] = ((tb as u32 * a + self.blurred[sidx + 2] as u32 * ia) / 255) as u8;
+                        didx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::U8 => {
+                let tv = ((tr as u16 + tg as u16 + tb as u16) / 3) as u8;
+                for yy in y..y_end {
+                    let sy = (yy / 4).min(self.blurred_h - 1);
+                    let mut didx = (yy * self.stride + x) * self.bpp;
+                    for xx in x..x_end {
+                        let sx = (xx / 4).min(self.blurred_w - 1);
+                        let sidx = (sy * self.blurred_w + sx) * self.bpp;
+                        self.back[didx] = ((tv as u32 * a + self.blurred[sidx] as u32 * ia) / 255) as u8;
+                        didx += self.bpp;
+                    }
+                }
+            }
+            _ => {
+                for yy in y..y_end {
+                    for xx in x..x_end {
+                        let src = self.glass_src_pixel(xx, yy);
+                        let mix = |t: u8, s: u8| ((t as u32 * a + s as u32 * ia) / 255) as u8;
+                        self.put_pixel(xx, yy, (mix(tr, src.0), mix(tg, src.1), mix(tb, src.2)));
+                    }
+                }
+            }
+        }
+        self.mark_dirty(x, y, x_end - x, y_end - y);
+    }
+
+    pub fn fill_rounded_rect(&mut self, x: usize, y: usize, w: usize, h: usize, r: i32, color: Color) {
+        if r <= 0 {
+            self.fill_rect(x, y, w, h, color);
+            return;
+        }
+        for row in 0..h {
+            let dy_top = row as i32;
+            let dy_bot = (h - 1 - row) as i32;
+            let inset = rounded_inset(dy_top, r).max(rounded_inset(dy_bot, r));
+            let seg_x = x + inset.max(0) as usize;
+            let seg_w = w.saturating_sub(2 * inset.max(0) as usize);
+            if seg_w > 0 {
+                self.fill_rect(seg_x, y + row, seg_w, 1, color);
+            }
+        }
+    }
+
+    pub fn blend_rounded_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: Color, alpha: u8, r: i32) {
+        if r <= 0 {
+            self.blend_rect(x, y, w, h, color, alpha);
+            return;
+        }
+        for row in 0..h {
+            let dy_top = row as i32;
+            let dy_bot = (h - 1 - row) as i32;
+            let inset = rounded_inset(dy_top, r).max(rounded_inset(dy_bot, r));
+            let seg_x = x + inset.max(0) as usize;
+            let seg_w = w.saturating_sub(2 * inset.max(0) as usize);
+            if seg_w > 0 {
+                self.blend_rect(seg_x, y + row, seg_w, 1, color, alpha);
+            }
+        }
+    }
+
+    /// Glass fill with rounded corners (optionally only top or bottom).
+    pub fn blend_rounded_rect_glass(&mut self, x: usize, y: usize, w: usize, h: usize, tint: Color, alpha: u8, r: i32, round_top: bool, round_bottom: bool) {
+        if r <= 0 {
+            self.blend_rect_glass(x, y, w, h, tint, alpha);
+            return;
+        }
+        for row in 0..h {
+            let mut inset = 0i32;
+            if round_top {
+                inset = inset.max(rounded_inset(row as i32, r));
+            }
+            if round_bottom {
+                inset = inset.max(rounded_inset((h - 1 - row) as i32, r));
+            }
+            let seg_x = x + inset.max(0) as usize;
+            let seg_w = w.saturating_sub(2 * inset.max(0) as usize);
+            if seg_w > 0 {
+                self.blend_rect_glass(seg_x, y + row, seg_w, 1, tint, alpha);
+            }
+        }
+    }
+
     pub fn gradient_rect_v(&mut self, x: usize, y: usize, w: usize, h: usize, top: Color, bottom: Color) {
         for dy in 0..h {
             let row_color = (
@@ -433,37 +704,155 @@ impl Display {
         }
     }
 
-    /// Text with transparent background: only lit glyph pixels are painted.
+    fn glyph(&mut self, font_id: u8, ch: char, px: u16) -> Glyph {
+        let key = (font_id, ch, px);
+        if let Some(g) = self.glyph_cache.get(&key) {
+            return g.clone();
+        }
+        // Borrow the font only for the rasterize call (owned results),
+        // never clone it: fontdue's Font carries an internal cache and
+        // cloning it per glyph is quadratic.
+        let (m, alpha) = {
+            let font = match font_id {
+                1 => &self.font_bold,
+                2 => &self.font_mono,
+                _ => &self.font_ui,
+            };
+            font.rasterize(ch, px as f32)
+        };
+        let g = Glyph {
+            w: m.width as u16,
+            h: m.height as u16,
+            xmin: m.xmin as i16,
+            ymin: m.ymin as i16,
+            advance: m.advance_width,
+            alpha,
+        };
+        self.glyph_cache.insert(key, g.clone());
+        g
+    }
+
+    /// Text with transparent background: TrueType glyphs alpha-blended
+    /// over whatever is already drawn in the back buffer.
     pub fn draw_text(&mut self, x: usize, y: usize, text: &str, color: Color, scale: usize) {
-        let scale = scale.max(1);
-        for (i, ch) in text.chars().enumerate() {
-            let glyph = glyph_for(ch);
-            for gy in 0..8usize {
-                let row_bits = glyph[gy];
-                for gx in 0..8usize {
-                    if row_bits & (1 << gx) != 0 {
-                        self.fill_rect(x + i * 8 * scale + gx * scale, y + gy * scale, scale, scale, color);
+        self.draw_text_font(x, y, text, color, scale_to_px(scale.max(1)), 0);
+    }
+
+    pub fn draw_text_bold(&mut self, x: usize, y: usize, text: &str, color: Color, scale: usize) {
+        self.draw_text_font(x, y, text, color, scale_to_px(scale.max(1)), 1);
+    }
+
+    /// Alpha-blend a cached glyph into the back buffer (fast row paths
+    /// per pixel format; one dirty-mark for the whole glyph).
+    fn blend_glyph(&mut self, gx0: i32, gy0: i32, g: &Glyph, color: Color) {
+        let x0 = gx0.max(0);
+        let y0 = gy0.max(0);
+        let x1 = (gx0 + g.w as i32).min(self.width as i32);
+        let y1 = (gy0 + g.h as i32).min(self.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let (r, gr, b) = color;
+        match self.format {
+            PixelFormat::Bgr if self.bpp >= 3 => {
+                for yy in y0..y1 {
+                    let arow = ((yy - gy0) as usize) * g.w as usize;
+                    let mut idx = (yy as usize * self.stride + x0 as usize) * self.bpp;
+                    for xx in x0..x1 {
+                        let a = g.alpha[arow + (xx - gx0) as usize] as u32;
+                        if a == 255 {
+                            self.back[idx] = b;
+                            self.back[idx + 1] = gr;
+                            self.back[idx + 2] = r;
+                        } else if a > 0 {
+                            let ia = 255 - a;
+                            self.back[idx] = ((b as u32 * a + self.back[idx] as u32 * ia) / 255) as u8;
+                            self.back[idx + 1] = ((gr as u32 * a + self.back[idx + 1] as u32 * ia) / 255) as u8;
+                            self.back[idx + 2] = ((r as u32 * a + self.back[idx + 2] as u32 * ia) / 255) as u8;
+                        }
+                        idx += self.bpp;
                     }
                 }
             }
+            PixelFormat::Rgb if self.bpp >= 3 => {
+                for yy in y0..y1 {
+                    let arow = ((yy - gy0) as usize) * g.w as usize;
+                    let mut idx = (yy as usize * self.stride + x0 as usize) * self.bpp;
+                    for xx in x0..x1 {
+                        let a = g.alpha[arow + (xx - gx0) as usize] as u32;
+                        if a == 255 {
+                            self.back[idx] = r;
+                            self.back[idx + 1] = gr;
+                            self.back[idx + 2] = b;
+                        } else if a > 0 {
+                            let ia = 255 - a;
+                            self.back[idx] = ((r as u32 * a + self.back[idx] as u32 * ia) / 255) as u8;
+                            self.back[idx + 1] = ((gr as u32 * a + self.back[idx + 1] as u32 * ia) / 255) as u8;
+                            self.back[idx + 2] = ((b as u32 * a + self.back[idx + 2] as u32 * ia) / 255) as u8;
+                        }
+                        idx += self.bpp;
+                    }
+                }
+            }
+            PixelFormat::U8 => {
+                let v = ((r as u16 + gr as u16 + b as u16) / 3) as u8;
+                for yy in y0..y1 {
+                    let arow = ((yy - gy0) as usize) * g.w as usize;
+                    let mut idx = (yy as usize * self.stride + x0 as usize) * self.bpp;
+                    for xx in x0..x1 {
+                        let a = g.alpha[arow + (xx - gx0) as usize] as u32;
+                        if a == 255 {
+                            self.back[idx] = v;
+                        } else if a > 0 {
+                            let ia = 255 - a;
+                            self.back[idx] = ((v as u32 * a + self.back[idx] as u32 * ia) / 255) as u8;
+                        }
+                        idx += self.bpp;
+                    }
+                }
+            }
+            _ => {
+                for yy in y0..y1 {
+                    for xx in x0..x1 {
+                        let a = g.alpha[((yy - gy0) as usize) * g.w as usize + (xx - gx0) as usize];
+                        if a > 0 {
+                            self.blend_pixel(xx as usize, yy as usize, color, a);
+                        }
+                    }
+                }
+            }
+        }
+        self.mark_dirty(x0 as usize, y0 as usize, (x1 - x0) as usize, (y1 - y0) as usize);
+    }
+
+    pub fn draw_text_font(&mut self, x: usize, y: usize, text: &str, color: Color, px: u16, font_id: u8) {
+        let mut cx = x as f32;
+        let baseline = y as i32 + (px as i32 * 4 / 5);
+        for ch in text.chars() {
+            if ch == '\n' {
+                continue;
+            }
+            let g = self.glyph(font_id, ch, px);
+            let gx0 = (cx + 0.5) as i32 + g.xmin as i32;
+            let gy0 = baseline - (g.ymin as i32 + g.h as i32);
+            self.blend_glyph(gx0, gy0, &g, color);
+            cx += g.advance;
         }
     }
 
     /// One console-style glyph cell, optionally with an opaque background.
     pub fn draw_cell_px(&mut self, x: usize, y: usize, c: char, color: Color, scale: usize, bg: Option<Color>) {
         let scale = scale.max(1);
+        let cell = (8 * scale) as i32;
         if let Some(bg) = bg {
-            self.fill_rect(x, y, 8 * scale, 8 * scale, bg);
+            self.fill_rect(x, y, cell as usize, cell as usize, bg);
         }
-        let glyph = glyph_for(c);
-        for gy in 0..8usize {
-            let row_bits = glyph[gy];
-            for gx in 0..8usize {
-                if row_bits & (1 << gx) != 0 {
-                    self.fill_rect(x + gx * scale, y + gy * scale, scale, scale, color);
-                }
-            }
-        }
+        let px = ((cell * 15) / 16).max(6) as u16;
+        let g = self.glyph(2, c, px);
+        let gx0 = x as i32 + ((cell - (g.advance + 0.5) as i32) / 2).max(0) + g.xmin as i32;
+        let baseline = y as i32 + cell * 3 / 4;
+        let gy0 = baseline - (g.ymin as i32 + g.h as i32);
+        self.blend_glyph(gx0, gy0, &g, color);
     }
 
     /// Palette sprite blit; '.' pixels are skipped (transparent).
@@ -591,6 +980,89 @@ impl Display {
         peaks[peaks.len() - 1].1
     }
 
+    /// Rasterize every glyph the UI can need, once, so redraws never
+    /// rasterize again.
+    pub fn prewarm_glyphs(&mut self) {
+        // UI/bold full ASCII at the sizes the chrome actually uses,
+        // clock digits at 54px, mono grid at 15px. Anything else
+        // rasterizes once on first use and is cached thereafter.
+        for px in [14u16, 18, 24] {
+            for cp in 32u8..=126 {
+                let _ = self.glyph(0, cp as char, px);
+            }
+        }
+        for ch in "0123456789: ".chars() {
+            let _ = self.glyph(0, ch, 54);
+        }
+        for cp in 32u8..=126 {
+            let _ = self.glyph(2, cp as char, 15);
+        }
+        crate::serial_println!("display: glyph cache warmed ({} glyphs)", self.glyph_cache.len());
+    }
+
+    /// Radial alpha glow (fast row-wise blending over the back buffer).
+    fn blend_disc_glow(&mut self, cx: i32, cy: i32, r_inner: i32, r_outer: i32, color: Color) {
+        let (cr, cg, cb) = color;
+        for yy in (cy - r_outer)..=(cy + r_outer) {
+            if yy < 0 || yy >= self.height as i32 {
+                continue;
+            }
+            let dy = yy - cy;
+            let x_start = (cx - r_outer).max(0);
+            let x_end = (cx + r_outer).min(self.width as i32 - 1);
+            let mut idx = (yy as usize * self.stride + x_start as usize) * self.bpp;
+            for xx in x_start..=x_end {
+                let dx = xx - cx;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= r_outer * r_outer && xx >= 0 && (xx as usize) < self.width && idx + self.bpp <= self.back.len() {
+                    let dist = isqrt(d2 as u32) as i32;
+                    let alpha: u32 = if dist <= r_inner {
+                        255
+                    } else {
+                        (((r_outer - dist) * 160) / (r_outer - r_inner).max(1)).clamp(0, 160) as u32
+                    };
+                    if alpha == 255 {
+                        match self.format {
+                            PixelFormat::Rgb => {
+                                self.back[idx] = cr;
+                                if self.bpp > 1 { self.back[idx + 1] = cg; }
+                                if self.bpp > 2 { self.back[idx + 2] = cb; }
+                            }
+                            PixelFormat::Bgr => {
+                                self.back[idx] = cb;
+                                if self.bpp > 1 { self.back[idx + 1] = cg; }
+                                if self.bpp > 2 { self.back[idx + 2] = cr; }
+                            }
+                            _ => {}
+                        }
+                    } else if alpha > 0 {
+                        let ia = 255 - alpha;
+                        match self.format {
+                            PixelFormat::Rgb => {
+                                self.back[idx] = ((cr as u32 * alpha + self.back[idx] as u32 * ia) / 255) as u8;
+                                if self.bpp > 1 { self.back[idx + 1] = ((cg as u32 * alpha + self.back[idx + 1] as u32 * ia) / 255) as u8; }
+                                if self.bpp > 2 { self.back[idx + 2] = ((cb as u32 * alpha + self.back[idx + 2] as u32 * ia) / 255) as u8; }
+                            }
+                            PixelFormat::Bgr => {
+                                self.back[idx] = ((cb as u32 * alpha + self.back[idx] as u32 * ia) / 255) as u8;
+                                if self.bpp > 1 { self.back[idx + 1] = ((cg as u32 * alpha + self.back[idx + 1] as u32 * ia) / 255) as u8; }
+                                if self.bpp > 2 { self.back[idx + 2] = ((cr as u32 * alpha + self.back[idx + 2] as u32 * ia) / 255) as u8; }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                idx += self.bpp;
+            }
+        }
+        self.mark_dirty(
+            (cx - r_outer).max(0) as usize,
+            (cy - r_outer).max(0) as usize,
+            (2 * r_outer) as usize,
+            (2 * r_outer) as usize,
+        );
+    }
+
     /// Original procedural wallpaper (no demo panel any more — the
     /// desktop is wallpaper + windows + taskbar). Cache it with
     /// `cache_wallpaper()` right after drawing.
@@ -615,23 +1087,7 @@ impl Display {
 
         // Sun: soft glow (alpha falloff) + solid disc.
         let (sx, sy) = (w * 74 / 100, h * 30 / 100);
-        for dy in -110..=110 {
-            for dx in -110..=110 {
-                let d2 = dx * dx + dy * dy;
-                if d2 <= 110 * 110 {
-                    let dist = isqrt(d2 as u32) as i32;
-                    let alpha = if dist <= 58 {
-                        255
-                    } else {
-                        ((110 - dist) * 160 / 52).clamp(0, 160) as u8
-                    };
-                    let (px, py) = (sx + dx, sy + dy);
-                    if px >= 0 && py >= 0 {
-                        self.blend_pixel(px as usize, py as usize, THEME_SUN, alpha);
-                    }
-                }
-            }
-        }
+        self.blend_disc_glow(sx, sy, 58, 110, THEME_SUN);
         self.disc(sx, sy, 58, THEME_SUN);
 
         // Mountain layers (ridgelines filled down to just below horizon).
@@ -658,6 +1114,14 @@ impl Display {
                 }
             }
         }
+        // Fill any real-framebuffer area outside the logical cap with
+        // the ground colour so no bootloader leftovers show.
+        if self.real_width > self.width {
+            self.fill_real_rect(self.width, 0, self.real_width - self.width, self.real_height, THEME_GROUND);
+        }
+        if self.real_height > self.height {
+            self.fill_real_rect(0, self.height, self.width, self.real_height - self.height, THEME_GROUND);
+        }
     }
 }
 
@@ -669,7 +1133,10 @@ pub fn init(front: &'static mut [u8], info: FrameBufferInfo) {
         *addr_of_mut!(DISPLAY) = Some(Display::new(front, info));
     });
     serial_println!("display: {w}x{h} double-buffered (back buffer {byte_len} bytes in heap)");
-    let _ = with_display(|d| d.dimensions());
+    let _ = with_display(|d| {
+        d.prewarm_glyphs();
+        d.dimensions()
+    });
 }
 
 pub fn with_display<R>(f: impl FnOnce(&mut Display) -> R) -> Option<R> {

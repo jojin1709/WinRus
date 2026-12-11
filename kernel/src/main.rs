@@ -40,6 +40,8 @@ const PHYS_MEMORY_OFFSET: u64 = 0xFFFF_8000_0000_0000;
 static BOOTLOADER_CONFIG: BootloaderConfig = {
     let mut config = BootloaderConfig::new_default();
     config.kernel_stack_size = 256 * 1024;
+    // Framebuffer resolution (1920x1080 minimum request) is configured
+    // host-side via bootloader::BootConfig in build.rs.
     config.mappings.physical_memory = Some(Mapping::FixedAddress(PHYS_MEMORY_OFFSET));
     config
 };
@@ -50,7 +52,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
     serial_println!("WinRus");
-    serial_println!("Milestone 6: filesystem, explorer, notepad, terminal");
+    serial_println!("Milestone 7: smooth fonts, glass blur, rounded windows");
 
     let Some(framebuffer) = boot_info.framebuffer.take() else {
         serial_println!("ERROR: BootInfo contains no framebuffer - halting (not faking success)");
@@ -58,7 +60,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     };
     let fb_info = framebuffer.info();
     let fb_buffer = framebuffer.into_buffer();
-    serial_println!("framebuffer: {}x{} (display init after heap)", fb_info.width, fb_info.height);
+    serial_println!(
+        "framebuffer: {}x{} (display init after heap; logical size, capped at 1920x1080)",
+        fb_info.width.min(1920),
+        fb_info.height.min(1080)
+    );
 
     // Load GDT/IDT *before* memory init so any early fault is reported
     // by our handlers instead of silently triple-faulting.
@@ -102,9 +108,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     display::with_display(|d| {
         d.draw_wallpaper_scene();
         d.cache_wallpaper();
+        d.compute_blurred_wallpaper();
+        d.compute_blurred_wallpaper();
     });
     wm::init();
     wm::compose_all();
+    display::with_display(|d| d.present_full());
 
     interrupts::pic::remap_all_masked();
     ps2::init();

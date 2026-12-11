@@ -22,23 +22,27 @@ accepted. Completed milestones are listed first for reference.
 
 ## Stage 7 — Smooth fonts, higher resolution, glass blur, rounded windows
 
-- [ ] Add a smooth (TrueType) font via a Rust rasterizer crate
+Status: implemented and tested on branch `stage7-graphics` (pending
+acceptance before merge). Measured boot to desktop-ready: 9.3 s on the
+development PC (QEMU, WHPX, optimized build, spawn to serial READY).
+
+- [x] Add a smooth (TrueType) font via a Rust rasterizer crate
       (announced with licence before adding); keep a monospace face
       for Text/Terminal grids.
-- [ ] Request a higher framebuffer resolution (1920x1080) from the
+- [x] Request a higher framebuffer resolution (1920x1080) from the
       bootloader, with graceful fallback if the firmware mode is
       unavailable; enlarge the heap to hold two full back buffers.
-- [ ] Glass blur: precomputed blurred wallpaper used under translucent
+- [x] Glass blur: precomputed blurred wallpaper used under translucent
       title bars, taskbar and start menu.
-- [ ] Rounded window corners (frame, title bar and client area) with
+- [x] Rounded window corners (frame, title bar and client area) with
       correct hit-testing behaviour preserved.
-- [ ] Hover effects: title-bar buttons, taskbar buttons and start-menu
+- [x] Hover effects: title-bar buttons, taskbar buttons and start-menu
       items highlight on hover, redrawn only where changed.
-- [ ] Better icons: desktop, taskbar, explorer and app icons redrawn
+- [x] Better icons: desktop, taskbar, explorer and app icons redrawn
       with the graphics primitives (original artwork only).
-- [ ] Host test harness resolves click coordinates from the actual
+- [x] Host test harness resolves click coordinates from the actual
       framebuffer size reported at boot (no hard-coded 1280x720).
-- [ ] Regression: test2/test5/test6/testexc/testfix/testwrap still pass;
+- [x] Regression: test2/test5/test6/testexc/testfix/testwrap still pass;
       new screenshot proof of resolution, blur, rounding and hover.
 
 ## Stage 8 — Two-column Start menu, search, tray, calendar, Show desktop
