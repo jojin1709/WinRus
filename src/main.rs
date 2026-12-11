@@ -441,7 +441,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -789,7 +789,8 @@ fn main() {
         // start menu y=336 h=336 items h=32 at +56+i*34 (centers:
         // Text 408, Terminal 442, Files 476, About 510, Clock 544,
         // Restart 612, Shut Down 646; x center 158), Explorer default
-        // (140,90,620x440) buttons y=168 centers x=200/312/424/536/648,
+        // (140,90,620x440) Stage 10 toolbar row1 y=165 centers
+        // x=337/425/513/601/689 (Open/Folder/File/Rename/Delete),
         // Notepad default (240,110,640x420) Save center (288,161),
         // close center (857,125).
         let ppm_a = cwd.join("proof6-a.ppm");
@@ -835,7 +836,7 @@ fn main() {
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
         click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files pinned entry (row 2)
         all &= check_step("Explorer opens from start menu", wait_log_contains(&slog, "kind=Explorer"));
-        click_at(&mut stdin, &slog, 424, 168); // New File button
+        click_at(&mut stdin, &slog, 513, 165); // New File button (Stage 10 toolbar slot 2)
         type_text(&mut stdin, &slog, "note.txt");
         send_line(&mut stdin, "sendkey ret", 700);
         all &= check_step(
@@ -1173,6 +1174,142 @@ fn main() {
             }
         }
         println!("test9 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test10 mode
+    if mode.as_deref() == Some("test10") {
+        // Stage 10 proof: Explorer sidebar + icon view, copy/paste,
+        // Ctrl+A multi-select, trash -> restore, reboot persistence
+        // of the bin, empty bin. Explorer default rect
+        // (140,90,620x440), client (140,120): main_x=296, row1
+        // centers y=165 x=337/425/513/601/689, row2 y=195 same xs,
+        // sidebar Home (218,165) Recycle (218,193), list rows y=271
+        // (row0) / 293 (row1), x=400. Requires a clean disk image
+        // (delete winrus-disk.img first, like test6).
+        let ppm_i = cwd.join("proof10-icons.ppm");
+        let ppm_l = cwd.join("proof10-list.ppm");
+        let ppm_t = cwd.join("proof10-trash.ppm");
+        let ppm_i_arg = ppm_i.display().to_string().replace('\\', "/");
+        let ppm_l_arg = ppm_l.display().to_string().replace('\\', "/");
+        let ppm_t_arg = ppm_t.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test10: explorer sidebar/views/copy/trash/restore proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files pinned entry
+        all &= check_step("Explorer opens", wait_log_contains(&slog, "kind=Explorer"));
+        click_at(&mut stdin, &slog, 425, 165); // Folder button
+        type_text(&mut stdin, &slog, "docs");
+        send_line(&mut stdin, "sendkey ret", 600);
+        all &= check_step("create folder docs", wait_log_contains(&slog, "FS create /docs"));
+        click_at(&mut stdin, &slog, 513, 165); // File button
+        type_text(&mut stdin, &slog, "a.txt");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("create a.txt + Notepad opens", wait_log_contains(&slog, "FS create /a.txt"));
+        type_text(&mut stdin, &slog, "hello-stage10");
+        send_line(&mut stdin, "sendkey ctrl-s", 800);
+        all &= check_step("notepad saves a.txt", wait_log_contains(&slog, "FS write /a.txt"));
+        click_at(&mut stdin, &slog, 857, 125); // close Notepad
+        all &= check_step("close Notepad", wait_log_contains(&slog, "WM close"));
+        click_at(&mut stdin, &slog, 400, 105); // focus Explorer by title
+        // Icon view toggle + proof dumps.
+        click_at(&mut stdin, &slog, 601, 195); // View button
+        all &= check_step("icon view on", wait_log_contains(&slog, "WM explorer view icons"));
+        send_line(&mut stdin, &format!("screendump {ppm_i_arg}"), 900);
+        click_at(&mut stdin, &slog, 601, 195); // View button -> list
+        all &= check_step("list view on", wait_log_contains(&slog, "WM explorer view list"));
+        send_line(&mut stdin, &format!("screendump {ppm_l_arg}"), 900);
+        // Copy a.txt (row 1), paste into docs/.
+        click_at(&mut stdin, &slog, 400, 293); // select a.txt (row 1)
+        click_at(&mut stdin, &slog, 337, 195); // Copy
+        all &= check_step("copy a.txt", wait_log_contains(&slog, "WM explorer copy 1"));
+        click_at(&mut stdin, &slog, 400, 271); // docs row
+        click_at(&mut stdin, &slog, 400, 271); // double-click -> enter docs
+        all &= check_step("enter docs folder", wait_log_contains(&slog, "WM explorer cd /docs"));
+        click_at(&mut stdin, &slog, 425, 195); // Paste
+        all &= check_step(
+            "paste copies a.txt into docs",
+            wait_log_contains(&slog, "FS copy /a.txt -> /docs/a.txt"),
+        );
+        click_at(&mut stdin, &slog, 218, 165); // Sidebar Home
+        all &= check_step("sidebar Home back to root", wait_log_contains(&slog, "WM explorer cd /"));
+        // Multi-select all + Delete (trash both).
+        send_line(&mut stdin, "sendkey ctrl-a", 700);
+        all &= check_step("ctrl+a selects all", wait_log_contains(&slog, "WM explorer select-all 2"));
+        click_at(&mut stdin, &slog, 689, 165); // Delete (arm)
+        click_at(&mut stdin, &slog, 689, 165); // Delete (confirm -> trash)
+        all &= check_step(
+            "delete trashes both items",
+            wait_log_contains(&slog, "WM explorer-delete 2 items (trashed)"),
+        );
+        // Recycle Bin: restore a.txt.
+        click_at(&mut stdin, &slog, 218, 193); // Sidebar Recycle Bin
+        all &= check_step("open recycle bin", wait_log_contains(&slog, "WM explorer cd /.recycle"));
+        send_line(&mut stdin, &format!("screendump {ppm_t_arg}"), 900);
+        click_at(&mut stdin, &slog, 400, 293); // a.txt in bin (row 1)
+        click_at(&mut stdin, &slog, 337, 195); // Restore
+        all &= check_step("restore a.txt", wait_log_contains(&slog, "FS restore -> /a.txt"));
+        // Reboot: docs must still be in the bin afterwards.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 386, sh - 267 + 3 * 38); // Restart
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
+        sleep(Duration::from_millis(1500));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 267 + 2 * 38); // Files
+        all &= check_step("Explorer reopens after reboot", wait_log_contains(&slog, "kind=Explorer"));
+        click_at(&mut stdin, &slog, 218, 193); // Recycle Bin sidebar
+        click_at(&mut stdin, &slog, 400, 271); // docs row in bin
+        click_at(&mut stdin, &slog, 400, 271); // double-click -> enter
+        all &= check_step(
+            "trashed docs survives reboot",
+            wait_log_contains(&slog, "WM explorer cd /.recycle/docs"),
+        );
+        click_at(&mut stdin, &slog, 218, 193); // back to bin root
+        click_at(&mut stdin, &slog, 425, 195); // Empty (arm)
+        click_at(&mut stdin, &slog, 425, 195); // Empty (confirm)
+        all &= check_step(
+            "empty bin permanently deletes",
+            wait_log_contains(&slog, "FS empty-trash 2"),
+        );
+        all &= check_step(
+            "proof screendumps taken",
+            ppm_i.exists() && ppm_l.exists() && ppm_t.exists(),
+        );
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!(
+            "qemu status={status} proof10-icons={} proof10-list={} proof10-trash={}",
+            ppm_i.exists(),
+            ppm_l.exists(),
+            ppm_t.exists()
+        );
+        println!("test10 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

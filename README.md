@@ -27,7 +27,7 @@ Please search existing [issues](https://github.com/jojin1709/WinRus/issues) befo
 - **Desktop interactions** — right-click menu (Open Files / Terminal, wallpaper colour theme, About), single-click to select and double-click to open desktop icons, draggable icons, Aero-style edge snapping (top maximizes, sides halve, drag away unsnaps), and a working Alt+Tab window switcher.
 - **Taskbar and start menu** — start button with a working menu (Text window, Terminal, Files, About, Clock, Restart, Shut Down), one button per open window, and a live clock read from the hardware clock, shown in India Standard Time (UTC+05:30).
 - **Real Restart and Shut Down** — Restart pulses the keyboard-controller reset; Shut Down requests ACPI S5 power-off (with a QEMU debug-exit fallback). Both were verified end-to-end in QEMU.
-- **Persistent filesystem** — WinRusFS on a separate virtual disk (`winrus-disk.img`): folders, create/rename/delete (delete asks first), and files that survive Restarts, shutdowns and rebuilds.
+- **Persistent filesystem** — WinRusFS on a separate virtual disk (`winrus-disk.img`): folders, create/rename, copy/cut/paste, multi-select (Ctrl/Shift-click, Ctrl+A), and a working **Recycle Bin** (delete moves items to `/.recycle` with their original location recorded; Restore and Empty Bin really work, across reboots). Files survive Restarts, shutdowns and rebuilds. Explorer has a sidebar (Home, Recycle Bin, current folders, disk-usage summary) and list/icon views.
 - **File explorer** — path bar, entry list, Open / New Folder / New File / Rename / Delete, double-click to open, arrow-key scrolling.
 - **Notepad** — open, edit and save files (Save button or Ctrl+S), with caret and arrow-key navigation.
 - **Terminal** — `help`, `ls`, `cd`, `cat`, `mkdir`, `rm`, `echo`, `clear`, `reboot`, `shutdown`, with command history. Explorer, Notepad and Terminal all see the same files.
@@ -138,7 +138,7 @@ Networking, audio and USB are not implemented. Input is PS/2 keyboard and mouse 
 - Tested only in QEMU (BIOS boot via SeaBIOS and UEFI boot via OVMF, both on the development PC). The display is capped in-kernel at 1280×800 logical pixels so the QEMU window fits a typical laptop screen; if the firmware offers a larger mode the unused area is filled with the ground colour, and smaller firmware modes are used as-is. The desktop wallpaper is the owner-supplied original artwork in `kernel/assets/wallpaper-1280x800.rgb565` (converted from PNG, cover-cropped).
 - Window titles use the regular font weight (no separate bold font file is shipped, to keep boot time down).
 - Single-core, single address space: no processes, threads, users or inter-app memory protection yet.
-- WinRusFS limits: 128 directory entries total, names up to 23 characters, one contiguous extent per file (heavy delete/recreate churn can report "disk full" before the disk is truly full), no permissions, trash, journaling or timestamps. Notepad refuses files over 64 KiB; `cat` refuses files over 64 KiB instead of truncating silently.
+- WinRusFS limits: 128 directory entries total, names up to 23 characters, one contiguous extent per file (heavy delete/recreate churn can report "disk full" before the disk is truly full), no permissions, journaling or timestamps. (Delete in Explorer moves items to the Recycle Bin rather than erasing them; the Terminal's `rm` still erases immediately.) Notepad refuses files over 64 KiB; `cat` refuses files over 64 KiB instead of truncating silently.
 - The keyboard layout is US-oriented. Extended keys other than arrows/Delete/Ctrl are logged but not acted on.
 - Notepad does not horizontally scroll very long lines (they are clipped at the window edge).
 - Desktop icons open on single click; there is no double-click-to-maximize. Right-click intentionally has no menu.
@@ -158,8 +158,9 @@ rounded windows, hover effects) is implemented on the
 `stage7-graphics` branch, Stage 8 (two-column Start menu with
 search, tray + calendar, Show desktop) on `stage8-start-menu`, and
 Stage 9 (right-click menu, icon interactions, snapping, Alt+Tab) on
-`stage9-desktop`, all pending acceptance; Stages 10–18 are not
-implemented yet.
+`stage9-desktop`, and Stage 10 (Explorer sidebar/views, copy/paste,
+multi-select, Recycle Bin) on `stage10-explorer`, all pending
+acceptance; Stages 11–18 are not implemented yet.
 
 ## Building from source
 
