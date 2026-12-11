@@ -4,6 +4,7 @@
 
 # Proof / run artifacts
 proof*.ppm
+proof*.png
 winrus-serial.log
 *.log
 

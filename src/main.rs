@@ -56,48 +56,60 @@ fn find_qemu() -> Option<String> {
     None
 }
 
-/// QEMU drive arguments for UEFI boot: OVMF pflash (local copy in
-/// tools\, never committed), WinRus UEFI boot image as IDE index 0,
-/// and the persistent data disk as IDE index 1.
+/// QEMU drive arguments. Default boot is the BIOS image on IDE
+/// index 0 with WHPX acceleration, because measured on this PC:
+///   - BIOS+WHPX: 1280x720 display, warm reset works (second READY
+///     after system_reset), boot ~10-16s.
+///   - UEFI+WHPX: 1280x800 display and fast cold boot, but warm
+///     reset hangs inside OVMF (no second boot within 90s), which
+///     would freeze the in-OS Restart button. Still available with
+///     QEMU_BOOT=uefi.
+///   - TCG (any firmware): font rasterization makes boot ~90s.
+/// The persistent data disk is IDE index 1 in both modes.
 fn boot_drive_args(qemu: &str) -> Vec<String> {
-    let exe_dir = Path::new(qemu)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_default();
-    let share_fw = exe_dir.join("share").join("edk2-x86_64-code.fd");
-    let pflash = env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("tools")
-        .join("ovmf-pflash.fd");
-    if !pflash.exists() {
-        if share_fw.exists() {
-            if let Some(parent) = pflash.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::copy(&share_fw, &pflash) {
-                Ok(_) => println!("copied OVMF firmware template to {}", pflash.display()),
-                Err(e) => eprintln!("warning: could not copy OVMF firmware: {e}"),
-            }
-        } else {
-            eprintln!(
-                "error: OVMF firmware not found at {} (needed for UEFI boot)",
-                share_fw.display()
-            );
-        }
-    }
     let disk = env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("winrus-disk.img");
-    vec![
-        "-drive".to_string(),
-        format!("if=pflash,format=raw,file={}", pflash.display()),
-        "-drive".to_string(),
-        format!("format=raw,file={},if=ide,index=0", env!("UEFI_PATH")),
-        "-drive".to_string(),
-        format!("format=raw,file={},if=ide,index=1", disk.display()),
-        "-accel".to_string(),
-        env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()),
-    ]
+    let mut args: Vec<String> = Vec::new();
+    if env::var("QEMU_BOOT").map(|v| v.eq_ignore_ascii_case("uefi")).unwrap_or(false) {
+        let exe_dir = Path::new(qemu)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let share_fw = exe_dir.join("share").join("edk2-x86_64-code.fd");
+        let pflash = env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("tools")
+            .join("ovmf-pflash.fd");
+        if !pflash.exists() {
+            if share_fw.exists() {
+                if let Some(parent) = pflash.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::copy(&share_fw, &pflash) {
+                    Ok(_) => println!("copied OVMF firmware template to {}", pflash.display()),
+                    Err(e) => eprintln!("warning: could not copy OVMF firmware: {e}"),
+                }
+            } else {
+                eprintln!(
+                    "error: OVMF firmware not found at {} (needed for UEFI boot)",
+                    share_fw.display()
+                );
+            }
+        }
+        args.push("-drive".to_string());
+        args.push(format!("if=pflash,format=raw,file={}", pflash.display()));
+        args.push("-drive".to_string());
+        args.push(format!("format=raw,file={},if=ide,index=0", env!("UEFI_PATH")));
+    } else {
+        args.push("-drive".to_string());
+        args.push(format!("format=raw,file={},if=ide,index=0", env!("BIOS_PATH")));
+    }
+    args.push("-drive".to_string());
+    args.push(format!("format=raw,file={},if=ide,index=1", disk.display()));
+    args.push("-accel".to_string());
+    args.push(env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()));
+    args
 }
 
 fn spawn_qemu(qemu: &str, _bios_path: &str, extra: &[&str], piped_stdin: bool) -> std::process::Child {
@@ -230,11 +242,15 @@ fn move_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32
         let _ = stdin.flush();
         sleep(Duration::from_millis(600));
     }
+    // Guest cursor clamp derived from the reported screen size
+    // (cursor is kept 14px inside the right/bottom edges).
+    let (sw, sh) = screen_size(log_path).unwrap_or((1280, 720));
+    let (max_x, max_y) = ((sw - 14).max(0), (sh - 14).max(0));
     // One delta at a time, synchronized on the *predicted* destination:
     // after sending, wait until the logged cursor reaches that exact
-    // spot (guest clamps to [0,1266]x[0,706] for 1280x720) before the
-    // next delta. This prevents stale-read overshoot when the guest
-    // lags behind queued input.
+    // spot before the next delta. This prevents stale-read overshoot
+    // when the guest lags behind queued input. All waits are bounded
+    // (an unresponsive guest must fail fast, never hang the suite).
     for _ in 0..40 {
         let text = std::fs::read_to_string(log_path).unwrap_or_default();
         let Some((cx, cy)) = last_cursor(&text) else {
@@ -245,15 +261,26 @@ fn move_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32
         if dx.abs() <= 2 && dy.abs() <= 2 {
             break;
         }
-        let (ex, ey) = ((cx + dx).clamp(0, 1266), (cy + dy).clamp(0, 706));
+        let (ex, ey) = ((cx + dx).clamp(0, max_x), (cy + dy).clamp(0, max_y));
         let _ = writeln!(stdin, "mouse_move {dx} {dy}");
         let _ = stdin.flush();
-        // Guest recompose per packet can take seconds under TCG load;
-        // wait up to 20s for the predicted position before re-delta-ing.
-        for _ in 0..200 {
+        // Wait for the predicted position, but stop waiting if the
+        // guest produces no new cursor line for ~2s (wedged guest).
+        let mut stale = 0;
+        let mut prev_len = text.len();
+        for _ in 0..60 {
             sleep(Duration::from_millis(100));
-            let text = std::fs::read_to_string(log_path).unwrap_or_default();
-            if let Some((lx, ly)) = last_cursor(&text) {
+            let now_text = std::fs::read_to_string(log_path).unwrap_or_default();
+            if now_text.len() == prev_len {
+                stale += 1;
+                if stale >= 20 {
+                    break;
+                }
+            } else {
+                stale = 0;
+                prev_len = now_text.len();
+            }
+            if let Some((lx, ly)) = last_cursor(&now_text) {
                 if (lx - ex).abs() <= 2 && (ly - ey).abs() <= 2 {
                     break;
                 }
@@ -288,8 +315,18 @@ fn drag_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x1: i32, y1: i
 }
 
 fn wait_ready_count(log_path: &Path, want: usize, timeout_secs: u64) -> bool {
+    let mut logged_errs = 0;
     for _ in 0..(timeout_secs * 5) {
-        let text = std::fs::read_to_string(log_path).unwrap_or_default();
+        let text = match std::fs::read_to_string(log_path) {
+            Ok(t) => t,
+            Err(e) => {
+                if logged_errs < 3 {
+                    eprintln!("(serial read retry: {e})");
+                    logged_errs += 1;
+                }
+                String::new()
+            }
+        };
         if text.matches("READY:").count() >= want {
             return true;
         }
@@ -442,7 +479,16 @@ fn main() {
         let mut child = spawn_qemu(
             &qemu,
             bios_path,
-            &["-serial", "stdio", "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"],
+            &[
+                "-serial",
+                "stdio",
+                "-device",
+                "isa-debug-exit,iobase=0xf4,iosize=0x04",
+                // Fit the guest display inside the (resizable) window so
+                // it never has to overflow the host screen.
+                "-display",
+                "gtk,zoom-to-fit=on",
+            ],
             false,
         );
         let status = child.wait().expect("failed to wait on qemu");
@@ -914,7 +960,12 @@ fn main() {
         let boot_secs = boot_t0.elapsed().as_secs_f32();
         println!("boot to READY measured: {boot_secs:.1}s");
         all &= check_step("desktop ready in under 10 seconds", boot_secs < 10.0);
-        all &= check_step("resolution at least 1920x1080 requested mode", sw >= 1920 && sh >= 1080);
+        // Stage 7.1: the window must fit a typical laptop screen, so
+        // the logical mode is capped at 1280x800 (firmware default).
+        all &= check_step(
+            "resolution fits host screen (<=1280x800, >=1024x600)",
+            sw <= 1280 && sh <= 800 && sw >= 1024 && sh >= 600,
+        );
         sleep(Duration::from_millis(600));
         move_to(&mut stdin, &slog, 677, 87); // Text window maximize button
         sleep(Duration::from_millis(600));
