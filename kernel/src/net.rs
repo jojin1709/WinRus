@@ -398,7 +398,7 @@ fn tcp_connect(ip: [u8; 4], port: u16) -> bool {
             }
         });
         if pump(2, |s| matches!(s.tcp.as_ref().map(|t| t.state), Some(TcpState::Established))) {
-            tcp_send(FL_ACK, &[]);
+            // handle_tcp already ACKed the SYN-ACK.
             serial_println!("TCP: connected {}:{} from local port {}", fmt_ip(ip), port, local_port);
             return true;
         }
