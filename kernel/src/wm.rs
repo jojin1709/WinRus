@@ -3049,6 +3049,10 @@ fn toggle_maximize(wm: &mut WindowManager, id: u32, screen_w: i32, screen_h: i32
 
 fn close_window(wm: &mut WindowManager, id: u32) {
     if let Some(pos) = wm.find_pos(id) {
+        // Closing a user-app window terminates its process (Stage 14).
+        if wm.windows[pos].kind == WinKind::UserApp {
+            crate::process::terminate_by_window(id);
+        }
         wm.windows.remove(pos);
         serial_println!("WM close id={id}");
         if wm.focused == Some(id) {
@@ -4639,6 +4643,16 @@ pub fn user_app_exited(window_id: u32, code: i64, crashed: bool) {
                 wm.windows[pos].title = alloc::format!("{} [exited {code}]", wm.windows[pos].title);
             }
         }
+        // Report the exit status back in the Terminal (Stage 14).
+        if wm.term_started {
+            let line = if crashed {
+                String::from("user process crashed (see its window)")
+            } else {
+                alloc::format!("user process exited ({code})")
+            };
+            term_print_line(wm, &line);
+            serial_println!("TERM-OUT {line}");
+        }
         compose(d, wm);
     });
 }
@@ -5303,6 +5317,11 @@ fn explorer_open_selected(d: &mut Display, wm: &mut WindowManager) {
         let n = wm.explorer_multi.len();
         if crate::fs::entry_name(sel).ends_with(".rgb565") {
             open_image_viewer(wm, sel);
+        } else if crate::fs::entry_name(sel).ends_with(".elf") {
+            match crate::process::spawn_from_file(&crate::fs::path_of(sel)) {
+                Ok(pid) => wm.explorer_msg = alloc::format!("Started as pid {pid}"),
+                Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+            }
         } else {
             open_notepad_file(wm, sel);
         }
@@ -5346,6 +5365,11 @@ fn explorer_entry_click(d: &mut Display, wm: &mut WindowManager, eidx: usize, en
                 explorer_navigate(wm, eidx);
             } else if crate::fs::entry_name(eidx).ends_with(".rgb565") {
                 open_image_viewer(wm, eidx);
+            } else if crate::fs::entry_name(eidx).ends_with(".elf") {
+                match crate::process::spawn_from_file(&crate::fs::path_of(eidx)) {
+                    Ok(pid) => wm.explorer_msg = alloc::format!("Started as pid {pid}"),
+                    Err(e) => wm.explorer_msg = alloc::string::String::from(e),
+                }
             } else {
                 open_notepad_file(wm, eidx);
             }
