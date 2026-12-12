@@ -171,6 +171,7 @@ pub enum WinKind {
     ImageViewer,
     Minesweeper,
     UserApp,
+    Browser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,13 +186,14 @@ enum MenuAction {
     OpenCalculator,
     OpenPaint,
     OpenMinesweeper,
+    OpenBrowser,
     Separator,
     Restart,
     Shutdown,
 }
 
 /// Left column ("Pinned"): launch entries, filtered by the search box.
-const PINNED_ITEMS: [(&str, MenuAction); 10] = [
+const PINNED_ITEMS: [(&str, MenuAction); 11] = [
     ("Text Window", MenuAction::OpenText),
     ("Terminal", MenuAction::OpenTerminal),
     ("Files", MenuAction::OpenExplorer),
@@ -202,6 +204,7 @@ const PINNED_ITEMS: [(&str, MenuAction); 10] = [
     ("Calculator", MenuAction::OpenCalculator),
     ("Paint", MenuAction::OpenPaint),
     ("Minesweeper", MenuAction::OpenMinesweeper),
+    ("Browser", MenuAction::OpenBrowser),
 ];
 
 /// Right column: places first, then system actions (always visible).
@@ -251,6 +254,7 @@ fn action_kind(action: MenuAction) -> Option<WinKind> {
         MenuAction::OpenCalculator => Some(WinKind::Calculator),
         MenuAction::OpenPaint => Some(WinKind::Paint),
         MenuAction::OpenMinesweeper => Some(WinKind::Minesweeper),
+        MenuAction::OpenBrowser => Some(WinKind::Browser),
         _ => None,
     }
 }
@@ -285,6 +289,7 @@ impl Window {
             WinKind::ImageViewer => ("Image Viewer", 240, 110, 640, 440),
             WinKind::Minesweeper => ("Minesweeper", 330, 140, 380, 420),
             WinKind::UserApp => ("User App", 300, 140, 560, 360),
+            WinKind::Browser => ("Browser", 140, 80, 760, 520),
         };
         Window {
             id,
@@ -453,6 +458,14 @@ pub struct WindowManager {
     cp_user_buf: String,
     cp_pass_buf: String,
     cp_msg: String,
+    // Browser state (Stage 16): single window, plain HTTP only.
+    browser_url: String,
+    browser_lines: Vec<String>,
+    browser_links: Vec<(String, String)>,
+    browser_scroll: usize,
+    browser_status: String,
+    browser_addr_focus: bool,
+    browser_addr_sel: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -572,6 +585,17 @@ impl WindowManager {
             cp_user_buf: String::new(),
             cp_pass_buf: String::new(),
             cp_msg: String::new(),
+            browser_url: String::new(),
+            browser_lines: alloc::vec![
+                String::from("Type a URL in the address bar and press Enter."),
+                String::from("Plain HTTP only - HTTPS is not supported yet."),
+                String::from("Click the address bar to edit; click a link below a page to follow it."),
+            ],
+            browser_links: Vec::new(),
+            browser_scroll: 0,
+            browser_status: String::from("Ready (plain HTTP only, no HTTPS yet)"),
+            browser_addr_focus: true,
+            browser_addr_sel: false,
         };
         // Load the persisted wallpaper theme (Stage 11): written by
         // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
@@ -2550,6 +2574,322 @@ pub fn on_alt_release() {
     });
 }
 
+// ------------------------------------------------------------ Browser
+// Plain-HTTP text browser (Stage 16): stripped text + clickable
+// numbered links. No TLS - https:// URLs are refused with a clear
+// message (never a dead button: Go/Enter report the failure).
+
+const BROWSER_BODY_Y: i32 = 64; // body text starts this far below client top
+const BROWSER_LINE_H: i32 = 19;
+
+fn resolve_url(base: &str, href: &str) -> String {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    let after = base.strip_prefix("http://").unwrap_or(base);
+    let authority = after.split('/').next().unwrap_or("");
+    if let Some(rest) = href.strip_prefix('/') {
+        return alloc::format!("http://{authority}/{rest}");
+    }
+    match base.rfind('/') {
+        Some(i) => alloc::format!("{}{href}", &base[..=i]),
+        None => alloc::format!("http://{authority}/{href}"),
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(stripped) = tail.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&#39;") {
+            out.push('\'');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&nbsp;") {
+            out.push(' ');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn html_to_lines(html: &str, base_url: &str) -> (Vec<String>, Vec<(String, String)>) {
+    // Links first: <a href="...">text</a> (simple scan, case-sensitive
+    // on lowercase tag names as served by typical test servers).
+    let mut links: Vec<(String, String)> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<a") {
+        let lt = search + rel;
+        let Some(gt_rel) = lower[lt..].find('>') else { break };
+        let gt = lt + gt_rel;
+        let tag = &lower[lt..gt];
+        if let Some(hrel) = tag.find("href") {
+            let after = &html[lt..gt][hrel + 4..];
+            let after = after.trim_start_matches([' ', '=']);
+            let (href, _consumed) = if let Some(stripped) = after.strip_prefix('"') {
+                match stripped.find('"') {
+                    Some(e) => (&stripped[..e], e + 1),
+                    None => ("", 0),
+                }
+            } else if let Some(stripped) = after.strip_prefix('\'') {
+                match stripped.find('\'') {
+                    Some(e) => (&stripped[..e], e + 1),
+                    None => ("", 0),
+                }
+            } else {
+                (after.split_whitespace().next().unwrap_or(""), 0)
+            };
+            if !href.is_empty() {
+                // Link text: up to the next '<'.
+                let text_start = gt + 1;
+                let text_end = html[text_start..].find('<').map(|p| text_start + p).unwrap_or(html.len());
+                let raw_text = &html[text_start..text_end];
+                let label = decode_entities(raw_text).split_whitespace().collect::<Vec<_>>().join(" ");
+                let label = if label.is_empty() { href.to_string() } else { label };
+                links.push((label, resolve_url(base_url, href)));
+            }
+        }
+        search = gt + 1;
+    }
+    // Text: strip tags, block tags become line breaks, and the
+    // contents of <style>/<script> are skipped entirely.
+    let mut text = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut skip_tag: Option<&str> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < bytes.len() && bytes[j] != b'>' {
+                j += 1;
+            }
+            let tag_inner = &lower[name_start..j.min(lower.len())];
+            let closing = tag_inner.starts_with('/');
+            let tag_name = tag_inner.trim_start_matches('/').split_whitespace().next().unwrap_or("");
+            if closing {
+                if skip_tag == Some(tag_name) {
+                    skip_tag = None;
+                }
+            } else if tag_name == "style" || tag_name == "script" {
+                skip_tag = Some(if tag_name == "style" { "style" } else { "script" });
+            }
+            if skip_tag.is_none()
+                && matches!(tag_name, "p" | "div" | "br" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr" | "blockquote" | "title")
+            {
+                text.push('\n');
+            }
+            i = if j < bytes.len() { j + 1 } else { bytes.len() };
+        } else if skip_tag.is_some() {
+            i += 1;
+        } else {
+            // Copy one UTF-8 char.
+            let ch_len = utf8_len(bytes[i]);
+            let end = (i + ch_len).min(bytes.len());
+            text.push_str(&html[i..end]);
+            i = end;
+        }
+    }
+    let text = decode_entities(&text);
+    // Split + collapse whitespace + word-wrap to ~84 columns.
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let collapsed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        for word in collapsed.split(' ') {
+            if cur.is_empty() {
+                cur = word.to_string();
+            } else if cur.chars().count() + 1 + word.chars().count() <= 84 {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(core::mem::take(&mut cur));
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::from("(empty page)"));
+    }
+    (lines, links)
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+fn browser_load(wm: &mut WindowManager, raw: &str) {
+    let mut url = raw.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        url = alloc::format!("http://{url}");
+    }
+    if url.starts_with("https://") {
+        wm.browser_status = String::from("HTTPS is not supported yet (plain HTTP only)");
+        wm.browser_lines = alloc::vec![
+            alloc::format!("Cannot open {url}:"),
+            String::from("WinRus has no TLS support yet - try an http:// address instead."),
+        ];
+        wm.browser_links.clear();
+        wm.browser_scroll = 0;
+        serial_println!("BROWSER: https unsupported {url}");
+        return;
+    }
+    wm.browser_status = alloc::format!("Loading {url} ...");
+    let mut cur = url;
+    for _ in 0..5 {
+        match crate::net::http_get(&cur) {
+            Ok(resp) => {
+                if (300..400).contains(&(resp.status as i32)) {
+                    if let Some(loc) = resp.location.clone() {
+                        cur = resolve_url(&cur, &loc);
+                        continue;
+                    }
+                }
+                let (lines, links) = html_to_lines(&String::from_utf8_lossy(&resp.body), &cur);
+                let nlines = lines.len();
+                let nlinks = links.len();
+                wm.browser_lines = lines;
+                wm.browser_links = links;
+                wm.browser_scroll = 0;
+                wm.browser_url = cur.clone();
+                wm.browser_status = alloc::format!("{} - {} bytes (plain HTTP)", resp.status, resp.body.len());
+                serial_println!("BROWSER: loaded {cur} status={} lines={nlines} links={nlinks}", resp.status);
+                return;
+            }
+            Err(e) => {
+                wm.browser_lines = alloc::vec![
+                    alloc::format!("Failed to load {cur}"),
+                    alloc::format!("{e}"),
+                ];
+                wm.browser_links.clear();
+                wm.browser_scroll = 0;
+                wm.browser_status = String::from("Load failed");
+                serial_println!("BROWSER: failed {cur} ({e})");
+                return;
+            }
+        }
+    }
+    wm.browser_status = String::from("Too many redirects");
+    wm.browser_lines = alloc::vec![String::from("Too many redirects (gave up after 5).")];
+    wm.browser_links.clear();
+    wm.browser_scroll = 0;
+}
+
+fn draw_browser_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    d.fill_rect(cx as usize, cy as usize, cw as usize, ch as usize, (242, 245, 250));
+    let ink_dim = (90, 100, 120);
+    // Address bar + Go button.
+    let bar_w = (cw - 104).max(40) as usize;
+    let border = if wm.browser_addr_focus { BORDER_ACTIVE } else { (170, 178, 190) };
+    d.fill_rounded_rect((cx + 7) as usize, (cy + 7) as usize, bar_w + 2, 30, 6, border);
+    d.fill_rounded_rect((cx + 8) as usize, (cy + 8) as usize, bar_w, 28, 6, WHITE);
+    let mut shown = wm.browser_url.clone();
+    if shown.is_empty() {
+        d.draw_text((cx + 16) as usize, (cy + 14) as usize, "http://example.com", ink_dim, 1);
+    } else {
+        if wm.browser_addr_focus {
+            shown.push('_');
+        }
+        d.draw_text((cx + 16) as usize, (cy + 14) as usize, &shown, (20, 24, 32), 1);
+    }
+    let go_x = cx + cw - 88;
+    d.fill_rounded_rect(go_x as usize, (cy + 8) as usize, 80, 28, 6, ACCENT);
+    d.draw_text((go_x + 28) as usize, (cy + 13) as usize, "Go", PAPER, 2);
+    d.draw_text((cx + 10) as usize, (cy + 42) as usize, &wm.browser_status, ink_dim, 1);
+    // Body rows: text lines, then an optional Links section.
+    let body_top = cy + BROWSER_BODY_Y;
+    let max_rows = (((cy + ch) - body_top) / BROWSER_LINE_H).max(0) as usize;
+    let total_rows = wm.browser_lines.len() + if wm.browser_links.is_empty() { 0 } else { 1 + wm.browser_links.len() };
+    let scroll = wm.browser_scroll.min(total_rows.saturating_sub(1));
+    for i in 0..max_rows {
+        let row = scroll + i;
+        if row >= total_rows {
+            break;
+        }
+        let y = body_top + (i as i32) * BROWSER_LINE_H;
+        if row < wm.browser_lines.len() {
+            d.draw_text((cx + 10) as usize, y as usize, &wm.browser_lines[row], (20, 24, 32), 1);
+        } else if row == wm.browser_lines.len() {
+            d.draw_text((cx + 10) as usize, y as usize, "Links:", (30, 90, 200), 1);
+        } else {
+            let li = row - wm.browser_lines.len() - 1;
+            if li < wm.browser_links.len() {
+                let label = alloc::format!("[{}] {}", li + 1, wm.browser_links[li].0);
+                d.draw_text((cx + 10) as usize, y as usize, &label, (30, 90, 200), 1);
+            }
+        }
+    }
+}
+
+fn browser_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Browser).cloned() else { return };
+    let (cx, cy, cw, _ch) = win.client_rect();
+    let go_x = cx + cw - 88;
+    if x >= go_x && x < go_x + 80 && y >= cy + 8 && y < cy + 36 {
+        let url = wm.browser_url.clone();
+        browser_load(wm, &url);
+        compose(d, wm);
+        return;
+    }
+    if y >= cy + 8 && y < cy + 36 && x < go_x {
+        wm.browser_addr_focus = true;
+        wm.browser_addr_sel = true;
+        compose(d, wm);
+        return;
+    }
+    wm.browser_addr_focus = false;
+    wm.browser_addr_sel = false;
+    let body_top = cy + BROWSER_BODY_Y;
+    if y >= body_top && !wm.browser_links.is_empty() {
+        let row = wm.browser_scroll + ((y - body_top) / BROWSER_LINE_H) as usize;
+        if row > wm.browser_lines.len() {
+            let li = row - wm.browser_lines.len() - 1;
+            if li < wm.browser_links.len() {
+                let url = wm.browser_links[li].1.clone();
+                browser_load(wm, &url);
+            }
+        }
+    }
+    compose(d, wm);
+}
+
 fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
     match kind {
         WinKind::Text => {
@@ -2588,6 +2928,15 @@ fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
             d.fill_rect(x as usize, y as usize, 12, 12, (24, 28, 38));
             d.outline_rect(x as usize, y as usize, 12, 12, (120, 255, 190), 1);
             d.draw_text((x + 2) as usize, (y + 2) as usize, ">_", (120, 255, 190), 1);
+        }
+        WinKind::Browser => {
+            // Globe: disc with equator + meridian lines.
+            d.disc(x + 6, y + 6, 6, PAPER);
+            d.disc(x + 6, y + 6, 5, (16, 22, 34));
+            d.line(x, y + 6, x + 12, y + 6, PAPER);
+            d.line(x + 6, y + 1, x + 6, y + 11, PAPER);
+            d.line(x + 3, y + 3, x + 9, y + 9, PAPER);
+            d.line(x + 9, y + 3, x + 3, y + 9, PAPER);
         }
         WinKind::ControlPanel => {
             // Sliders: three tracks with knobs.
@@ -2951,6 +3300,7 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::ImageViewer => draw_image_viewer(d, wm, win),
         WinKind::Minesweeper => draw_minesweeper(d, wm, win),
         WinKind::UserApp => draw_user_app(d, wm, win),
+        WinKind::Browser => draw_browser_content(d, wm, win),
     }
 }
 
@@ -3121,6 +3471,9 @@ fn do_menu_action(d: &mut Display, wm: &mut WindowManager, action: MenuAction) {
         MenuAction::OpenPaint => {
             ensure_paint_canvas(wm);
             open_or_focus(wm, WinKind::Paint);
+        }
+        MenuAction::OpenBrowser => {
+            open_or_focus(wm, WinKind::Browser);
         }
         MenuAction::OpenMinesweeper => {
             ensure_minesweeper(wm);
@@ -3414,6 +3767,10 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
         if win.kind == WinKind::Calculator {
             calc_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::Browser {
+            browser_client_click(d, wm, x, y);
             return;
         }
         if win.kind == WinKind::Paint {
@@ -3940,6 +4297,25 @@ pub fn on_key_char(ch: char, ctrl: bool) {
                 d.show_cursor(was);
                 d.present();
             }
+            Some(WinKind::Browser) => {
+                if wm.browser_addr_focus {
+                    if wm.browser_addr_sel {
+                        wm.browser_url.clear();
+                        wm.browser_addr_sel = false;
+                    }
+                    if wm.browser_url.chars().count() < 512 {
+                        wm.browser_url.push(ch);
+                    }
+                } else {
+                    match ch {
+                        'j' => wm.browser_scroll = wm.browser_scroll.saturating_add(1),
+                        'k' => wm.browser_scroll = wm.browser_scroll.saturating_sub(1),
+                        ' ' => wm.browser_scroll = wm.browser_scroll.saturating_add(10),
+                        _ => {}
+                    }
+                }
+                compose(d, wm);
+            }
             Some(WinKind::Text) | None => {
                 if wm.text_window().is_none() {
                     serial_println!("KEY dropped: no text window open");
@@ -4019,6 +4395,17 @@ pub fn on_key_backspace() {
                 d.show_cursor(was);
                 d.present();
             }
+            Some(WinKind::Browser) => {
+                if wm.browser_addr_focus {
+                    if wm.browser_addr_sel {
+                        wm.browser_url.clear();
+                        wm.browser_addr_sel = false;
+                    } else {
+                        wm.browser_url.pop();
+                    }
+                    compose(d, wm);
+                }
+            }
             Some(WinKind::Text) | None => {
                 let Some(win) = ensure_text_focused(d, wm) else {
                     serial_println!("KEY dropped: no text window open");
@@ -4071,6 +4458,12 @@ pub fn on_key_enter() {
         }
         if focused_kind(wm) == Some(WinKind::Calculator) {
             calc_press(wm, b'=');
+            compose(d, wm);
+            return;
+        }
+        if focused_kind(wm) == Some(WinKind::Browser) && wm.browser_addr_focus {
+            let url = wm.browser_url.clone();
+            browser_load(wm, &url);
             compose(d, wm);
             return;
         }
@@ -5779,13 +6172,21 @@ pub fn tick_second() {
         let was = d.hide_cursor();
         wm.tick_count = wm.tick_count.wrapping_add(1);
         wm.caret_visible = !wm.caret_visible;
-        if let Some(win) = wm.text_window() {
-            if !win.minimized {
-                draw_caret_cell(d, wm, &win);
+        // Caret/prompt redraws only when that window is topmost;
+        // otherwise the blink would paint over windows above it
+        // (e.g. Terminal prompt showing through the Browser).
+        let topmost_kind = wm.windows.iter().rev().find(|w| !w.minimized).map(|w| w.kind);
+        if topmost_kind == Some(WinKind::Text) {
+            if let Some(win) = wm.text_window() {
+                if !win.minimized {
+                    draw_caret_cell(d, wm, &win);
+                }
             }
         }
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal && !w.minimized).cloned() {
-            redraw_term_cmdline(d, wm, &win);
+        if topmost_kind == Some(WinKind::Terminal) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal && !w.minimized).cloned() {
+                redraw_term_cmdline(d, wm, &win);
+            }
         }
         draw_taskbar_clock(d, wm);
         if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {

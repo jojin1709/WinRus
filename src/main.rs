@@ -2000,6 +2000,10 @@ fn main() {
         );
         send_line(&mut stdin, &format!("screendump {ppm_t_arg}"), 900);
         // Browser: pinned row 11 (index 10 at pitch 38 from row 1).
+        // Window (140,80,760x520), TITLE_H=30 -> client y=110, body
+        // top = 110+64=174, line pitch 19. Index page renders 4 text
+        // lines (title, h1, intro, link text), then "Links:" header
+        // (row 4), then link row 1 at y = 174+5*19+9 = 278.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
         click_at(&mut stdin, &slog, 146, sh - 459 + 10 * 38); // Browser pinned (row 11)
         all &= check_step("Browser opens", wait_log_contains(&slog, "kind=Browser"));
@@ -2007,11 +2011,28 @@ fn main() {
         send_line(&mut stdin, "sendkey ret", 4000);
         all &= check_step(
             "Browser fetches index page",
-            wait_log_contains(&slog, "HTTP: GET http://10.0.2.2:8916/ -> 200"),
+            wait_log_contains(&slog, "BROWSER: loaded http://10.0.2.2:8916/ status=200"),
         );
-        sleep(Duration::from_millis(1200));
+        sleep(Duration::from_millis(1000));
         send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
-        all &= check_step("proof screendumps taken", ppm_t.exists() && ppm_b.exists());
+        click_at(&mut stdin, &slog, 200, 278); // first link row ("Second page")
+        all &= check_step(
+            "Browser follows link to page2",
+            wait_log_contains(&slog, "BROWSER: loaded http://10.0.2.2:8916/page2.html status=200"),
+        );
+        sleep(Duration::from_millis(800));
+        // DNS: click the address bar (selects all), type a hostname.
+        click_at(&mut stdin, &slog, 300, 132);
+        type_text(&mut stdin, &slog, "http://example.com/");
+        send_line(&mut stdin, "sendkey ret", 6000);
+        all &= check_step("DNS resolves example.com", wait_log_contains(&slog, "DNS: example.com ->"));
+        all &= check_step(
+            "Browser loads example.com via DNS",
+            wait_log_contains(&slog, "BROWSER: loaded http://example.com/ status=200"),
+        );
+        send_line(&mut stdin, &format!("screendump {}", ppm_b_arg.replace("browser", "dns")), 900);
+        let ppm_dns = cwd.join("proof16-dns.ppm");
+        all &= check_step("proof screendumps taken", ppm_t.exists() && ppm_b.exists() && ppm_dns.exists());
         send_line(&mut stdin, "quit", 100);
         drop(stdin);
         let status = child.wait().expect("failed to wait on qemu");
