@@ -67,10 +67,18 @@ exc_err!(vmm_handler, "VMM COMMUNICATION");
 exc_err!(security_handler, "SECURITY EXCEPTION");
 
 extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, code: u64) -> ! {
-    serial_println!("NOTE: double fault taken on dedicated IST stack (no silent reboot)");
+    // IST stack: this must never fault again. Print CR2 + error code
+    // first (plain serial only), then the full report.
+    let cr2 = Cr2::read().map(|a| a.as_u64()).unwrap_or(0);
+    serial_println!(
+        "DOUBLE FAULT DETAIL cr2={cr2:#x} err={code:#x} rip={:#x} rsp={:#x}",
+        frame.instruction_pointer.as_u64(),
+        frame.stack_pointer.as_u64()
+    );
     report("DOUBLE FAULT", frame, Some(code))
 }
 
+#[allow(dead_code)] // superseded by kernel_fault_report via fault_stub; kept for reference
 extern "x86-interrupt" fn page_fault_handler(
     frame: InterruptStackFrame,
     err: PageFaultErrorCode,
@@ -81,6 +89,30 @@ extern "x86-interrupt" fn page_fault_handler(
         "EXCEPTION PAGE FAULT cr2={cr2:#x} err={err:?} rip={:#x} rsp={:#x}",
         frame.instruction_pointer.as_u64(),
         frame.stack_pointer.as_u64()
+    );
+    display::banner("PAGE FAULT");
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
+/// Kernel-mode #PF entry used by process::fault_stub (the stub
+/// stashes err/rip/rsp into process::FAULT_* globals first).
+/// Same reporting behaviour as page_fault_handler above.
+#[no_mangle]
+pub extern "C" fn kernel_fault_report() -> ! {
+    interrupts::disable();
+    let cr2 = Cr2::read().unwrap_or(x86_64::VirtAddr::zero()).as_u64();
+    let (err_raw, frip, frsp) = unsafe {
+        (
+            *addr_of!(crate::process::FAULT_ERR),
+            *addr_of!(crate::process::FAULT_RIP),
+            *addr_of!(crate::process::FAULT_RSP),
+        )
+    };
+    let err = PageFaultErrorCode::from_bits_truncate(err_raw);
+    serial_println!(
+        "EXCEPTION PAGE FAULT cr2={cr2:#x} err={err:?} rip={frip:#x} rsp={frsp:#x}"
     );
     display::banner("PAGE FAULT");
     loop {
@@ -200,7 +232,18 @@ pub fn init_idt() {
         idt.segment_not_present.set_handler_fn(segment_not_present_handler);
         idt.stack_segment_fault.set_handler_fn(stack_segment_handler);
         idt.general_protection_fault.set_handler_fn(protection_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
+        // Stage 13: #PF goes through the fault stub (user faults are
+        // turned into process crashes by the scheduler; kernel faults
+        // fall back to kernel_fault_report above).
+        let (timer_addr, syscall_addr, fault_addr) = crate::process::stub_addrs();
+        idt.page_fault
+            .set_handler_addr(x86_64::VirtAddr::new(fault_addr));
+        // IRQ0 (PIT scheduler tick) -> asm timer stub.
+        idt[32].set_handler_addr(x86_64::VirtAddr::new(timer_addr));
+        // int 0x80 syscall gate, callable from ring 3.
+        idt[0x80]
+            .set_handler_addr(x86_64::VirtAddr::new(syscall_addr))
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
         idt.x87_floating_point.set_handler_fn(x87_handler);
         idt.alignment_check.set_handler_fn(alignment_handler);
         idt.machine_check.set_handler_fn(machine_check_handler);
@@ -219,7 +262,7 @@ pub fn init_idt() {
         let idt_static: &'static InterruptDescriptorTable = &*addr_of!(IDT);
         idt_static.load();
     }
-    serial_println!("IDT loaded: all exceptions (double-fault on IST) + IRQ1 keyboard + IRQ12 mouse");
+    serial_println!("IDT loaded: all exceptions (double-fault on IST) + IRQ0 PIT + IRQ1 keyboard + IRQ12 mouse + int80 syscall");
 }
 
 // --------------------------------------------------------------------- PIC

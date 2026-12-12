@@ -24,6 +24,7 @@ mod interrupts;
 mod keyboard;
 mod memory;
 mod mouse;
+mod process;
 mod ps2;
 mod rtc;
 mod serial;
@@ -122,18 +123,21 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     ps2::init();
     rtc::init();
 
+    process::init_pit();
+    interrupts::pic::set_irq_enabled(0, true); // PIT scheduler tick (IRQ0)
     interrupts::pic::set_irq_enabled(interrupts::KEYBOARD_IRQ, true);
     interrupts::pic::set_irq_enabled(interrupts::MOUSE_IRQ, true);
     interrupts::pic::set_irq_enabled(8, true); // RTC update interrupt
     cpu_interrupts::enable();
     let (master_mask, slave_mask) = interrupts::pic::masks();
     serial_println!(
-        "PIC masks: master=0x{master_mask:02X} slave=0x{slave_mask:02X} (expect master 0xF9 = IRQ1+cascade on, slave 0xEF = IRQ12 on)"
+        "PIC masks: master=0x{master_mask:02X} slave=0x{slave_mask:02X} (expect master 0xF8 = IRQ0+IRQ1+cascade on, slave 0xEF = IRQ12 on)"
     );
     serial_println!("READY: interrupts on (IRQ1 keyboard, IRQ12 mouse, RTC clock). Type / move mouse / click!");
 
     let mut last_minute = rtc::read().min;
     loop {
+        process::maybe_run_user();
         x86_64::instructions::hlt();
         if interrupts::take_rtc_tick() {
             let now = rtc::read();

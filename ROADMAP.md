@@ -186,19 +186,38 @@ SHA-256 verified against the standard "abc"/empty test vectors.
 
 ## Stage 13 — User mode, syscalls, separate address spaces, scheduler
 
-- [ ] Ring 3 entry for user code (user stack, TSS RSP0 on interrupts).
-- [ ] System-call gate (int 0x80 or syscall/sysret) with a small,
-      documented ABI: write, read file, open/close, exit, yield.
-- [ ] Separate address spaces per process: own page tables built from
-      the frame allocator, user mappings isolated from kernel mappings.
-- [ ] ELF loader for user programs placed on disk (produced by the
-      Rust toolchain for `x86_64-unknown-none` style binaries).
-- [ ] Preemptive scheduler: timer-driven (PIT or RTC periodic)
-      round-robin between processes, keyboard focus follows the
-      foreground process/window.
-- [ ] Kernel windows host user programs; a crashed user program is
-      reported and terminated without taking the OS down.
-- [ ] Regression + proof (two user programs interleaving output).
+Status: implemented and tested on branch `stage13-usermode`
+(pending acceptance before merge; direct branch push, no PR).
+Proof: `cargo run -- test13` ALL PASS (Terminal `run hello`/`run
+echo`, interleaved USER-OUT H1<E1<H2, echo crash isolated with
+cr2/rip logged, hello exit code 7, kernel alive after crash) plus
+test2/test5/test6/test7/test8/test9/test10/test11/test12
+regressions. Debugging notes: the bootloader maps the kernel at
+low canonical VAs (PML4 index 32), so process tables clone **all**
+live PML4 entries (with a cloned PDPT for the user index) rather
+than only the high half; the asm stubs preserve r10 and the kernel
+callee-saved registers across ring-3 excursions.
+
+- [x] Ring 3 entry for user code (user stack, TSS RSP0 on interrupts).
+- [x] System-call gate (`int 0x80`, DPL 3) with a small documented
+      ABI (see kernel/src/process.rs header): exit, write,
+      open/read/close, yield, getpid, spawn_count.
+- [x] Separate address spaces per process: own page tables built
+      from the frame allocator (kernel mappings shared read-only by
+      layout, user mappings present/user/writable only in the
+      owning table; syscall pointers validated against the
+      process's mapped ranges).
+- [x] ELF loader for user programs (from disk via `spawn_from_file`
+      and embedded examples built by kernel/build.rs from
+      `user/*.rs` for `x86_64-unknown-none`, linked at 0x40000000).
+- [x] Preemptive scheduler: PIT 100 Hz timer-driven round-robin
+      (100 ms slices) between processes via asm context-save stubs;
+      keyboard/mouse focus follows the foreground window.
+- [x] Kernel windows host user programs (UserApp windows show the
+      process output live); a crashed user program is reported
+      (pid, CR2, RIP, error code) and terminated without taking
+      the OS down.
+- [x] Regression + proof (two user programs interleaving output).
 
 ## Stage 14 — Load and run own Rust apps from disk
 

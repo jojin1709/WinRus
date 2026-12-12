@@ -109,6 +109,11 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
     args.push(format!("format=raw,file={},if=ide,index=1", disk.display()));
     args.push("-accel".to_string());
     args.push(env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()));
+    if let Ok(extra) = env::var("QEMU_EXTRA_ARGS") {
+        for a in extra.split_whitespace() {
+            args.push(a.to_string());
+        }
+    }
     args
 }
 
@@ -444,7 +449,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -1535,6 +1540,97 @@ fn main() {
             ppm_lo.exists()
         );
         println!("test12 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test13 mode
+    if mode.as_deref() == Some("test13") {
+        // Stage 13 proof: spawn hello + echo user processes from the
+        // Terminal, interleaved write/yield output, echo crashes
+        // (isolated), hello exits with code 7, kernel keeps running.
+        // Layout: Terminal default (180,120,680x420) title center
+        // (280,135); taskbar button i center (216+i*176, sh-20).
+        let ppm_u = cwd.join("proof13-user.ppm");
+        let ppm_u_arg = ppm_u.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test13: user-mode spawn/interleave/crash proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
+        type_text(&mut stdin, &slog, "run hello");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("hello spawned", wait_log_contains(&slog, "USER SPAWN pid="));
+        all &= check_step(
+            "hello writes from ring 3",
+            wait_log_contains(&slog, "USER-OUT pid=1 Hello from user mode!"),
+        );
+        // Refocus Terminal (UserApp window took focus), spawn echo.
+        click_at(&mut stdin, &slog, 280, 135); // Terminal title bar
+        type_text(&mut stdin, &slog, "run echo");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("echo spawned", wait_log_contains(&slog, "USER-OUT pid=2 echo ready"));
+        all &= check_step("echo crashes in isolation", wait_log_contains(&slog, "USER CRASH pid=2"));
+        let mut hello_exited = false;
+        for _ in 0..8 {
+            if wait_log_contains(&slog, "USER EXIT pid=1 code=7") {
+                hello_exited = true;
+                break;
+            }
+        }
+        all &= check_step("hello exits code 7", hello_exited);
+        // Kernel + terminal still usable after the crash.
+        click_at(&mut stdin, &slog, 280, 135); // Terminal title (refocus)
+        type_text(&mut stdin, &slog, "echo still-alive");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("kernel alive after crash", wait_log_contains(&slog, "TERM-OUT still-alive"));
+        // Host-side interleave check on the full serial log:
+        // H1 before E1 before H9 (echo ran while hello was live).
+        let text = std::fs::read_to_string(&slog).unwrap_or_default();
+        let pos = |needle: &str| text.find(needle).unwrap_or(usize::MAX);
+        let interleaved = pos("USER-OUT pid=1 H1") < pos("USER-OUT pid=2 E1")
+            && pos("USER-OUT pid=2 E1") < pos("USER-OUT pid=1 H2");
+        all &= check_step("hello/echo interleaved (round-robin)", interleaved);
+        // Raise the hello UserApp window (taskbar index 2) for proof.
+        click_at(&mut stdin, &slog, 216 + 2 * 176, sh - 20);
+        send_line(&mut stdin, &format!("screendump {ppm_u_arg}"), 900);
+        all &= check_step("proof screendump taken", ppm_u.exists());
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!("qemu status={status} proof13-user={}", ppm_u.exists());
+        if let Ok(t) = std::fs::read_to_string(&slog) {
+            for line in t.lines() {
+                if line.contains("USER") {
+                    println!("{line}");
+                }
+            }
+        }
+        println!("test13 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

@@ -28,6 +28,7 @@ Please search existing [issues](https://github.com/jojin1709/WinRus/issues) befo
 - **Control Panel & Task Manager** — Date & Time (hardware RTC, IST), Display (logical/real resolution + wallpaper theme picker), and System (RAM frames, heap, uptime) sections; the wallpaper theme (Original/Dusk/Emerald/Sunset) is saved to `/.config/theme.cfg` and survives reboots. Task Manager lists open windows with working Focus/Minimize/Close row actions and live memory stats.
 - **Calculator, Paint, Image Viewer, Minesweeper** — a working decimal calculator (keyboard + buttons), a Paint canvas (palette, freehand strokes, saves `WINPAINT1` RGB565 files to disk), an Image Viewer that opens those files from Explorer, and a playable Minesweeper (9×9/10, first-click-safe, right-click flags).
 - **Login screen (optional account)** — create a user in Control Panel → Account; the password is stored only as a salted, 1000-round SHA-256 hash in `/.config/user.cfg` (own in-kernel SHA-256). With an account set, boot shows a sign-in screen (wrong passwords rejected); without one, the desktop opens directly. Forgotten password: the login screen's reset deletes the account file for the machine's owner.
+- **User mode & scheduler** — real Ring-3 processes with separate page tables (ELF loader, `int 0x80` syscalls: write/open/read/close/exit/yield/getpid), each hosted in its own window, preemptively scheduled by a 100 Hz PIT tick round-robin. A crashed user program is reported and terminated without taking the OS down. Try it: Terminal → `run hello` / `run echo` (embedded examples; echo crashes on purpose to prove isolation).
 - **Taskbar and start menu** — start button with a working menu (Text window, Terminal, Files, About, Clock, Restart, Shut Down), one button per open window, and a live clock read from the hardware clock, shown in India Standard Time (UTC+05:30).
 - **Real Restart and Shut Down** — Restart pulses the keyboard-controller reset; Shut Down requests ACPI S5 power-off (with a QEMU debug-exit fallback). Both were verified end-to-end in QEMU.
 - **Persistent filesystem** — WinRusFS on a separate virtual disk (`winrus-disk.img`): folders, create/rename, copy/cut/paste, multi-select (Ctrl/Shift-click, Ctrl+A), and a working **Recycle Bin** (delete moves items to `/.recycle` with their original location recorded; Restore and Empty Bin really work, across reboots). Files survive Restarts, shutdowns and rebuilds. Explorer has a sidebar (Home, Recycle Bin, current folders, disk-usage summary) and list/icon views.
@@ -166,8 +167,9 @@ multi-select, Recycle Bin) on `stage10-explorer`, the UI polish on
 `stage10-ui-polish`, Stage 11 (Control Panel, persistent themes,
 Task Manager) on `stage11-control-panel`, and Stage 12
 (Calculator, Paint, Image Viewer, Minesweeper, login screen) on
-`stage12-apps-login`, all pending acceptance; Stages 13–18 are not
-implemented yet.
+`stage12-apps-login`, and Stage 13 (user mode, syscalls, separate
+address spaces, preemptive scheduler) on `stage13-usermode`, all
+pending acceptance; Stages 14–18 are not implemented yet.
 
 ## Building from source
 

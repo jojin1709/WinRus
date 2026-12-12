@@ -167,6 +167,7 @@ pub enum WinKind {
     Paint,
     ImageViewer,
     Minesweeper,
+    UserApp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,6 +281,7 @@ impl Window {
             WinKind::Paint => ("Paint", 180, 100, 640, 440),
             WinKind::ImageViewer => ("Image Viewer", 240, 110, 640, 440),
             WinKind::Minesweeper => ("Minesweeper", 330, 140, 380, 420),
+            WinKind::UserApp => ("User App", 300, 140, 560, 360),
         };
         Window {
             id,
@@ -2614,6 +2616,10 @@ fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
             d.line(x + 5, y + 7, x + 8, y + 10, (120, 255, 190));
             d.line(x + 8, y + 10, x + 11, y + 8, (120, 255, 190));
         }
+        WinKind::UserApp => {
+            d.outline_rect((x + 1) as usize, y as usize, 10, 12, (120, 255, 190), 1);
+            d.draw_text((x + 3) as usize, (y + 3) as usize, ">", (120, 255, 190), 1);
+        }
         WinKind::Minesweeper => {
             d.disc(x + 6, y + 6, 5, (40, 44, 58));
             for a in 0..8 {
@@ -2933,6 +2939,7 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::Paint => draw_paint(d, wm, win),
         WinKind::ImageViewer => draw_image_viewer(d, wm, win),
         WinKind::Minesweeper => draw_minesweeper(d, wm, win),
+        WinKind::UserApp => draw_user_app(d, wm, win),
     }
 }
 
@@ -4587,6 +4594,77 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
     }
 }
 
+/// Host window for a user-mode process (created by the loader).
+pub fn open_user_app_window(title: &str) -> u32 {
+    let wm = unsafe { wm_mut() };
+    let id = wm.next_id;
+    wm.next_id += 1;
+    let off = (wm.windows.len() % 4) as i32 * 26;
+    let win = Window {
+        id,
+        title: String::from(title),
+        kind: WinKind::UserApp,
+        x: 300 + off,
+        y: 140 + off,
+        w: 560,
+        h: 360,
+        saved: None,
+        maximized: false,
+        minimized: false,
+    };
+    wm.windows.push(win);
+    wm.focused = Some(id);
+    serial_println!("WM open id={id} kind=UserApp");
+    id
+}
+
+pub fn user_app_exited(window_id: u32, code: i64, crashed: bool) {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        if let Some(pos) = wm.find_pos(window_id) {
+            if crashed {
+                wm.windows[pos].title = alloc::format!("{} [crashed]", wm.windows[pos].title);
+            } else {
+                wm.windows[pos].title = alloc::format!("{} [exited {code}]", wm.windows[pos].title);
+            }
+        }
+        compose(d, wm);
+    });
+}
+
+/// Redraw after a user process appended output (called from the
+/// syscall dispatcher in process.rs).
+pub fn user_window_dirty() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        compose(d, wm);
+    });
+}
+
+fn draw_user_app(d: &mut Display, _wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    match crate::process::output_for_window(win.id) {
+        None => {
+            d.draw_text((cx + 12).max(0) as usize, (cy + 12).max(0) as usize, "(no process)", DIM, 1);
+        }
+        Some((lines, exited)) => {
+            let rows = (((ch - 16) / 16).max(0)) as usize;
+            let start = lines.len().saturating_sub(rows);
+            let max_chars = (((cw - 20) / 8).max(0)) as usize;
+            for (i, line) in lines.iter().skip(start).enumerate() {
+                let shown: String = line.chars().take(max_chars).collect();
+                d.draw_text((cx + 10).max(0) as usize, (cy + 10 + (i as i32) * 16).max(0) as usize, &shown, PAPER, 1);
+            }
+            if exited {
+                let y = cy + 10 + ((lines.len() - start) as i32) * 16;
+                if y + 14 < cy + ch {
+                    d.draw_text((cx + 10).max(0) as usize, y.max(0) as usize, "(process ended)", DIM, 1);
+                }
+            }
+        }
+    }
+}
+
 fn open_notepad_file(wm: &mut WindowManager, idx: usize) {
     let mut buf: Vec<u8> = Vec::new();
     match crate::fs::read_file(idx, &mut buf) {
@@ -5139,6 +5217,21 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             },
             None => alloc::vec![alloc::format!("rm: no such file: {arg}")],
         },
+        "run" => {
+            if arg.is_empty() {
+                alloc::vec!["usage: run <hello|echo|/path/to/elf>".into()]
+            } else {
+                let r = if arg == "hello" || arg == "echo" {
+                    crate::process::spawn_embedded(arg)
+                } else {
+                    crate::process::spawn_from_file(arg)
+                };
+                match r {
+                    Ok(pid) => alloc::vec![alloc::format!("started '{arg}' as pid {pid}")],
+                    Err(e) => alloc::vec![alloc::format!("run: {e}")],
+                }
+            }
+        }
         "echo" => alloc::vec![arg.to_string()],
         "clear" | "reboot" | "shutdown" => Vec::new(), // handled by caller
         other => alloc::vec![alloc::format!("unknown command: {other} (try 'help')")],
