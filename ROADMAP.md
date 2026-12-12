@@ -272,16 +272,33 @@ window-close terminates pid 3, run-from-disk after reboot).
 
 ## Stage 15 — Better filesystem and SATA
 
-- [ ] AHCI/SATA driver (PCI enumeration, port reset, IDENTIFY, DMA
-      or PIO transfers) so WinRus can use SATA disks in QEMU
-      (`-device ahci` + drive) in addition to IDE.
-- [ ] Filesystem v2: fragmented extents (extent list per file),
-      larger capacities, timestamps from the RTC stored per entry,
-      free-space accounting shown in Explorer/About.
-- [ ] `fsck`-style consistency check at boot (report only, no silent
-      repair that hides corruption).
-- [ ] Migration path from WinRusFS v1 disks (or a clear format prompt).
-- [ ] Regression + proof on both IDE and SATA-backed disks in QEMU.
+Status: implemented and tested on branch `stage15-fs2-sata`.
+Proof: `cargo run -- test15` ALL PASS — phase A: the owner's v1
+backup disk boots on IDE and migrates in place to FSv2
+(`FS MIGRATED v1 -> v2`, clean fsck); phase B: fresh disk on
+SATA/AHCI formats FSv2, a file fragmented across a freed gap
+(3 files / 4 extents in fsck), both survive reboot. AHCI driver:
+PCI scan + BAR5, HBA reset, per-port spin-up/COMRESET, IDENTIFY,
+polled READ/WRITE DMA EXT (slot 0). Disk size now comes from
+IDENTIFY (the v1 superblock's 65536-sector total was wrong for
+the 16 MiB images; corrected at mount). Timestamps are RTC unix
+seconds (ctime/mtime per entry, shown by Terminal `ls`).
+
+- [x] AHCI/SATA driver (PCI enumeration, port reset, IDENTIFY, DMA
+      transfers) so WinRus can use SATA disks in QEMU
+      (`QEMU_DISK=sata`: `-device ahci` + drive) in addition to IDE.
+- [x] Filesystem v2: fragmented extents (extent list per file, up
+      to 4 extents), timestamps from the RTC stored per entry,
+      free-space accounting shown in Control Panel -> System and
+      the Terminal `disk` command (superblock corrected to the
+      IDENTIFY-reported size).
+- [x] `fsck`-style consistency check at boot (report only, no silent
+      repair that hides corruption); also runnable as Terminal
+      `fsck`.
+- [x] Migration path from WinRusFS v1 disks (in-place at mount:
+      single extents become one-extent lists, timestamps start 0).
+- [x] Regression + proof on both IDE and SATA-backed disks in QEMU
+      (test15 + test6/test10/test13/test14 regressions).
 
 ## Stage 16 — Networking and a simple text web browser
 

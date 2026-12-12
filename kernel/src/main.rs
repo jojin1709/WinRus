@@ -16,6 +16,7 @@
 
 extern crate alloc;
 
+mod ahci;
 mod ata;
 mod display;
 mod fs;
@@ -24,6 +25,7 @@ mod interrupts;
 mod keyboard;
 mod memory;
 mod mouse;
+mod pci;
 mod process;
 mod ps2;
 mod rtc;

@@ -129,8 +129,18 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
         args.push("-drive".to_string());
         args.push(format!("format=raw,file={},if=ide,index=0", env!("BIOS_PATH")));
     }
-    args.push("-drive".to_string());
-    args.push(format!("format=raw,file={},if=ide,index=1", disk.display()));
+    if env::var("QEMU_DISK").map(|v| v.eq_ignore_ascii_case("sata")).unwrap_or(false) {
+        // Stage 15: data disk behind an AHCI controller instead of IDE.
+        args.push("-device".to_string());
+        args.push("ahci,id=ahci0".to_string());
+        args.push("-drive".to_string());
+        args.push(format!("format=raw,file={},if=none,id=disk0", disk.display()));
+        args.push("-device".to_string());
+        args.push("ide-hd,drive=disk0,bus=ahci0.0".to_string());
+    } else {
+        args.push("-drive".to_string());
+        args.push(format!("format=raw,file={},if=ide,index=1", disk.display()));
+    }
     args.push("-accel".to_string());
     args.push(env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()));
     if let Ok(extra) = env::var("QEMU_EXTRA_ARGS") {
@@ -477,7 +487,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -1776,6 +1786,107 @@ fn main() {
         let status = child.wait().expect("failed to wait on qemu");
         println!("qemu status={status} proof14-hello={} proof14-final={}", ppm_h.exists(), ppm_f.exists());
         println!("test14 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test15 mode
+    if mode.as_deref() == Some("test15") {
+        // Stage 15 proof, two phases:
+        //  A) IDE boot of the owner's v1 backup disk -> in-place
+        //     migration to FSv2 (log lines) + clean fsck.
+        //  B) Fresh disk on SATA/AHCI -> format FSv2, fragmented file
+        //     (fill a/b/c, rm b, fill d spans the gap -> 2 extents),
+        //     fsck via Terminal, reboot, fsck again.
+        let ppm = cwd.join("proof15.ppm");
+        let ppm_arg = ppm.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let backup = cwd.join("tools").join("disk-backup-pre-stage7.img");
+        let mut all = true;
+
+        // ---- Phase A: v1 IDE disk migrates to v2 ----
+        let _ = std::fs::remove_file(&slog);
+        let _ = std::fs::copy(&backup, cwd.join("winrus-disk.img"));
+        println!("test15 phase A: v1->v2 migration on IDE -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        all &= check_step("phase A boot READY (IDE)", wait_ready_count(&slog, 1, 120));
+        all &= check_step("v1 disk migrated to FSv2", wait_log_contains(&slog, "FS MIGRATED v1 -> v2"));
+        all &= check_step("fsck clean after migration", wait_log_contains(&slog, "FSCK:") && wait_log_contains(&slog, "0 problems"));
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let _ = child.wait();
+        println!("test15 phase A done");
+
+        // ---- Phase B: fresh FSv2 on SATA/AHCI + fragmentation ----
+        let _ = std::fs::remove_file(cwd.join("winrus-disk.img"));
+        ensure_disk_image();
+        env::set_var("QEMU_DISK", "sata");
+        let _ = std::fs::remove_file(&slog);
+        let _ = std::fs::remove_file(&ppm);
+        println!("test15 phase B: SATA/AHCI + FSv2 fragmentation -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        all &= check_step("phase B boot READY (SATA)", wait_ready_count(&slog, 1, 120));
+        all &= check_step("AHCI disk in use", wait_log_contains(&slog, "BLOCK: using SATA/AHCI disk"));
+        all &= check_step("fresh disk formatted FSv2", wait_log_contains(&slog, "FS: formatted"));
+        all &= check_step("boot fsck clean (SATA)", wait_log_contains(&slog, "0 problems"));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
+        for (cmd, expect) in [
+            ("fill a.bin 8", "FS write /a.bin 4096 bytes"),
+            ("fill b.bin 8", "FS write /b.bin 4096 bytes"),
+            ("fill c.bin 8", "FS write /c.bin 4096 bytes"),
+        ] {
+            type_text(&mut stdin, &slog, cmd);
+            send_line(&mut stdin, "sendkey ret", 700);
+            all &= check_step(&format!("{cmd} written"), wait_log_contains(&slog, expect));
+        }
+        type_text(&mut stdin, &slog, "rm b.bin");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("b.bin deleted (gap freed)", wait_log_contains(&slog, "FS delete /b.bin"));
+        type_text(&mut stdin, &slog, "fill d.bin 12");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("d.bin written across the gap", wait_log_contains(&slog, "FS write /d.bin 6144 bytes"));
+        type_text(&mut stdin, &slog, "fsck");
+        send_line(&mut stdin, "sendkey ret", 900);
+        // 3 files (a,c,d) but 4 extents: d.bin fragmented into 2.
+        all &= check_step("fsck shows 3 files / 4 extents", wait_log_contains(&slog, "FSCK: 3 files, 4 extents, 0 problems"));
+        type_text(&mut stdin, &slog, "disk");
+        send_line(&mut stdin, "sendkey ret", 700);
+        // Reboot on the same SATA disk; FSv2 + fragments must survive.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (side row 3)
+        all &= check_step("Restart reboots (READY x2, SATA)", wait_ready_count(&slog, 2, 120));
+        all &= check_step("fsck clean after reboot", wait_log_contains(&slog, "FSCK: 3 files, 4 extents, 0 problems"));
+        sleep(Duration::from_millis(800));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned
+        type_text(&mut stdin, &slog, "ls");
+        send_line(&mut stdin, "sendkey ret", 700);
+        send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
+        all &= check_step("proof screendump taken", ppm.exists());
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        env::remove_var("QEMU_DISK");
+        println!("qemu status={status} proof15={}", ppm.exists());
+        println!("test15 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

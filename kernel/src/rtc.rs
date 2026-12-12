@@ -128,6 +128,73 @@ pub fn read() -> DateTime {
     }
 }
 
+/// Days since 1970-01-01 for a civil date (Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// Inverse of days_from_civil.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Seconds since the Unix epoch (UTC) for the current RTC time.
+/// The RTC is read in IST (UTC+05:30) by `read()`, so subtract the
+/// offset back out. Used for FSv2 per-entry timestamps.
+pub fn unix_seconds() -> u32 {
+    let dt = read();
+    let days = days_from_civil(dt.year as i64, dt.month as u32, dt.day as u32);
+    let local = days * 86400 + dt.hour as i64 * 3600 + dt.min as i64 * 60 + dt.sec as i64;
+    (local - 19800).max(0) as u32
+}
+
+/// Break a Unix timestamp back into an IST DateTime for display.
+pub fn from_unix(ts: u32) -> DateTime {
+    let local = ts as i64 + 19800;
+    let days = local.div_euclid(86400);
+    let secs = local.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    DateTime {
+        sec: (secs % 60) as u8,
+        min: ((secs / 60) % 60) as u8,
+        hour: (secs / 3600) as u8,
+        day: d as u8,
+        month: m as u8,
+        year: y as u16,
+    }
+}
+
+/// "YYYY-MM-DD HH:MM" for a Unix timestamp into buf (16 bytes).
+pub fn format_unix(buf: &mut [u8], ts: u32) -> usize {
+    let dt = from_unix(ts);
+    let mut p = 0;
+    put4(buf, &mut p, dt.year);
+    buf[p] = b'-'; p += 1;
+    put2(buf, &mut p, dt.month);
+    buf[p] = b'-'; p += 1;
+    put2(buf, &mut p, dt.day);
+    buf[p] = b' '; p += 1;
+    put2(buf, &mut p, dt.hour);
+    buf[p] = b':'; p += 1;
+    put2(buf, &mut p, dt.min);
+    p
+}
+
 fn put2(buf: &mut [u8], pos: &mut usize, v: u8) {
     buf[*pos] = b'0' + (v / 10) % 10;
     *pos += 1;

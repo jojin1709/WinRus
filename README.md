@@ -26,7 +26,7 @@ cargo run
 Works today:
 
 - **Desktop & window manager** — movable/resizable windows, edge snapping, taskbar with tray and hardware clock, two-column Start menu with live search, calendar popup, Show-desktop strip, right-click desktop menu, and an Alt+Tab switcher.
-- **Files & apps** — persistent WinRusFS disk (Explorer with sidebar, list/icon views, copy/cut/paste, multi-select and a working Recycle Bin), Text editor, Terminal, Calculator, Paint + Image Viewer, Minesweeper, Clock, Control Panel and Task Manager.
+- **Files & apps** — persistent WinRusFS disk (Explorer with sidebar, list/icon views, copy/cut/paste, multi-select and a working Recycle Bin), Text editor, Terminal, Calculator, Paint + Image Viewer, Minesweeper, Clock, Control Panel and Task Manager. FSv2 adds fragmented file extents, per-file timestamps, free-space accounting and a boot-time `fsck` (report-only); v1 disks migrate in place. The data disk works over IDE or SATA/AHCI (`QEMU_DISK=sata`).
 - **User mode** — real Ring-3 ELF programs with private page tables, `int 0x80` syscalls, a preemptive 100 Hz scheduler, and one window per program; a crashed program is terminated without taking the OS down. Try `run hello` in the Terminal.
 - **Optional login** — accounts created in Control Panel store only a salted iterated SHA-256 hash; sign-in is enforced at boot when an account exists. This is hobby-grade single-user protection, **not a security boundary**.
 - **Smooth text & glass UI** — TrueType fonts (cached glyphs), blurred-wallpaper glass, rounded windows, hover highlights, dirty-rectangle presents.
@@ -36,12 +36,12 @@ Not yet / known limits:
 - Tested **only in QEMU**; real hardware is untested.
 - **No networking, audio or USB yet** (later roadmap stages); input is PS/2 keyboard and mouse.
 - **UEFI + WHPX warm reset hangs** in firmware, so Restart freezes on that combo — the default BIOS boot restarts correctly (see the website FAQ).
-- WinRusFS limits: 128 entries, 23-char names, one extent per file, no journal/timestamps/permissions.
+- WinRusFS limits: 128 entries, 23-char names, at most 4 extents per file, no journal or permissions.
 - The kernel is single-core; user processes are isolated, kernel apps share one address space.
 
 ## Project layout
 
-- `kernel/src/` — the OS: `main.rs` (boot), `memory.rs` (frames + heap), `interrupts.rs` + `gdt.rs` (IDT/PIC/GDT/TSS), `ps2.rs`/`keyboard.rs`/`mouse.rs` (input), `rtc.rs` (hardware clock), `ata.rs` + `fs.rs` (IDE disk + WinRusFS), `display.rs` (framebuffer graphics, wallpaper, fonts), `wm.rs` (window manager + all apps + login), `process.rs` (Ring-3 processes, ELF loader, syscalls, scheduler), `sha256.rs` (password hashing), `serial.rs`.
+- `kernel/src/` — the OS: `main.rs` (boot), `memory.rs` (frames + heap), `interrupts.rs` + `gdt.rs` (IDT/PIC/GDT/TSS), `ps2.rs`/`keyboard.rs`/`mouse.rs` (input), `rtc.rs` (hardware clock), `ata.rs` (IDE PIO + block dispatch) + `fs.rs` (WinRusFS FSv2), `pci.rs`/`ahci.rs` (PCI scan + SATA), `display.rs` (framebuffer graphics, wallpaper, fonts), `wm.rs` (window manager + all apps + login), `process.rs` (Ring-3 processes, ELF loader, syscalls, scheduler), `sha256.rs` (password hashing), `serial.rs`.
 - `user/` — Ring-3 SDK (`sdk.rs`), example apps (`hello`, `echo`), linker script and ABI documentation.
 - `src/main.rs` — host runner: QEMU spawn (BIOS/UEFI, WHPX/TCG) and the headless test harness.
 - `build.rs`, `kernel/build.rs` — boot images and example-program builds.
@@ -65,6 +65,7 @@ cargo run -- test11       # Control Panel, persisted theme, Task Manager
 cargo run -- test12       # Calculator, Paint, Viewer, Minesweeper, login
 cargo run -- test13       # Ring-3 spawn/interleave/crash isolation
 cargo run -- test14       # apps from disk: install, launch, terminate, reboot
+cargo run -- test15       # FSv2 migration + extents/fsck on IDE and SATA/AHCI
 cargo run -- testfix      # punctuation keys + cursor-over-text proof
 cargo run -- testexc      # deliberate page fault + double fault handlers
 cargo run -- testwrap     # word-wrap proof

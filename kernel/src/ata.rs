@@ -3,6 +3,8 @@
 //! Sector-at-a-time polling transfers; bounded waits everywhere so a
 //! missing disk is reported, never an infinite hang.
 
+use core::ptr::addr_of_mut;
+
 use x86_64::instructions::port::Port;
 
 const BASE: u16 = 0x1F0;
@@ -18,6 +20,11 @@ const REG_STATUS: u16 = BASE + 7;
 const CMD_READ: u8 = 0x20;
 const CMD_WRITE: u8 = 0x30;
 const CMD_FLUSH: u8 = 0xE7;
+const CMD_IDENTIFY: u8 = 0xEC;
+
+// Block-device dispatch (Stage 15): AHCI/SATA when a controller with
+// a disk is present, IDE PIO slave otherwise. Set once by probe().
+static mut USE_AHCI: bool = false;
 
 const STATUS_BSY: u8 = 0x80;
 const STATUS_DRDY: u8 = 0x40;
@@ -67,7 +74,7 @@ unsafe fn select_slave() {
     }
 }
 
-pub fn probe() -> bool {
+fn pio_probe() -> bool {
     unsafe {
         select_slave();
         if !wait_bsy() {
@@ -88,7 +95,7 @@ fn setup_lba(lba: u32) {
     }
 }
 
-pub fn read_sector(lba: u32, buf: &mut [u8; 512]) -> bool {
+fn pio_read_sector(lba: u32, buf: &mut [u8; 512]) -> bool {
     unsafe {
         select_slave();
         if !wait_bsy() {
@@ -109,7 +116,7 @@ pub fn read_sector(lba: u32, buf: &mut [u8; 512]) -> bool {
     }
 }
 
-pub fn write_sector(lba: u32, data: &[u8; 512]) -> bool {
+fn pio_write_sector(lba: u32, data: &[u8; 512]) -> bool {
     unsafe {
         select_slave();
         if !wait_bsy() {
@@ -131,5 +138,74 @@ pub fn write_sector(lba: u32, data: &[u8; 512]) -> bool {
         // Flush cache so data survives power-off.
         out(REG_CMD, CMD_FLUSH);
         wait_bsy()
+    }
+}
+
+/// IDENTIFY (PIO) on the slave: total LBA28 sectors (words 60-61), 0 on error.
+fn pio_total_sectors() -> u32 {
+    unsafe {
+        select_slave();
+        if !wait_bsy() {
+            return 0;
+        }
+        out(REG_COUNT, 0);
+        out(REG_LBA0, 0);
+        out(REG_LBA1, 0);
+        out(REG_LBA2, 0);
+        out(REG_CMD, CMD_IDENTIFY);
+        if !wait_drq() {
+            return 0;
+        }
+        let mut data_port = Port::<u16>::new(REG_DATA);
+        let mut words = [0u16; 256];
+        for w in words.iter_mut() {
+            *w = data_port.read();
+        }
+        words[60] as u32 | ((words[61] as u32) << 16)
+    }
+}
+
+/// Probe order: AHCI/SATA controller with a disk first, else the
+/// IDE primary-slave PIO disk. Initializes the chosen driver.
+pub fn probe() -> bool {
+    unsafe {
+        if crate::ahci::init() {
+            *addr_of_mut!(USE_AHCI) = true;
+            crate::serial_println!("BLOCK: using SATA/AHCI disk ({} sectors)", crate::ahci::total_sectors());
+            return true;
+        }
+    }
+    let ok = pio_probe();
+    if ok {
+        crate::serial_println!("BLOCK: using IDE PIO slave disk ({} sectors)", pio_total_sectors());
+    }
+    ok
+}
+
+pub fn use_ahci() -> bool {
+    unsafe { *addr_of_mut!(USE_AHCI) }
+}
+
+pub fn total_sectors() -> u32 {
+    if use_ahci() {
+        crate::ahci::total_sectors()
+    } else {
+        pio_total_sectors()
+    }
+}
+
+pub fn read_sector(lba: u32, buf: &mut [u8; 512]) -> bool {
+    if use_ahci() {
+        crate::ahci::read_sector(lba, buf)
+    } else {
+        pio_read_sector(lba, buf)
+    }
+}
+
+pub fn write_sector(lba: u32, data: &[u8; 512]) -> bool {
+    if use_ahci() {
+        crate::ahci::write_sector(lba, data)
+    } else {
+        pio_write_sector(lba, data)
     }
 }
