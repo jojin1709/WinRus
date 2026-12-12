@@ -25,18 +25,20 @@ const NOTO_REGULAR: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf
 const MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 
 /// Desktop wallpaper supplied by the project owner (original artwork,
-/// `WinRus_ Dream Build Explore.png`), converted host-side to a
-/// cover-cropped 1280x800 RGB565 raw image and embedded here.
-/// Regenerate with: crop-centre to 1280x800 aspect, resize, RGB565 pack.
+/// `WinRus_ Dream Build Explore.png`), resized host-side (high-quality
+/// bicubic, no cropping — direct resize to the exact screen size)
+/// to a full 24-bit RGB888 raw image and embedded here. (The Stage 7
+/// RGB565 version had a channel-shift bug that crushed green to
+/// ~29% and red to 0; measured means now match the original PNG.)
 const WALLPAPER_W: usize = 1280;
-const WALLPAPER_H: usize = 800;
-const WALLPAPER_RGB565: &[u8] = include_bytes!("../assets/wallpaper-1280x800.rgb565");
+const WALLPAPER_H: usize = 720;
+const WALLPAPER_RGB888: &[u8] = include_bytes!("../assets/wallpaper-1280x720.rgb");
 
 /// Logical drawing size is capped so the QEMU window fits a typical
 /// laptop screen (the firmware may offer a much larger mode; the area
 /// outside the cap is filled with the ground colour).
-pub const MAX_LOGICAL_W: usize = 1280;
-pub const MAX_LOGICAL_H: usize = 800;
+pub const MAX_LOGICAL_W: usize = 1920;
+pub const MAX_LOGICAL_H: usize = 1080;
 
 use crate::serial_println;
 
@@ -81,7 +83,7 @@ struct Glyph {
 /// TrueType pixel size.
 fn scale_to_px(scale: usize) -> u16 {
     match scale {
-        1 => 14,
+        1 => 15,
         2 => 18,
         3 => 24,
         4 => 30,
@@ -999,41 +1001,70 @@ impl Display {
         crate::serial_println!("display: glyph cache warmed ({} glyphs)", self.glyph_cache.len());
     }
 
-    /// Desktop wallpaper: the embedded owner artwork (RGB565,
-    /// cover-cropped to 1280x800), nearest-neighbour scaled to the
-    /// logical size. Cache it with `cache_wallpaper()` right after
-    /// drawing so recomposes are a memcpy of this scene.
+    /// Desktop wallpaper: the embedded owner artwork (RGB888),
+    /// nearest-neighbour scaled to the REAL framebuffer size so the
+    /// whole framebuffer is covered (no flat strips when the logical
+    /// size is capped below the firmware mode). Cache it with
+    /// `cache_wallpaper()` right after drawing so recomposes are a
+    /// memcpy of this scene.
     pub fn draw_wallpaper_scene(&mut self) {
-        let (w, h) = (self.width, self.height);
-        if w > 0 && h > 0 && WALLPAPER_RGB565.len() >= WALLPAPER_W * WALLPAPER_H * 2 {
-            for y in 0..h {
-                let sy = y * WALLPAPER_H / h;
-                let src_row = sy * WALLPAPER_W * 2;
-                for x in 0..w {
-                    let sx = x * WALLPAPER_W / w;
-                    let o = src_row + sx * 2;
-                    let v = u16::from_le_bytes([WALLPAPER_RGB565[o], WALLPAPER_RGB565[o + 1]]);
-                    let r5 = ((v >> 11) & 0x1F) as u8;
-                    let g6 = ((v >> 5) & 0x3F) as u8;
-                    let b5 = (v & 0x1F) as u8;
+        let (rw, rh) = (self.real_width, self.real_height);
+        if rw > 0 && rh > 0 && WALLPAPER_RGB888.len() >= WALLPAPER_W * WALLPAPER_H * 3 {
+            for y in 0..rh {
+                let sy = y * WALLPAPER_H / rh;
+                let src_row = sy * WALLPAPER_W * 3;
+                for x in 0..rw {
+                    let sx = x * WALLPAPER_W / rw;
+                    let o = src_row + sx * 3;
                     let color = (
-                        (r5 << 3) | (r5 >> 2),
-                        (g6 << 2) | (g6 >> 4),
-                        (b5 << 3) | (b5 >> 2),
+                        WALLPAPER_RGB888[o],
+                        WALLPAPER_RGB888[o + 1],
+                        WALLPAPER_RGB888[o + 2],
                     );
-                    self.put_pixel(x, y, color);
+                    if x < self.width && y < self.height {
+                        self.put_pixel(x, y, color);
+                    } else {
+                        self.put_pixel_real(x, y, color);
+                    }
                 }
             }
         } else {
-            self.fill_rect(0, 0, w, h, THEME_GROUND);
+            self.fill_rect(0, 0, self.width, self.height, THEME_GROUND);
+            if self.real_width > self.width {
+                self.fill_real_rect(self.width, 0, self.real_width - self.width, self.real_height, THEME_GROUND);
+            }
+            if self.real_height > self.height {
+                self.fill_real_rect(0, self.height, self.width, self.real_height - self.height, THEME_GROUND);
+            }
         }
-        // Fill any real-framebuffer area outside the logical cap with
-        // the ground colour so no bootloader leftovers show.
-        if self.real_width > self.width {
-            self.fill_real_rect(self.width, 0, self.real_width - self.width, self.real_height, THEME_GROUND);
+    }
+
+    /// Like put_pixel but bounds-checked against the REAL framebuffer
+    /// (used to paint wallpaper past the logical cap).
+    pub fn put_pixel_real(&mut self, x: usize, y: usize, (r, g, b): Color) {
+        if x >= self.real_width || y >= self.real_height {
+            return;
         }
-        if self.real_height > self.height {
-            self.fill_real_rect(0, self.height, self.width, self.real_height - self.height, THEME_GROUND);
+        let idx = (y * self.stride + x) * self.bpp;
+        if idx + self.bpp > self.back.len() {
+            return;
+        }
+        let px = &mut self.back[idx..idx + self.bpp];
+        match self.format {
+            PixelFormat::Rgb => {
+                px[0] = r;
+                if self.bpp > 1 { px[1] = g; }
+                if self.bpp > 2 { px[2] = b; }
+            }
+            PixelFormat::Bgr => {
+                px[0] = b;
+                if self.bpp > 1 { px[1] = g; }
+                if self.bpp > 2 { px[2] = r; }
+            }
+            PixelFormat::U8 => {
+                px[0] = ((r as u16 + g as u16 + b as u16) / 3) as u8;
+            }
+            _ => {}
         }
     }
 }

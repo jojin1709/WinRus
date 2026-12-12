@@ -38,7 +38,7 @@ Please search existing [issues](https://github.com/jojin1709/WinRus/issues) befo
 - **Solid kernel basics** — full IDT with double-fault handling on a dedicated IST stack (exceptions report and halt, never silently reboot), frame allocator from the bootloader memory map, paged kernel heap with working `Box`/`Vec`/`String`, and boot-time memory self-tests.
 - **Double-buffered graphics** — rectangles, gradients, lines, discs, alpha blending, transparent-background text and sprites, presented by copying only the dirty rectangle.
 - **Smooth TrueType text** — Noto Sans for the UI and JetBrains Mono for console grids, rasterized once and cached; glass blur under title bars/taskbar/start menu (sampled from a blurred wallpaper cache), rounded window corners, and hover highlights on buttons and menu items.
-- **Higher resolution, sized to your screen** — the boot image keeps the firmware's default mode (1280x800 in QEMU/OVMF, which fits a typical laptop display instead of the largest 2560x1600 mode), the kernel caps its logical display at 1280x800, and the QEMU window uses `zoom-to-fit` so it never overflows your monitor. Dragging windows coalesces redraws to cut lag.
+- **Sharp native display** — the QEMU window renders the guest 1:1 physical pixels (the runner installs a PerMonitorV2 DPI manifest next to QEMU so Windows does not bitmap-upscale it on scaled displays). Default mode is BIOS 1280x720 (measured below); the wallpaper is embedded in full 24-bit colour at exactly that size and stretched over the whole framebuffer with no strips. Dragging windows coalesces redraws to cut lag.
 
 ## Getting started
 
@@ -76,9 +76,9 @@ Example measurements from the development PC (QEMU, BIOS boot, WHPX, optimized b
 
 | Measurement | Result |
 | --- | --- |
-| Boot to desktop ready (serial `READY`, spawn to ready, BIOS + WHPX) | 9.7 seconds measured in `test7` (Stage 7.1, this PC). Note: UEFI+WHPX warm reset currently hangs inside OVMF, so the runner defaults to BIOS boot (`QEMU_BOOT=uefi` selects UEFI; `QEMU_ACCEL` overrides the accelerator) |
+| Boot to desktop ready (serial `READY`, spawn to ready, BIOS + WHPX) | 5.7 seconds measured in `test7` (quality pass, this PC; varies 5–10s with load). Note: UEFI+WHPX warm reset currently hangs inside OVMF, so the runner defaults to BIOS boot (`QEMU_BOOT=uefi` selects UEFI at 1600x900 via EDID; `QEMU_ACCEL` overrides the accelerator) |
 | Memory self-tests at boot (alloc/free/reuse, 10,000-element `Vec`) | Complete during boot, before `READY` |
-| Display | 1280x720 logical framebuffer on BIOS boot (1280x800 on UEFI), capped in-kernel at 1280x800, dirty-rectangle presents, zoom-to-fit QEMU window |
+| Display | 1280x720 (BIOS default; 1600x900 on UEFI via EDID, 1920x1080 also selectable there — both overflow or break Restart on the dev PC, see ROADMAP quality pass), kernel logical cap 1920x1080, dirty-rectangle presents, native-size SDL window with DPI manifest |
 
 ## How it works
 

@@ -219,6 +219,37 @@ callee-saved registers across ring-3 excursions.
       the OS down.
 - [x] Regression + proof (two user programs interleaving output).
 
+## Quality pass (after Stage 13) — sharpness, wallpaper, edges, brightness, text
+
+Measured on the dev PC (primary 1920x1080 @125%, working 1536x816 logical):
+
+- Resolution trials (boot = spawn→READY serial; drag proxy = test9 wall):
+  BIOS 1280x720+WHPX boot 9.2s / test9 35.4s ALL PASS (final rerun:
+  boot 5.7s in test7, test9 31.7s) — **chosen default**;
+  UEFI 1600x900 (EDID VGA xres/yres) + WHPX boot 7.8s but warm
+  reset hangs in OVMF (no 2nd READY in 75s; Restart would freeze);
+  UEFI 1600x900 + TCG boot 35.9s, test9 97.3s, test5 failures —
+  rejected. 1920x1080 works as a mode but the window (1080+chrome)
+  overflows the primary working area. BIOS/VBE ignores 1600x900
+  requests (falls back to 1280x720). `QEMU_BOOT=uefi` still offers
+  1600x900 for those who prefer pixels over Restart-under-WHPX.
+- DPI: stock QEMU has no DPI manifest, so Windows bitmap-upscaled
+  its window at 125% (soft). The runner now installs a
+  PerMonitorV2 side-by-side manifest next to the QEMU exe;
+  measured window for a 1280x720 guest is 1296x759 physical
+  (1:1, no upscale) vs ~1620x949 without.
+- Wallpaper: replaced the buggy RGB565 embed (measured channel
+  means vs original PNG (8.5, 30.1, 77.1): old file (0.0, 8.7, 79.0)
+  — green at 29%, red lost to a conversion shift bug) with a
+  full 24-bit RGB888 resize to exactly 1280x720, no cropping
+  (source aspect 1.777 vs 1.778 target); means now match the
+  original exactly and sampled kernel pixels equal the source
+  byte-for-byte. The image is scaled over the REAL framebuffer
+  so every mode fills edge-to-edge (no flat strips).
+- Contrast: taskbar/start-menu/popup glass alphas raised
+  (205→232, 218→235, 225→238); small text (scale 1) rasterized
+  at 15px instead of 14px.
+
 ## Stage 14 — Load and run own Rust apps from disk
 
 - [ ] A small SDK/example apps built to the Stage 13 ABI, stored as

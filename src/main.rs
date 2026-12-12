@@ -56,6 +56,23 @@ fn find_qemu() -> Option<String> {
     None
 }
 
+/// The stock QEMU Windows binary has no DPI-awareness manifest, so
+/// on scaled displays (e.g. 125%) Windows bitmap-upscales its window
+/// and everything looks soft. Drop a side-by-side PerMonitorV2
+/// manifest next to the exe (once) so SDL renders 1:1 physical pixels.
+fn ensure_dpi_manifest(qemu: &str) {
+    let exe = Path::new(qemu);
+    let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let manifest = exe.with_file_name(format!("{name}.manifest"));
+    if manifest.exists() {
+        return;
+    }
+    const MANIFEST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n<assemblyIdentity version=\"1.0.0.0\" processorArchitecture=\"amd64\" name=\"QEMU\" type=\"win32\"/>\n<description>QEMU</description>\n<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency>\n<trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\"><security><requestedPrivileges><requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/></requestedPrivileges></security></trustInfo>\n<application xmlns=\"urn:schemas-microsoft-com:asm.v3\"><windowsSettings>\n<dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true</dpiAware>\n<dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\n</windowsSettings></application>\n</assembly>\n";
+    let _ = std::fs::write(&manifest, MANIFEST);
+}
+
 /// QEMU drive arguments. Default boot is the BIOS image on IDE
 /// index 0 with WHPX acceleration, because measured on this PC:
 ///   - BIOS+WHPX: 1280x720 display, warm reset works (second READY
@@ -97,6 +114,13 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
                 );
             }
         }
+        // EDID-forced 1600x900 GOP mode (quality pass measurement:
+        // VGA xres/yres works; the default-mode trick would give
+        // 1280x800, and a satisfiable minimum gives 2560x1600).
+        args.push("-vga".to_string());
+        args.push("none".to_string());
+        args.push("-device".to_string());
+        args.push("VGA,xres=1600,yres=900".to_string());
         args.push("-drive".to_string());
         args.push(format!("if=pflash,format=raw,file={}", pflash.display()));
         args.push("-drive".to_string());
@@ -485,6 +509,7 @@ fn main() {
             exit(2);
         }
     };
+    ensure_dpi_manifest(&qemu);
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     // ------------------------------------------------------------ dev mode

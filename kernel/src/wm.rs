@@ -911,7 +911,7 @@ fn draw_taskbar_clock(d: &mut Display, wm: &WindowManager) {
     let (tx, _, tw_full, _) = tray_clock_rect(swi, shi);
     let x0 = tx.max(0) as usize;
     let zone_w = (tw_full + SHOW_DESKTOP_W).max(0) as usize; // tray + strip
-    d.blend_rect_glass(x0, y0, zone_w, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(x0, y0, zone_w, TASKBAR_H as usize, TASKBAR_COLOR, 232);
     d.blend_rect(x0, y0, zone_w, 2, WHITE, 60);
     if wm.hover_task == Some(TaskHover::Tray) {
         d.blend_rect(x0, y0, tw_full.max(0) as usize, TASKBAR_H as usize, WHITE, 45);
@@ -984,7 +984,7 @@ fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
     let (x, y) = (cx.max(0) as usize, cy.max(0) as usize);
     d.blend_rounded_rect(x + 8, y + 10, cw as usize, ch as usize, BLACK, 90, 10);
     d.fill_rounded_rect(x, y, cw as usize, ch as usize, 10, (90, 140, 220));
-    d.blend_rounded_rect_glass(x + 1, y + 1, (cw - 2) as usize, (ch - 2) as usize, (20, 26, 40), 225, 9, true, true);
+    d.blend_rounded_rect_glass(x + 1, y + 1, (cw - 2) as usize, (ch - 2) as usize, (20, 26, 40), 238, 9, true, true);
     let dt = rtc::read();
     let year = dt.year as i32;
     let month = dt.month as i32;
@@ -2400,7 +2400,7 @@ fn draw_ctx_menu(d: &mut Display, wm: &WindowManager) {
     let h = ctx_height() as usize;
     d.blend_rounded_rect(x + 8, y + 10, CTX_W as usize, h, BLACK, 90, 10);
     d.fill_rounded_rect(x, y, CTX_W as usize, h, 10, (90, 140, 220));
-    d.blend_rounded_rect_glass(x + 1, y + 1, (CTX_W - 2) as usize, h - 2, (20, 26, 40), 225, 9, true, true);
+    d.blend_rounded_rect_glass(x + 1, y + 1, (CTX_W - 2) as usize, h - 2, (20, 26, 40), 238, 9, true, true);
     for (i, &action) in CTX_ITEMS.iter().enumerate() {
         let (ix, iy, iw, ih) = ctx_item_rect((cx, cy), i);
         if wm.ctx_hover == Some(i) {
@@ -2642,7 +2642,7 @@ fn draw_start_button(d: &mut Display, wm: &WindowManager) {
         START_BTN.2 as usize,
         START_BTN.3 as usize,
     );
-    d.blend_rect_glass(bx, by, bw, bh, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(bx, by, bw, bh, TASKBAR_COLOR, 232);
     let hovered = wm.hover_task == Some(TaskHover::Start);
     let base = if wm.start_open { ACCENT } else { (70, 90, 140) };
     d.fill_rounded_rect(bx, by, bw, bh, 8, base);
@@ -2660,7 +2660,7 @@ fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
     let y0 = (sh as i32 - TASKBAR_H) as usize;
     let bx = (TASKBTN_X0 + (i as i32) * TASKBTN_STRIDE) as usize;
     let by = y0 + 6;
-    d.blend_rect_glass(bx, by, TASKBTN_W as usize, 28, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(bx, by, TASKBTN_W as usize, 28, TASKBAR_COLOR, 232);
     let mut alpha = if win.minimized {
         40
     } else if wm.focused == Some(win.id) {
@@ -2692,7 +2692,7 @@ fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
 fn draw_taskbar(d: &mut Display, wm: &WindowManager) {
     let (sw, sh) = d.dimensions();
     let y0 = (sh as i32 - TASKBAR_H) as usize;
-    d.blend_rect_glass(0, y0, sw, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(0, y0, sw, TASKBAR_H as usize, TASKBAR_COLOR, 232);
     d.blend_rect(0, y0, sw, 2, WHITE, 60);
     draw_start_button(d, wm);
     for i in 0..wm.windows.len() {
@@ -2709,7 +2709,7 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
     let my = menu_y(shi) as usize;
     d.blend_rounded_rect(mx + 10, my + 12, MENU_W as usize, MENU_H as usize, BLACK, 90, 12);
     d.fill_rounded_rect(mx, my, MENU_W as usize, MENU_H as usize, 12, (90, 140, 220));
-    d.blend_rounded_rect_glass(mx + 1, my + 1, (MENU_W - 2) as usize, (MENU_H - 2) as usize, (20, 26, 40), 218, 11, true, true);
+    d.blend_rounded_rect_glass(mx + 1, my + 1, (MENU_W - 2) as usize, (MENU_H - 2) as usize, (20, 26, 40), 235, 11, true, true);
     // Header: user avatar + name.
     d.disc((mx + 26) as i32, (my + 26) as i32, 16, (70, 90, 140));
     d.disc((mx + 26) as i32, (my + 26) as i32, 13, (96, 120, 180));
