@@ -1124,7 +1124,7 @@ fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
                 String::from("Kernel heap: 64 MiB"),
                 alloc::format!("Uptime: {}", fmt_hms(wm.tick_count)),
                 alloc::format!("Filesystem entries: {used_e}/{total_e} in use"),
-                alloc::format!("Data sectors used: {used_s}/{total_s}"),
+                alloc::format!("Data: {used_s}/{total_s} sectors, {} free (FSv{})", total_s.saturating_sub(used_s), crate::fs::version()),
             ];
             for (i, line) in lines.iter().enumerate() {
                 d.draw_text(mx.max(0) as usize, (cy + 40 + (i as i32) * 34).max(0) as usize, line, PAPER, 2);
@@ -5155,7 +5155,22 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
     let arg = parts.next().unwrap_or("").trim();
     match name {
         "" => Vec::new(),
-        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm echo clear reboot shutdown".into()],
+        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk echo clear reboot shutdown".into()],
+        "fsck" => {
+            let (p, f, e) = crate::fs::run_fsck();
+            if p == u32::MAX {
+                alloc::vec!["fsck: no disk mounted".into()]
+            } else {
+                alloc::vec![alloc::format!("fsck: {f} files, {e} extents, {p} problems")]
+            }
+        }
+        "disk" => {
+            let (ue, te, us, ts) = crate::fs::stats();
+            alloc::vec![alloc::format!(
+                "{} FSv{}: {} sectors used of {} ({} free), entries {}/{}",
+                crate::fs::disk_kind(), crate::fs::version(), us, ts, ts.saturating_sub(us), ue, te
+            )]
+        }
         "ls" => {
             let target = if arg.is_empty() {
                 wm.term_cwd
@@ -5168,11 +5183,19 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             if crate::fs::is_dir(target) {
                 crate::fs::list(target)
                     .iter()
-                    .map(|(_, n, is_dir, size)| {
+                    .map(|(idx, n, is_dir, size)| {
                         if *is_dir {
                             alloc::format!("{n}/")
                         } else {
-                            alloc::format!("{n} {size}b")
+                            let (_, mt) = crate::fs::entry_times(*idx);
+                            if mt > 0 {
+                                let mut buf = [0u8; 16];
+                                let len = crate::rtc::format_unix(&mut buf, mt);
+                                let date = String::from_utf8_lossy(&buf[..len]).into_owned();
+                                alloc::format!("{n} {size}b {date}")
+                            } else {
+                                alloc::format!("{n} {size}b")
+                            }
                         }
                     })
                     .collect()
@@ -5254,6 +5277,33 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
                 match r {
                     Ok(pid) => alloc::vec![alloc::format!("started '{arg}' as pid {pid}")],
                     Err(e) => alloc::vec![alloc::format!("run: {e}")],
+                }
+            }
+        }
+        "fill" => {
+            // fill <name> <sectors> [char]: create/overwrite a file of
+            // `sectors` 512-byte blocks filled with `char` (default x).
+            let mut it = arg.splitn(3, ' ');
+            let fname = it.next().unwrap_or("");
+            let sectors: usize = it.next().unwrap_or("").trim().parse().unwrap_or(0);
+            let ch = it.next().and_then(|s| s.trim().chars().next()).unwrap_or('x');
+            if fname.is_empty() || sectors == 0 || sectors > 4096 {
+                alloc::vec!["usage: fill <name> <sectors 1..4096> [char]".into()]
+            } else {
+                let idx = match crate::fs::resolve(fname, wm.term_cwd) {
+                    Some(i) if !crate::fs::is_dir(i) => Ok(i),
+                    Some(_) => Err("is a directory"),
+                    None => crate::fs::create(wm.term_cwd, fname, false),
+                };
+                match idx {
+                    Ok(i) => {
+                        let data = alloc::vec![ch as u8; sectors * 512];
+                        match crate::fs::write_file(i, &data) {
+                            Ok(()) => alloc::vec![alloc::format!("wrote {fname} ({} bytes)", data.len())],
+                            Err(e) => alloc::vec![alloc::format!("fill: {e}")],
+                        }
+                    }
+                    Err(e) => alloc::vec![alloc::format!("fill: {e}")],
                 }
             }
         }

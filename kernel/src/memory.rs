@@ -172,7 +172,46 @@ static HEAP_ALLOCATOR: LockedHeap = LockedHeap::empty();
 /// Map the heap pages and initialize the global allocator.
 /// `phys_offset` is BootInfo.physical_memory_offset (virtual address that
 /// physical address 0 is mapped at).
+static mut PHYS_OFFSET: u64 = 0xFFFF_8000_0000_0000;
+
+/// Virtual address at which a physical address is mapped by the
+/// bootloader's physical-memory offset mapping. Use for DMA buffers
+/// (frames from the allocator) and RAM-backed device registers.
+pub fn phys_to_virt(phys: u64) -> u64 {
+    unsafe { (*addr_of_mut!(PHYS_OFFSET)) + phys }
+}
+
+pub fn phys_ptr<T>(phys: u64) -> *mut T {
+    phys_to_virt(phys) as *mut T
+}
+
+/// Best-effort identity mapping of a physical MMIO range into the
+/// kernel page tables (the offset mapping only covers RAM regions).
+/// Returns the identity VA of the range start. Already-mapped pages
+/// are kept as they are.
+pub fn map_mmio(phys: u64, pages: usize) -> u64 {
+    let offset = unsafe { *addr_of_mut!(PHYS_OFFSET) };
+    let (l4_frame, _) = x86_64::registers::control::Cr3::read();
+    let l4_virt = VirtAddr::new(offset + l4_frame.start_address().as_u64());
+    let l4_table = unsafe { &mut *(l4_virt.as_mut_ptr::<PageTable>()) };
+    let mut mapper = unsafe { OffsetPageTable::new(l4_table, VirtAddr::new(offset)) };
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE;
+    let base = phys & !(4096u64 - 1);
+    for i in 0..pages {
+        let addr = base + (i as u64) * 4096;
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+        let frame = PhysFrame::containing_address(PhysAddr::new(addr));
+        unsafe {
+            let _ = mapper.map_to(page, frame, flags, &mut FrameAllocRef);
+        }
+    }
+    phys
+}
+
 pub fn init_heap(phys_offset: u64) -> Result<(), &'static str> {
+    unsafe {
+        *addr_of_mut!(PHYS_OFFSET) = phys_offset;
+    }
     let heap_start = VirtAddr::new(HEAP_START);
     let (l4_frame, _) = x86_64::registers::control::Cr3::read();
     let l4_virt = VirtAddr::new(phys_offset + l4_frame.start_address().as_u64());
