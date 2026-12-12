@@ -66,9 +66,9 @@
     {
       "id": "stage-14",
       "title": "Stage 14 — Load and run own Rust apps from disk",
-      "done": 0,
+      "done": 5,
       "total": 5,
-      "complete": false
+      "complete": true
     },
     {
       "id": "stage-15",
@@ -100,12 +100,12 @@
     }
   ],
   "numberedStages": 12,
-  "completedStages": 7,
+  "completedStages": 8,
   "bootSeconds": 5.7,
   "bootSource": "test7 spawn-to-READY, BIOS+WHPX (varies 5-10s with machine load)",
   "dragTest9Seconds": 31.7,
-  "testsTotal": 11,
-  "testsPass": 11,
+  "testsTotal": 14,
+  "testsPass": 14,
   "tests": {
     "test2": "PASS",
     "test5": "PASS",
@@ -117,6 +117,9 @@
     "test11": "PASS",
     "test12": "PASS",
     "test13": "PASS",
-    "testexc": "PASS"
+    "test14": "PASS",
+    "testfix": "PASS",
+    "testexc": "PASS",
+    "testwrap": "PASS"
   }
 }
