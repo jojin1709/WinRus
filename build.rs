@@ -18,7 +18,10 @@ fn main() {
     uefi_config.frame_buffer.minimum_framebuffer_width = Some(9999);
     uefi_config.frame_buffer.minimum_framebuffer_height = Some(9999);
 
-    // BIOS/VBE: keep the proven 1280x720 minimum request.
+    // BIOS/VBE: proven 1280x720 minimum. (Quality-pass experiment:
+    // requesting 1600x900 here still yields 1280x720 — the BIOS VBE
+    // path ignores larger requests. 1600x900 is available on the
+    // UEFI path via the VGA xres/yres EDID device in the runner.)
     let mut bios_config = bootloader::BootConfig::default();
     bios_config.frame_buffer.minimum_framebuffer_width = Some(1280);
     bios_config.frame_buffer.minimum_framebuffer_height = Some(720);

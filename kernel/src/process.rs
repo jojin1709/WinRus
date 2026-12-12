@@ -1,0 +1,1075 @@
+//! Stage 13: user-mode processes.
+//!
+//! Each process gets its own page tables (kernel half shared, user
+//! half private), a ring-3 context saved in a `UserContext`, and a
+//! kernel stack (TSS RSP0 while it runs). Entry to ring 3 is via the
+//! `user_trampoline` asm stub (iretq); leaving ring 3 happens via:
+//!   - `int 0x80` syscall gate (DPL 3) -> `syscall_stub` saves the
+//!     context and jumps to `scheduler_resume`, which dispatches.
+//!   - PIT timer IRQ0 -> `timer_stub` saves the context and calls
+//!     `scheduler_on_timer` (100ms slices, round-robin preemption).
+//!   - #PF while in user mode -> `fault_stub` saves the context and
+//!     the process is terminated (reported, never a kernel panic).
+//! When no process is runnable, `scheduler_resume` returns on the
+//! saved kernel stack to the main loop (CR3 restored to kernel).
+//!
+//! Syscall ABI (numbers in rax, args rdi/rsi/rdx, result in rax):
+//!   0 exit(code) · 1 write(fd=1, ptr, len) · 2 open(path,len)->fd
+//!   3 read(fd, buf, cap)->n · 4 close(fd) · 5 yield · 6 getpid
+//!   7 spawn_count()->total spawned so far
+//! Pointers are validated against the process's mapped ranges.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::arch::global_asm;
+use core::ptr::addr_of_mut;
+use x86_64::registers::control::{Cr2, Cr3};
+use x86_64::structures::paging::frame::PhysFrame;
+use x86_64::PhysAddr;
+
+use crate::{serial_println, PHYS_MEMORY_OFFSET};
+
+static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
+static ECHO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo.elf"));
+
+pub const USER_BASE: u64 = 0x4000_0000;
+pub const USER_END: u64 = 0x6000_0000;
+const STACK_TOP: u64 = 0x5000_0000;
+const STACK_PAGES: u64 = 64; // 256 KiB user stack
+const MAX_PROCS: usize = 4;
+const SLICE_TICKS: u32 = 10; // 100 ms at 100 Hz
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserContext {
+    pub regs: [u64; 15], // rax rbx rcx rdx rsi rdi rbp r8..r15
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+    pub cr3: u64,
+    pub err: u64,
+    pub cr2: u64,
+}
+
+impl UserContext {
+    const fn zeroed() -> Self {
+        UserContext {
+            regs: [0; 15],
+            rip: 0,
+            cs: 0,
+            rflags: 0,
+            rsp: 0,
+            ss: 0,
+            cr3: 0,
+            err: 0,
+            cr2: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcState {
+    Ready,
+    Running,
+    Exited,
+}
+
+pub struct Process {
+    pid: u32,
+    name: String,
+    ctx: UserContext,
+    state: ProcState,
+    exit_code: i64,
+    crashed: bool,
+    kernel_stack_top: u64,
+    ranges: Vec<(u64, u64)>,
+    fds: [Option<String>; 4],
+    out_lines: Vec<String>,
+    window_id: u32,
+    timeslice: u32,
+    slices: u32,
+}
+
+static mut PROCS: [Option<Process>; MAX_PROCS] = [None, None, None, None];
+static mut CURRENT_IDX: i32 = -1;
+static mut NEXT_PID: u32 = 1;
+static mut PIT_TICKS: u64 = 0;
+static mut RESUME_COUNT: u64 = 0;
+static mut KERNEL_CR3: u64 = 0;
+
+// Globals touched by the asm stubs (must keep these exact names).
+#[no_mangle]
+pub static mut CUR_CTX: *mut UserContext = core::ptr::null_mut();
+#[no_mangle]
+pub static mut SCHED_RSP: u64 = 0;
+#[no_mangle]
+pub static mut SWITCH_REASON: u64 = 0;
+#[no_mangle]
+pub static mut IN_USER: u64 = 0;
+#[no_mangle]
+pub static mut FAULT_ERR: u64 = 0;
+#[no_mangle]
+pub static mut FAULT_RIP: u64 = 0;
+#[no_mangle]
+pub static mut FAULT_RSP: u64 = 0;
+/// Callee-saved kernel registers parked by the asm resume wrapper
+/// (order: r15, r14, r13, r12, rbp, rbx — stack order in the trampoline).
+#[no_mangle]
+pub static mut SAVED_REGS: [u64; 6] = [0; 6];
+/// Decision from scheduler_resume_inner: -2 = return to kernel,
+/// otherwise the process index to enter next.
+#[no_mangle]
+pub static mut NEXT_PROC: i64 = -2;
+#[no_mangle]
+pub static mut NEXT_CTX: u64 = 0;
+#[no_mangle]
+pub static mut NEXT_CR3: u64 = 0;
+
+extern "C" {
+    // Typed as returning on purpose: the asm never returns by `ret`
+    // (it iretq's away and control comes back via scheduler_resume's
+    // ret), but typing it as returning prevents sibling-call
+    // optimization from dropping the return address we rely on.
+    fn user_trampoline(ctx: *mut UserContext, cr3: u64);
+    fn timer_stub();
+    fn syscall_stub();
+    fn fault_stub();
+}
+
+pub fn stub_addrs() -> (u64, u64, u64) {
+    (
+        timer_stub as *const () as usize as u64,
+        syscall_stub as *const () as usize as u64,
+        fault_stub as *const () as usize as u64,
+    )
+}
+
+global_asm!(r#"
+    .global user_trampoline
+    .global syscall_stub
+    .global timer_stub
+    .global fault_stub
+
+user_trampoline:
+    cli
+    jmp user_trampoline_body
+    .global user_trampoline_body
+user_trampoline_body:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov qword ptr [rip + SCHED_RSP], rsp
+    mov qword ptr [rip + IN_USER], 1
+    mov r10, rdi
+    mov rax, rsi
+    mov cr3, rax
+    push qword ptr [r10 + 152]
+    push qword ptr [r10 + 144]
+    push qword ptr [r10 + 136]
+    push qword ptr [r10 + 128]
+    push qword ptr [r10 + 120]
+    mov rax, [r10 + 0]
+    mov rbx, [r10 + 8]
+    mov rcx, [r10 + 16]
+    mov rdx, [r10 + 24]
+    mov rsi, [r10 + 32]
+    mov rdi, [r10 + 40]
+    mov rbp, [r10 + 48]
+    mov r8, [r10 + 56]
+    mov r9, [r10 + 64]
+    mov r11, [r10 + 80]
+    mov r12, [r10 + 88]
+    mov r13, [r10 + 96]
+    mov r14, [r10 + 104]
+    mov r15, [r10 + 112]
+    mov r10, [r10 + 72]
+    iretq
+
+syscall_stub:
+    push r10
+    mov r10, qword ptr [rip + CUR_CTX]
+    mov [r10 + 0], rax
+    mov [r10 + 8], rbx
+    mov [r10 + 16], rcx
+    mov [r10 + 24], rdx
+    mov [r10 + 32], rsi
+    mov [r10 + 40], rdi
+    mov [r10 + 48], rbp
+    mov [r10 + 56], r8
+    mov [r10 + 64], r9
+    mov [r10 + 80], r11
+    mov [r10 + 88], r12
+    mov [r10 + 96], r13
+    mov [r10 + 104], r14
+    mov [r10 + 112], r15
+    mov rax, qword ptr [rsp]
+    mov [r10 + 72], rax
+    mov rax, qword ptr [rsp + 8]
+    mov [r10 + 120], rax
+    mov rax, qword ptr [rsp + 16]
+    mov [r10 + 128], rax
+    mov rax, qword ptr [rsp + 24]
+    mov [r10 + 136], rax
+    mov rax, qword ptr [rsp + 32]
+    mov [r10 + 144], rax
+    mov rax, qword ptr [rsp + 40]
+    mov [r10 + 152], rax
+    mov qword ptr [rip + SWITCH_REASON], 0
+    mov qword ptr [rip + IN_USER], 0
+    mov rsp, qword ptr [rip + SCHED_RSP]
+    jmp scheduler_resume
+
+    .global scheduler_resume
+scheduler_resume:
+    mov rax, qword ptr [rsp]
+    mov qword ptr [rip + SAVED_REGS], rax
+    mov rax, qword ptr [rsp + 8]
+    mov qword ptr [rip + SAVED_REGS + 8], rax
+    mov rax, qword ptr [rsp + 16]
+    mov qword ptr [rip + SAVED_REGS + 16], rax
+    mov rax, qword ptr [rsp + 24]
+    mov qword ptr [rip + SAVED_REGS + 24], rax
+    mov rax, qword ptr [rsp + 32]
+    mov qword ptr [rip + SAVED_REGS + 32], rax
+    mov rax, qword ptr [rsp + 40]
+    mov qword ptr [rip + SAVED_REGS + 40], rax
+    add rsp, 48
+    call scheduler_resume_inner
+    mov rax, qword ptr [rip + SAVED_REGS]
+    mov r15, rax
+    mov rax, qword ptr [rip + SAVED_REGS + 8]
+    mov r14, rax
+    mov rax, qword ptr [rip + SAVED_REGS + 16]
+    mov r13, rax
+    mov rax, qword ptr [rip + SAVED_REGS + 24]
+    mov r12, rax
+    mov rax, qword ptr [rip + SAVED_REGS + 32]
+    mov rbp, rax
+    mov rax, qword ptr [rip + SAVED_REGS + 40]
+    mov rbx, rax
+    cmp qword ptr [rip + NEXT_PROC], -2
+    je .Lresume_ret
+    mov rdi, qword ptr [rip + NEXT_CTX]
+    mov rsi, qword ptr [rip + NEXT_CR3]
+    jmp user_trampoline_body
+.Lresume_ret:
+    sti
+    ret
+
+timer_stub:
+    cmp qword ptr [rip + IN_USER], 0
+    je .Ltimer_kernel
+    push r10
+    mov r10, qword ptr [rip + CUR_CTX]
+    mov [r10 + 0], rax
+    mov [r10 + 8], rbx
+    mov [r10 + 16], rcx
+    mov [r10 + 24], rdx
+    mov [r10 + 32], rsi
+    mov [r10 + 40], rdi
+    mov [r10 + 48], rbp
+    mov [r10 + 56], r8
+    mov [r10 + 64], r9
+    mov [r10 + 80], r11
+    mov [r10 + 88], r12
+    mov [r10 + 96], r13
+    mov [r10 + 104], r14
+    mov [r10 + 112], r15
+    mov rax, qword ptr [rsp]
+    mov [r10 + 72], rax
+    mov rax, qword ptr [rsp + 8]
+    mov [r10 + 120], rax
+    mov rax, qword ptr [rsp + 16]
+    mov [r10 + 128], rax
+    mov rax, qword ptr [rsp + 24]
+    mov [r10 + 136], rax
+    mov rax, qword ptr [rsp + 32]
+    mov [r10 + 144], rax
+    mov rax, qword ptr [rsp + 40]
+    mov [r10 + 152], rax
+    mov rdi, r10
+    call scheduler_on_timer
+    test rax, rax
+    je .Ltimer_to_kernel
+    mov r10, rax
+    push qword ptr [r10 + 152]
+    push qword ptr [r10 + 144]
+    push qword ptr [r10 + 136]
+    push qword ptr [r10 + 128]
+    push qword ptr [r10 + 120]
+    mov rax, [r10 + 160]
+    mov cr3, rax
+    mov rax, [r10 + 0]
+    mov rbx, [r10 + 8]
+    mov rcx, [r10 + 16]
+    mov rdx, [r10 + 24]
+    mov rsi, [r10 + 32]
+    mov rdi, [r10 + 40]
+    mov rbp, [r10 + 48]
+    mov r8, [r10 + 56]
+    mov r9, [r10 + 64]
+    mov r11, [r10 + 80]
+    mov r12, [r10 + 88]
+    mov r13, [r10 + 96]
+    mov r14, [r10 + 104]
+    mov r15, [r10 + 112]
+    mov r10, [r10 + 72]
+    iretq
+.Ltimer_to_kernel:
+    mov qword ptr [rip + SWITCH_REASON], 4
+    mov qword ptr [rip + IN_USER], 0
+    mov rsp, qword ptr [rip + SCHED_RSP]
+    jmp scheduler_resume
+.Ltimer_kernel:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    call pit_kernel_tick
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+
+fault_stub:
+    cmp qword ptr [rip + IN_USER], 0
+    je .Lfault_kernel
+    push r10
+    mov r10, qword ptr [rip + CUR_CTX]
+    mov [r10 + 0], rax
+    mov [r10 + 8], rbx
+    mov [r10 + 16], rcx
+    mov [r10 + 24], rdx
+    mov [r10 + 32], rsi
+    mov [r10 + 40], rdi
+    mov [r10 + 48], rbp
+    mov [r10 + 56], r8
+    mov [r10 + 64], r9
+    mov [r10 + 80], r11
+    mov [r10 + 88], r12
+    mov [r10 + 96], r13
+    mov [r10 + 104], r14
+    mov [r10 + 112], r15
+    mov rax, qword ptr [rsp]
+    mov [r10 + 72], rax
+    mov rax, qword ptr [rsp + 8]
+    mov [r10 + 168], rax
+    mov rax, qword ptr [rsp + 16]
+    mov [r10 + 120], rax
+    mov rax, qword ptr [rsp + 24]
+    mov [r10 + 128], rax
+    mov rax, qword ptr [rsp + 32]
+    mov [r10 + 136], rax
+    mov rax, qword ptr [rsp + 40]
+    mov [r10 + 144], rax
+    mov rax, qword ptr [rsp + 48]
+    mov [r10 + 152], rax
+    mov qword ptr [rip + SWITCH_REASON], 2
+    mov qword ptr [rip + IN_USER], 0
+    mov rsp, qword ptr [rip + SCHED_RSP]
+    jmp scheduler_resume
+.Lfault_kernel:
+    mov r10, qword ptr [rsp]
+    mov qword ptr [rip + FAULT_ERR], r10
+    mov r10, qword ptr [rsp + 8]
+    mov qword ptr [rip + FAULT_RIP], r10
+    mov r10, qword ptr [rsp + 32]
+    mov qword ptr [rip + FAULT_RSP], r10
+    call kernel_fault_report
+    iretq
+"#);
+
+// ------------------------------------------------------------------ helpers
+
+fn proc_mut(idx: usize) -> &'static mut Process {
+    unsafe {
+        let arr = &mut *addr_of_mut!(PROCS);
+        arr[idx].as_mut().expect("process slot occupied")
+    }
+}
+fn proc_ref(idx: usize) -> &'static Process {
+    unsafe {
+        let arr = &*addr_of_mut!(PROCS);
+        arr[idx].as_ref().expect("process slot occupied")
+    }
+}
+fn proc_slot(idx: usize) -> Option<&'static Process> {
+    unsafe { (*addr_of_mut!(PROCS))[idx].as_ref() }
+}
+fn ctx_ptr(idx: usize) -> *mut UserContext {
+    let p = proc_mut(idx);
+    core::ptr::addr_of_mut!((*p).ctx)
+}
+fn current_idx() -> i32 {
+    unsafe { *addr_of_mut!(CURRENT_IDX) }
+}
+fn set_current(idx: i32) {
+    unsafe {
+        *addr_of_mut!(CURRENT_IDX) = idx;
+        *addr_of_mut!(CUR_CTX) = if idx >= 0 {
+            ctx_ptr(idx as usize)
+        } else {
+            core::ptr::null_mut()
+        };
+    }
+}
+fn pick_any_ready() -> Option<usize> {
+    (0..MAX_PROCS).find(|&i| matches!(proc_slot(i).map(|p| p.state), Some(ProcState::Ready)))
+}
+fn pick_next_from(from: i32) -> Option<usize> {
+    if from >= 0 {
+        for k in 1..=MAX_PROCS {
+            let i = ((from as usize) + k) % MAX_PROCS;
+            if matches!(proc_slot(i).map(|p| p.state), Some(ProcState::Ready)) {
+                return Some(i);
+            }
+        }
+        None
+    } else {
+        pick_any_ready()
+    }
+}
+fn prepare_enter(idx: usize) {
+    set_current(idx as i32);
+    let (cr3, kstack) = {
+        let p = proc_mut(idx);
+        p.state = ProcState::Running;
+        p.timeslice = 0;
+        (p.ctx.cr3, p.kernel_stack_top)
+    };
+    crate::gdt::set_rsp0(kstack);
+    unsafe {
+        *addr_of_mut!(NEXT_CTX) = ctx_ptr(idx) as u64;
+        *addr_of_mut!(NEXT_CR3) = cr3;
+        *addr_of_mut!(NEXT_PROC) = idx as i64;
+    }
+}
+
+#[inline(never)]
+fn enter_and_run(idx: usize) {
+    prepare_enter(idx);
+    let cr3 = proc_ref(idx).ctx.cr3;
+    let ctx = ctx_ptr(idx);
+    unsafe { user_trampoline(ctx, cr3) }
+    // Reached only via scheduler_resume's ret back to the call above.
+    core::hint::black_box(());
+}
+
+/// Called from the kernel main loop: run user processes while any
+/// are runnable. Returns when all have exited (or every 50 syscalls,
+/// so the main loop keeps servicing the clock/input-driven redraws).
+pub fn maybe_run_user() {
+    if current_idx() >= 0 {
+        return;
+    }
+    if let Some(next) = pick_any_ready() {
+        enter_and_run(next);
+    }
+}
+
+fn restore_kernel_cr3() {
+    let k = unsafe { *addr_of_mut!(KERNEL_CR3) };
+    if k != 0 {
+        unsafe {
+            Cr3::write(
+                PhysFrame::containing_address(PhysAddr::new(k)),
+                x86_64::registers::control::Cr3Flags::empty(),
+            );
+        }
+    }
+}
+
+// ------------------------------------------------------------------ PIT
+
+pub fn init_pit() {
+    unsafe {
+        *addr_of_mut!(KERNEL_CR3) = Cr3::read().0.start_address().as_u64();
+    }
+    unsafe {
+        use x86_64::instructions::port::Port;
+        Port::<u8>::new(0x43).write(0x36);
+        Port::<u8>::new(0x40).write((11932u32 & 0xFF) as u8);
+        Port::<u8>::new(0x40).write(((11932u32 >> 8) & 0xFF) as u8);
+    }
+    serial_println!("PIT0 init: 100 Hz scheduler tick (IRQ0)");
+}
+
+#[no_mangle]
+pub extern "C" fn pit_kernel_tick() {
+    crate::interrupts::pic::end_of_interrupt(0);
+    unsafe {
+        *addr_of_mut!(PIT_TICKS) = PIT_TICKS.wrapping_add(1);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn scheduler_on_timer(cur: *mut UserContext) -> *mut UserContext {
+    crate::interrupts::pic::end_of_interrupt(0);
+    unsafe {
+        *addr_of_mut!(PIT_TICKS) = PIT_TICKS.wrapping_add(1);
+    }
+    let idx = current_idx();
+    if idx < 0 {
+        return cur;
+    }
+    let (expired, only_one) = {
+        let p = proc_mut(idx as usize);
+        p.timeslice += 1;
+        p.slices += 1;
+        (
+            p.timeslice >= SLICE_TICKS,
+            pick_next_from(idx).is_none(),
+        )
+    };
+    if !expired {
+        return cur;
+    }
+    // Single runnable process for a long stretch: hand the CPU back
+    // to the kernel main loop periodically (reason 4).
+    let slices = proc_ref(idx as usize).slices;
+    if only_one && slices % 50 == 0 {
+        proc_mut(idx as usize).timeslice = 0;
+        return core::ptr::null_mut();
+    }
+    match pick_next_from(idx) {
+        Some(next) if next != idx as usize => {
+            proc_mut(idx as usize).state = ProcState::Ready;
+            {
+                let np = proc_mut(next);
+                np.state = ProcState::Running;
+                np.timeslice = 0;
+                crate::gdt::set_rsp0(np.kernel_stack_top);
+            }
+            set_current(next as i32);
+            ctx_ptr(next)
+        }
+        _ => {
+            proc_mut(idx as usize).timeslice = 0;
+            cur
+        }
+    }
+}
+
+// ------------------------------------------------------------- scheduler
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Yield,
+    Exit,
+}
+
+/// Called by the asm `scheduler_resume` wrapper after it parks the
+/// kernel callee-saved registers. Decides the next process by
+/// setting NEXT_PROC/NEXT_CTX/NEXT_CR3 (or -2 = back to kernel);
+/// the asm wrapper then either re-enters user mode via the
+/// trampoline body or returns cleanly to the main loop.
+#[no_mangle]
+pub extern "C" fn scheduler_resume_inner() {
+    unsafe {
+        *addr_of_mut!(NEXT_PROC) = -2;
+    }
+    let reason = unsafe { *addr_of_mut!(SWITCH_REASON) };
+    let cur = current_idx();
+    let mut continue_same = false;
+    let mut force_kernel_return = false;
+    match reason {
+        2 => {
+            // User page fault: terminate the process, keep going.
+            let cr2 = Cr2::read().map(|a| a.as_u64()).unwrap_or(0);
+            if cur >= 0 {
+                let (pid, name, rip, err, win) = {
+                    let p = proc_mut(cur as usize);
+                    p.ctx.cr2 = cr2;
+                    p.state = ProcState::Exited;
+                    p.crashed = true;
+                    p.exit_code = -1;
+                    (p.pid, p.name.clone(), p.ctx.rip, p.ctx.err, p.window_id)
+                };
+                serial_println!(
+                    "USER CRASH pid={pid} '{name}' cr2={cr2:#x} rip={rip:#x} err={err:#x}"
+                );
+                crate::wm::user_app_exited(win, -1, true);
+            }
+            set_current(-1);
+        }
+        4 => {
+            // Timer forced a return to the kernel main loop.
+            if cur >= 0 {
+                proc_mut(cur as usize).state = ProcState::Ready;
+            }
+            set_current(-1);
+        }
+        _ => {
+            // Syscall.
+            if cur >= 0 {
+                match dispatch_syscall(cur as usize) {
+                    Flow::Continue => {
+                        let n = unsafe {
+                            *addr_of_mut!(RESUME_COUNT) += 1;
+                            *addr_of_mut!(RESUME_COUNT)
+                        };
+                        if n % 50 == 0 {
+                            proc_mut(cur as usize).state = ProcState::Ready;
+                            set_current(-1);
+                            force_kernel_return = true;
+                        } else {
+                            continue_same = true;
+                        }
+                    }
+                    Flow::Yield => {
+                        let p = proc_mut(cur as usize);
+                        if p.state == ProcState::Running {
+                            p.state = ProcState::Ready;
+                        }
+                        p.timeslice = 0;
+                    }
+                    Flow::Exit => {
+                        set_current(-1);
+                    }
+                }
+            }
+        }
+    }
+    let next = if force_kernel_return {
+        None
+    } else if continue_same {
+        Some(cur as usize)
+    } else if current_idx() >= 0 {
+        pick_next_from(current_idx()).or(Some(current_idx() as usize))
+    } else {
+        pick_any_ready()
+    };
+    match next {
+        Some(n) => prepare_enter(n),
+        None => restore_kernel_cr3(),
+    }
+}
+
+// --------------------------------------------------------------- syscalls
+
+fn valid_range(p: &Process, ptr: u64, len: u64) -> bool {
+    if len > 1_048_576 {
+        return false;
+    }
+    let end = match ptr.checked_add(len) {
+        Some(e) => e,
+        None => return false,
+    };
+    p.ranges.iter().any(|&(lo, hi)| ptr >= lo && end <= hi)
+}
+
+fn proc_append_text(p: &mut Process, text: &str) {
+    for (i, part) in text.split('\n').enumerate() {
+        if i == 0 {
+            if let Some(last) = p.out_lines.last_mut() {
+                last.push_str(part);
+            } else {
+                p.out_lines.push(String::from(part));
+            }
+        } else {
+            p.out_lines.push(String::from(part));
+        }
+    }
+    while p.out_lines.len() > 200 {
+        p.out_lines.remove(0);
+    }
+}
+
+fn dispatch_syscall(idx: usize) -> Flow {
+    // regs order: rax rbx rcx rdx rsi rdi rbp r8..r15
+    let (nr, a1, a2, a3, pid, win) = {
+        let p = proc_ref(idx);
+        (
+            p.ctx.regs[0], // rax = number
+            p.ctx.regs[5], // rdi
+            p.ctx.regs[4], // rsi
+            p.ctx.regs[3], // rdx
+            p.pid,
+            p.window_id,
+        )
+    };
+    let mut ret: i64 = -1;
+    let mut flow = Flow::Continue;
+    match nr {
+        0 => {
+            // exit(code)
+            let p = proc_mut(idx);
+            p.state = ProcState::Exited;
+            p.exit_code = a1 as i64;
+            serial_println!("USER EXIT pid={pid} code={}", a1 as i64);
+            crate::wm::user_app_exited(win, a1 as i64, false);
+            flow = Flow::Exit;
+        }
+        1 => {
+            // write(fd=1, ptr, len)
+            if a1 == 1 && valid_range(proc_ref(idx), a2, a3) {
+                let text = unsafe {
+                    let s = core::slice::from_raw_parts(a2 as *const u8, a3 as usize);
+                    String::from_utf8_lossy(s).into_owned()
+                };
+                let shown: String = text.trim_end_matches('\n').chars().take(110).collect();
+                serial_println!("USER-OUT pid={pid} {shown}");
+                proc_append_text(proc_mut(idx), &text);
+                crate::wm::user_window_dirty();
+                ret = a3 as i64;
+            } else {
+                serial_println!("USER BADWRITE pid={pid} fd={a1} ptr={a2:#x} len={a3}");
+            }
+        }
+        2 => {
+            // open(path_ptr, len) -> fd
+            if valid_range(proc_ref(idx), a1, a2) {
+                let path = unsafe {
+                    let s = core::slice::from_raw_parts(a1 as *const u8, a2 as usize);
+                    String::from_utf8_lossy(s).into_owned()
+                };
+                let p = proc_mut(idx);
+                for (fd, slot) in p.fds.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        *slot = Some(path);
+                        ret = fd as i64;
+                        break;
+                    }
+                }
+            }
+        }
+        3 => {
+            // read(fd, buf, cap) -> n
+            let fd = a1 as usize;
+            let path = proc_ref(idx).fds.get(fd).cloned().flatten();
+            if let Some(path) = path {
+                if valid_range(proc_ref(idx), a2, a3) {
+                    if let Some(fidx) = crate::fs::resolve(&path, 0) {
+                        let mut buf: Vec<u8> = Vec::new();
+                        if crate::fs::read_file(fidx, &mut buf).is_ok() {
+                            let n = (buf.len() as u64).min(a3);
+                            unsafe {
+                                core::ptr::copy_nonoverlapping(
+                                    buf.as_ptr(),
+                                    a2 as *mut u8,
+                                    n as usize,
+                                );
+                            }
+                            ret = n as i64;
+                        }
+                    }
+                }
+            }
+        }
+        4 => {
+            // close(fd)
+            let fd = a1 as usize;
+            let p = proc_mut(idx);
+            if fd < p.fds.len() && p.fds[fd].is_some() {
+                p.fds[fd] = None;
+                ret = 0;
+            }
+        }
+        5 => {
+            flow = Flow::Yield;
+            ret = 0;
+        }
+        6 => {
+            ret = pid as i64;
+        }
+        7 => {
+            // spawn_count(): total processes ever spawned (lets a
+            // program wait until a sibling exists, via yield loop).
+            ret = (unsafe { *addr_of_mut!(NEXT_PID) } - 1) as i64;
+        }
+        _ => {
+            serial_println!("USER BAD-SYSCALL pid={pid} nr={nr}");
+        }
+    }
+    proc_mut(idx).ctx.regs[0] = ret as u64;
+    let _ = a3;
+    flow
+}
+
+// ------------------------------------------------------------ ELF loader
+
+fn phys_to_virt(p: u64) -> *mut u8 {
+    (PHYS_MEMORY_OFFSET + p) as *mut u8
+}
+fn alloc_zeroed_frame() -> Option<u64> {
+    let f = crate::memory::alloc_frame()?;
+    let phys = f.start_address().as_u64();
+    unsafe {
+        core::ptr::write_bytes(phys_to_virt(phys), 0, 4096);
+    }
+    Some(phys)
+}
+const PAGE_FLAGS_TABLE: u64 = 0x7; // present | writable | user
+fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
+    let pml4_i = ((va >> 39) & 0x1FF) as usize;
+    let pdpt_i = ((va >> 30) & 0x1FF) as usize;
+    let pd_i = ((va >> 21) & 0x1FF) as usize;
+    let pt_i = ((va >> 12) & 0x1FF) as usize;
+    unsafe {
+        let pml4 = phys_to_virt(cr3) as *mut u64;
+        let e = &mut *pml4.add(pml4_i);
+        if *e & 1 == 0 {
+            let f = alloc_zeroed_frame().ok_or("out of frames (pml4)")?;
+            *e = f | PAGE_FLAGS_TABLE;
+        }
+        let pdpt = phys_to_virt(*e & 0x000F_FFFF_FFFF_F000) as *mut u64;
+        let e = &mut *pdpt.add(pdpt_i);
+        if *e & 1 == 0 {
+            let f = alloc_zeroed_frame().ok_or("out of frames (pdpt)")?;
+            *e = f | PAGE_FLAGS_TABLE;
+        }
+        let pd = phys_to_virt(*e & 0x000F_FFFF_FFFF_F000) as *mut u64;
+        let e = &mut *pd.add(pd_i);
+        if *e & 1 == 0 {
+            let f = alloc_zeroed_frame().ok_or("out of frames (pd)")?;
+            *e = f | PAGE_FLAGS_TABLE;
+        }
+        let pt = phys_to_virt(*e & 0x000F_FFFF_FFFF_F000) as *mut u64;
+        // ELFs routinely place several LOAD segments on one page;
+        // keep the existing frame for an already-mapped page
+        // instead of replacing it with a fresh zeroed one.
+        let leaf = pt.add(pt_i);
+        if *leaf & 1 == 0 {
+            *leaf = phys | PAGE_FLAGS_TABLE;
+        }
+    }
+    Ok(())
+}
+fn lookup_phys(cr3: u64, va: u64) -> Option<u64> {
+    let pml4_i = ((va >> 39) & 0x1FF) as usize;
+    let pdpt_i = ((va >> 30) & 0x1FF) as usize;
+    let pd_i = ((va >> 21) & 0x1FF) as usize;
+    let pt_i = ((va >> 12) & 0x1FF) as usize;
+    unsafe {
+        let get = |table_phys: u64, i: usize| -> Option<u64> {
+            let e = *(phys_to_virt(table_phys) as *const u64).add(i);
+            if e & 1 == 0 {
+                None
+            } else {
+                Some(e & 0x000F_FFFF_FFFF_F000)
+            }
+        };
+        let pdpt = get(cr3, pml4_i)?;
+        let pd = get(pdpt, pdpt_i)?;
+        let pt = get(pd, pd_i)?;
+        let leaf = *(phys_to_virt(pt) as *const u64).add(pt_i);
+        if leaf & 1 == 0 {
+            None
+        } else {
+            Some(leaf & 0x000F_FFFF_FFFF_F000)
+        }
+    }
+}
+
+fn rd_u16(b: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([b[off], b[off + 1]])
+}
+fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+fn rd_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
+        return Err("not an ELF file");
+    }
+    if bytes[4] != 2 || bytes[5] != 1 {
+        return Err("only 64-bit little-endian ELF supported");
+    }
+    if rd_u16(bytes, 18) != 62 {
+        return Err("not an x86_64 ELF");
+    }
+    let entry = rd_u64(bytes, 24);
+    let phoff = rd_u64(bytes, 32) as usize;
+    let phentsize = rd_u16(bytes, 54) as usize;
+    let phnum = rd_u16(bytes, 56) as usize;
+    let slot = (0..MAX_PROCS)
+        .find(|&i| proc_slot(i).is_none())
+        .ok_or("process table full (4)")?;
+    // New page table: clone EVERY live PML4 entry from the current
+    // CR3. (The bootloader maps the kernel image/stack/GDT/IDT/TSS
+    // at low canonical VAs around 0x00000100_00000000 — PML4 index
+    // 32 — and the heap/physmap in the high half, so copying only
+    // entries 256..512 left the trampoline itself unmapped after
+    // the CR3 switch.) The user mappings live under PML4 index 0:
+    // clone its PDPT so user entries neither share nor mutate the
+    // kernel's PDPT frame, then clear the user slot (PDPT[1] =
+    // VA 0x40000000..0x80000000, unused by the kernel itself).
+    let new_cr3 = alloc_zeroed_frame().ok_or("out of frames (pml4)")?;
+    unsafe {
+        let cur = Cr3::read().0.start_address().as_u64();
+        let dst = phys_to_virt(new_cr3) as *mut u64;
+        let src = phys_to_virt(cur) as *const u64;
+        core::ptr::copy_nonoverlapping(src, dst, 512);
+        let e0 = *src;
+        if e0 & 1 != 0 {
+            let new_pdpt = match alloc_zeroed_frame() {
+                Some(f) => f,
+                None => return Err("out of frames (pdpt clone)"),
+            };
+            core::ptr::copy_nonoverlapping(
+                phys_to_virt(e0 & 0x000F_FFFF_FFFF_F000) as *const u64,
+                phys_to_virt(new_pdpt) as *mut u64,
+                512,
+            );
+            // Ring-3 access requires USER (and here WRITABLE) at
+            // every level; the kernel's own PML4[0] entry lacks USER.
+            *dst = new_pdpt | (e0 & 0xFFF) | 0x6;
+            *(phys_to_virt(new_pdpt) as *mut u64).add(1) = 0;
+        }
+    }
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut any_load = false;
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        if ph + 56 > bytes.len() {
+            return Err("truncated program headers");
+        }
+        let p_type = rd_u32(bytes, ph);
+        if p_type != 1 {
+            continue; // PT_LOAD only
+        }
+        let p_offset = rd_u64(bytes, ph + 8) as usize;
+        let p_vaddr = rd_u64(bytes, ph + 16);
+        let p_filesz = rd_u64(bytes, ph + 32);
+        let p_memsz = rd_u64(bytes, ph + 40);
+        if p_memsz == 0 || p_vaddr < USER_BASE || p_vaddr + p_memsz > USER_END {
+            return Err("segment outside user range");
+        }
+        if p_offset + p_filesz as usize > bytes.len() {
+            return Err("truncated segment");
+        }
+        any_load = true;
+        let start_page = p_vaddr & !0xFFF;
+        let end_page = (p_vaddr + p_memsz + 0xFFF) & !0xFFF;
+        let mut va = start_page;
+        while va < end_page {
+            let frame = alloc_zeroed_frame().ok_or("out of frames (segment)")?;
+            map_page(new_cr3, va, frame)?;
+            va += 4096;
+        }
+        ranges.push((start_page, end_page));
+        for j in 0..p_filesz {
+            let dest_va = p_vaddr + j;
+            let page = dest_va & !0xFFF;
+            let phys = lookup_phys(new_cr3, page).ok_or("segment mapping lost")?;
+            unsafe {
+                *phys_to_virt(phys + (dest_va - page)) = bytes[p_offset + j as usize];
+            }
+        }
+    }
+    if !any_load {
+        return Err("ELF has no loadable segments");
+    }
+    // User stack.
+    let stack_lo = STACK_TOP - STACK_PAGES * 4096;
+    for i in 0..STACK_PAGES {
+        let frame = alloc_zeroed_frame().ok_or("out of frames (stack)")?;
+        map_page(new_cr3, stack_lo + i * 4096, frame)?;
+    }
+    ranges.push((stack_lo, STACK_TOP));
+    // Kernel stack for this process (fault/syscall entry via TSS).
+    let kstack = alloc::boxed::Box::leak(alloc::vec![0u8; 64 * 1024].into_boxed_slice());
+    let kstack_top = {
+        let base = kstack.as_mut_ptr() as u64 + kstack.len() as u64;
+        base & !0xF
+    };
+    let pid = unsafe {
+        let p = *addr_of_mut!(NEXT_PID);
+        *addr_of_mut!(NEXT_PID) = p + 1;
+        p
+    };
+    let title = alloc::format!("{display_name} (user)");
+    let window_id = crate::wm::open_user_app_window(&title);
+    let mut ctx = UserContext::zeroed();
+    ctx.rip = entry;
+    ctx.cs = crate::gdt::user_code_selector() as u64;
+    ctx.ss = crate::gdt::user_data_selector() as u64;
+    ctx.rsp = STACK_TOP;
+    ctx.rflags = 0x202;
+    ctx.cr3 = new_cr3;
+    let proc = Process {
+        pid,
+        name: String::from(display_name),
+        ctx,
+        state: ProcState::Ready,
+        exit_code: 0,
+        crashed: false,
+        kernel_stack_top: kstack_top,
+        ranges,
+        fds: [None, None, None, None],
+        out_lines: Vec::new(),
+        window_id,
+        timeslice: 0,
+        slices: 0,
+    };
+    unsafe {
+        (*addr_of_mut!(PROCS))[slot] = Some(proc);
+    }
+    serial_println!("USER SPAWN pid={pid} '{display_name}' entry={entry:#x}");
+    Ok(pid)
+}
+
+pub fn spawn_embedded(name: &str) -> Result<u32, &'static str> {
+    match name {
+        "hello" => spawn_elf(HELLO_ELF, "hello"),
+        "echo" => spawn_elf(ECHO_ELF, "echo"),
+        _ => Err("unknown embedded program (try hello/echo)"),
+    }
+}
+
+pub fn spawn_from_file(path: &str) -> Result<u32, &'static str> {
+    let idx = crate::fs::resolve(path, 0).ok_or("no such file")?;
+    if crate::fs::is_dir(idx) {
+        return Err("is a directory");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    crate::fs::read_file(idx, &mut buf)?;
+    let base = path.rsplit('/').next().unwrap_or(path);
+    spawn_elf(&buf, base)
+}
+
+/// (output lines, exited?) for a process window.
+pub fn output_for_window(window_id: u32) -> Option<(Vec<String>, bool)> {
+    for i in 0..MAX_PROCS {
+        if let Some(p) = proc_slot(i) {
+            if p.window_id == window_id {
+                return Some((p.out_lines.clone(), p.state == ProcState::Exited));
+            }
+        }
+    }
+    None
+}

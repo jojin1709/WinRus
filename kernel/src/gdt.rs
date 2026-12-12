@@ -18,6 +18,25 @@ static mut TSS: TaskStateSegment = TaskStateSegment::new();
 static mut GDT: GlobalDescriptorTable = GlobalDescriptorTable::new();
 static mut DOUBLE_FAULT_STACK: [u8; 4096 * 5] = [0; 4096 * 5];
 
+/// Ring-3 code/data selectors (RPL 3 baked in), set by init().
+static mut USER_CODE_SELECTOR: u16 = 0;
+static mut USER_DATA_SELECTOR: u16 = 0;
+
+pub fn user_code_selector() -> u16 {
+    unsafe { *addr_of!(USER_CODE_SELECTOR) }
+}
+pub fn user_data_selector() -> u16 {
+    unsafe { *addr_of!(USER_DATA_SELECTOR) }
+}
+
+/// Point the ring-0 stack (used on interrupt/syscall entry from
+/// ring 3) at `top`. Called before entering each user process.
+pub fn set_rsp0(top: u64) {
+    unsafe {
+        (*addr_of_mut!(TSS)).privilege_stack_table[0] = VirtAddr::new(top);
+    }
+}
+
 pub fn init() {
     unsafe {
         let stack_top = addr_of!(DOUBLE_FAULT_STACK) as u64 + (4096 * 5) as u64;
@@ -29,6 +48,12 @@ pub fn init() {
         let code_selector = gdt.append(Descriptor::kernel_code_segment());
         let data_selector = gdt.append(Descriptor::kernel_data_segment());
         let tss_selector = gdt.append(Descriptor::tss_segment(tss));
+        // Stage 13: ring-3 segments appended after the kernel ones
+        // (existing selectors unchanged).
+        let user_code = gdt.append(Descriptor::user_code_segment());
+        let user_data = gdt.append(Descriptor::user_data_segment());
+        *addr_of_mut!(USER_CODE_SELECTOR) = user_code.0 | 3;
+        *addr_of_mut!(USER_DATA_SELECTOR) = user_data.0 | 3;
 
         let gdt_static: &'static GlobalDescriptorTable = &*addr_of!(GDT);
         gdt_static.load();

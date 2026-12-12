@@ -27,7 +27,10 @@ pub const TASKBAR_H: i32 = 40;
 const TITLE_H: i32 = 30;
 const MIN_W: i32 = 280;
 const MIN_H: i32 = 180;
-const CELL: i32 = 16; // text cell px (scale 2, smaller window font since M6-fix)
+/// Text grid pitch: column width is the REAL 15px JetBrains Mono
+/// advance (9.0px) rounded up to 10; row height fits the 15px font.
+const CELL_W: i32 = 10;
+const CELL_H: i32 = 16;
 const TEXT_BG: Color = (16, 18, 24);
 const CLIENT_BG: Color = (24, 28, 38);
 const GLASS_ACTIVE: Color = (32, 52, 96);
@@ -167,6 +170,7 @@ pub enum WinKind {
     Paint,
     ImageViewer,
     Minesweeper,
+    UserApp,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -280,6 +284,7 @@ impl Window {
             WinKind::Paint => ("Paint", 180, 100, 640, 440),
             WinKind::ImageViewer => ("Image Viewer", 240, 110, 640, 440),
             WinKind::Minesweeper => ("Minesweeper", 330, 140, 380, 420),
+            WinKind::UserApp => ("User App", 300, 140, 560, 360),
         };
         Window {
             id,
@@ -669,8 +674,8 @@ impl WindowManager {
         if cw == self.grid_client_w && ch == self.grid_client_h && !self.grid.is_empty() {
             return;
         }
-        let cols = ((cw.max(CELL)) / CELL).max(1) as usize;
-        let rows = ((ch.max(CELL)) / CELL).max(1) as usize;
+        let cols = ((cw.max(CELL_W)) / CELL_W).max(1) as usize;
+        let rows = ((ch.max(CELL_H)) / CELL_H).max(1) as usize;
         let mut new_grid = alloc::vec![' '; cols * rows];
         for r in 0..rows.min(self.grid_rows) {
             for c in 0..cols.min(self.grid_cols) {
@@ -693,7 +698,7 @@ pub fn init() {
         *addr_of_mut!(WM) = Some(WindowManager::new());
     });
     let wm = unsafe { wm_mut() };
-    wm.write_grid_str("WinRus terminal - Milestone 7\n");
+    wm.write_grid_str("WinRus Text Window\n");
     wm.write_grid_str("Type here. Backspace + Enter work.\n");
     wm.write_grid_str("Open About / Clock from Start menu.\n");
     serial_println!("WM init: Text window id=1 open, focused");
@@ -795,8 +800,8 @@ fn draw_cell_at(d: &mut Display, wm: &WindowManager, win: &Window, col: usize, r
         TEXT_BG
     };
     d.draw_cell_px(
-        (cx as usize) + col * CELL as usize,
-        (cy as usize) + row * CELL as usize,
+        (cx as usize) + col * CELL_W as usize,
+        (cy as usize) + row * CELL_H as usize,
         ch,
         PAPER,
         2,
@@ -833,14 +838,18 @@ impl core::fmt::Write for BufWriter<'_> {
 
 fn about_line(d: &mut Display, cx: i32, y: &mut i32, text: &str, color: Color, scale: usize) {
     d.draw_text((cx + 18) as usize, *y as usize, text, color, scale);
-    *y += (30 * scale / 2 + 8) as i32;
+    *y += match scale {
+        3 => 44,
+        2 => 28,
+        _ => 20,
+    };
 }
 
 fn draw_about_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let (cx, cy, cw, _) = win.client_rect();
-    let mut y = cy + 20;
+    let mut y = cy + 14;
     about_line(d, cx, &mut y, "WinRus OS", PAPER, 3);
-    about_line(d, cx, &mut y, "Window Manager - Milestone 7", (120, 255, 190), 2);
+    about_line(d, cx, &mut y, "A desktop OS written from scratch in Rust", (120, 255, 190), 2);
     y += 6;
     about_line(d, cx, &mut y, "Drag the title bar to move a window.", DIM, 2);
     about_line(d, cx, &mut y, "Drag right/bottom edges to resize.", DIM, 2);
@@ -865,7 +874,11 @@ fn draw_about_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let _ = write!(wtr2, "Frames: {} ({} MiB usable RAM)", total, total * 4 / 1024);
     let s3 = core::str::from_utf8(&wtr2.buf[..wtr2.pos]).unwrap_or("");
     about_line(d, cx, &mut y, s3, PAPER, 2);
-    about_line(d, cx, &mut y, "Heap: 8 MiB at 0xFFFF900000000000", DIM, 2);
+    let mut buf4 = [0u8; 64];
+    let mut wtr4 = BufWriter { buf: &mut buf4, pos: 0 };
+    let _ = write!(wtr4, "Heap: {} MiB at {:#x}", memory::HEAP_PAGES * 4 / 1024, memory::HEAP_START);
+    let s4 = core::str::from_utf8(&wtr4.buf[..wtr4.pos]).unwrap_or("");
+    about_line(d, cx, &mut y, s4, DIM, 2);
     let _ = wm;
     // Rocket sprite (transparent pixels) bottom-right of the client area.
     const ROCKET: [&str; 13] = [
@@ -909,7 +922,7 @@ fn draw_taskbar_clock(d: &mut Display, wm: &WindowManager) {
     let (tx, _, tw_full, _) = tray_clock_rect(swi, shi);
     let x0 = tx.max(0) as usize;
     let zone_w = (tw_full + SHOW_DESKTOP_W).max(0) as usize; // tray + strip
-    d.blend_rect_glass(x0, y0, zone_w, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(x0, y0, zone_w, TASKBAR_H as usize, TASKBAR_COLOR, 232);
     d.blend_rect(x0, y0, zone_w, 2, WHITE, 60);
     if wm.hover_task == Some(TaskHover::Tray) {
         d.blend_rect(x0, y0, tw_full.max(0) as usize, TASKBAR_H as usize, WHITE, 45);
@@ -982,7 +995,7 @@ fn draw_calendar(d: &mut Display, _wm: &WindowManager) {
     let (x, y) = (cx.max(0) as usize, cy.max(0) as usize);
     d.blend_rounded_rect(x + 8, y + 10, cw as usize, ch as usize, BLACK, 90, 10);
     d.fill_rounded_rect(x, y, cw as usize, ch as usize, 10, (90, 140, 220));
-    d.blend_rounded_rect_glass(x + 1, y + 1, (cw - 2) as usize, (ch - 2) as usize, (20, 26, 40), 225, 9, true, true);
+    d.blend_rounded_rect_glass(x + 1, y + 1, (cw - 2) as usize, (ch - 2) as usize, (20, 26, 40), 238, 9, true, true);
     let dt = rtc::read();
     let year = dt.year as i32;
     let month = dt.month as i32;
@@ -2398,7 +2411,7 @@ fn draw_ctx_menu(d: &mut Display, wm: &WindowManager) {
     let h = ctx_height() as usize;
     d.blend_rounded_rect(x + 8, y + 10, CTX_W as usize, h, BLACK, 90, 10);
     d.fill_rounded_rect(x, y, CTX_W as usize, h, 10, (90, 140, 220));
-    d.blend_rounded_rect_glass(x + 1, y + 1, (CTX_W - 2) as usize, h - 2, (20, 26, 40), 225, 9, true, true);
+    d.blend_rounded_rect_glass(x + 1, y + 1, (CTX_W - 2) as usize, h - 2, (20, 26, 40), 238, 9, true, true);
     for (i, &action) in CTX_ITEMS.iter().enumerate() {
         let (ix, iy, iw, ih) = ctx_item_rect((cx, cy), i);
         if wm.ctx_hover == Some(i) {
@@ -2614,6 +2627,10 @@ fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
             d.line(x + 5, y + 7, x + 8, y + 10, (120, 255, 190));
             d.line(x + 8, y + 10, x + 11, y + 8, (120, 255, 190));
         }
+        WinKind::UserApp => {
+            d.outline_rect((x + 1) as usize, y as usize, 10, 12, (120, 255, 190), 1);
+            d.draw_text((x + 3) as usize, (y + 3) as usize, ">", (120, 255, 190), 1);
+        }
         WinKind::Minesweeper => {
             d.disc(x + 6, y + 6, 5, (40, 44, 58));
             for a in 0..8 {
@@ -2636,7 +2653,7 @@ fn draw_start_button(d: &mut Display, wm: &WindowManager) {
         START_BTN.2 as usize,
         START_BTN.3 as usize,
     );
-    d.blend_rect_glass(bx, by, bw, bh, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(bx, by, bw, bh, TASKBAR_COLOR, 232);
     let hovered = wm.hover_task == Some(TaskHover::Start);
     let base = if wm.start_open { ACCENT } else { (70, 90, 140) };
     d.fill_rounded_rect(bx, by, bw, bh, 8, base);
@@ -2654,7 +2671,7 @@ fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
     let y0 = (sh as i32 - TASKBAR_H) as usize;
     let bx = (TASKBTN_X0 + (i as i32) * TASKBTN_STRIDE) as usize;
     let by = y0 + 6;
-    d.blend_rect_glass(bx, by, TASKBTN_W as usize, 28, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(bx, by, TASKBTN_W as usize, 28, TASKBAR_COLOR, 232);
     let mut alpha = if win.minimized {
         40
     } else if wm.focused == Some(win.id) {
@@ -2686,7 +2703,7 @@ fn draw_taskbar_button(d: &mut Display, wm: &WindowManager, i: usize) {
 fn draw_taskbar(d: &mut Display, wm: &WindowManager) {
     let (sw, sh) = d.dimensions();
     let y0 = (sh as i32 - TASKBAR_H) as usize;
-    d.blend_rect_glass(0, y0, sw, TASKBAR_H as usize, TASKBAR_COLOR, 205);
+    d.blend_rect_glass(0, y0, sw, TASKBAR_H as usize, TASKBAR_COLOR, 232);
     d.blend_rect(0, y0, sw, 2, WHITE, 60);
     draw_start_button(d, wm);
     for i in 0..wm.windows.len() {
@@ -2703,7 +2720,7 @@ fn draw_start_menu(d: &mut Display, wm: &WindowManager) {
     let my = menu_y(shi) as usize;
     d.blend_rounded_rect(mx + 10, my + 12, MENU_W as usize, MENU_H as usize, BLACK, 90, 12);
     d.fill_rounded_rect(mx, my, MENU_W as usize, MENU_H as usize, 12, (90, 140, 220));
-    d.blend_rounded_rect_glass(mx + 1, my + 1, (MENU_W - 2) as usize, (MENU_H - 2) as usize, (20, 26, 40), 218, 11, true, true);
+    d.blend_rounded_rect_glass(mx + 1, my + 1, (MENU_W - 2) as usize, (MENU_H - 2) as usize, (20, 26, 40), 235, 11, true, true);
     // Header: user avatar + name.
     d.disc((mx + 26) as i32, (my + 26) as i32, 16, (70, 90, 140));
     d.disc((mx + 26) as i32, (my + 26) as i32, 13, (96, 120, 180));
@@ -2933,6 +2950,7 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::Paint => draw_paint(d, wm, win),
         WinKind::ImageViewer => draw_image_viewer(d, wm, win),
         WinKind::Minesweeper => draw_minesweeper(d, wm, win),
+        WinKind::UserApp => draw_user_app(d, wm, win),
     }
 }
 
@@ -4587,6 +4605,77 @@ fn draw_explorer_content(d: &mut Display, wm: &mut WindowManager, win: &Window) 
     }
 }
 
+/// Host window for a user-mode process (created by the loader).
+pub fn open_user_app_window(title: &str) -> u32 {
+    let wm = unsafe { wm_mut() };
+    let id = wm.next_id;
+    wm.next_id += 1;
+    let off = (wm.windows.len() % 4) as i32 * 26;
+    let win = Window {
+        id,
+        title: String::from(title),
+        kind: WinKind::UserApp,
+        x: 300 + off,
+        y: 140 + off,
+        w: 560,
+        h: 360,
+        saved: None,
+        maximized: false,
+        minimized: false,
+    };
+    wm.windows.push(win);
+    wm.focused = Some(id);
+    serial_println!("WM open id={id} kind=UserApp");
+    id
+}
+
+pub fn user_app_exited(window_id: u32, code: i64, crashed: bool) {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        if let Some(pos) = wm.find_pos(window_id) {
+            if crashed {
+                wm.windows[pos].title = alloc::format!("{} [crashed]", wm.windows[pos].title);
+            } else {
+                wm.windows[pos].title = alloc::format!("{} [exited {code}]", wm.windows[pos].title);
+            }
+        }
+        compose(d, wm);
+    });
+}
+
+/// Redraw after a user process appended output (called from the
+/// syscall dispatcher in process.rs).
+pub fn user_window_dirty() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        compose(d, wm);
+    });
+}
+
+fn draw_user_app(d: &mut Display, _wm: &WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    match crate::process::output_for_window(win.id) {
+        None => {
+            d.draw_text((cx + 12).max(0) as usize, (cy + 12).max(0) as usize, "(no process)", DIM, 1);
+        }
+        Some((lines, exited)) => {
+            let rows = (((ch - 16) / 16).max(0)) as usize;
+            let start = lines.len().saturating_sub(rows);
+            let max_chars = (((cw - 20) / 8).max(0)) as usize;
+            for (i, line) in lines.iter().skip(start).enumerate() {
+                let shown: String = line.chars().take(max_chars).collect();
+                d.draw_text((cx + 10).max(0) as usize, (cy + 10 + (i as i32) * 16).max(0) as usize, &shown, PAPER, 1);
+            }
+            if exited {
+                let y = cy + 10 + ((lines.len() - start) as i32) * 16;
+                if y + 14 < cy + ch {
+                    d.draw_text((cx + 10).max(0) as usize, y.max(0) as usize, "(process ended)", DIM, 1);
+                }
+            }
+        }
+    }
+}
+
 fn open_notepad_file(wm: &mut WindowManager, idx: usize) {
     let mut buf: Vec<u8> = Vec::new();
     match crate::fs::read_file(idx, &mut buf) {
@@ -4828,8 +4917,8 @@ fn sync_term_grid(wm: &mut WindowManager, win: &Window) {
     if cw == wm.term_client_w && ch == wm.term_client_h && !wm.term_grid.is_empty() {
         return;
     }
-    let cols = (((cw.max(16)) / CELL).max(1)) as usize;
-    let rows = (((ch.max(16)) / CELL).max(1)) as usize;
+    let cols = (((cw.max(CELL_W)) / CELL_W).max(1)) as usize;
+    let rows = (((ch.max(CELL_H)) / CELL_H).max(1)) as usize;
     let mut new_grid = alloc::vec![' '; cols * rows];
     for r in 0..rows.min(wm.term_rows) {
         for c in 0..cols.min(wm.term_cols) {
@@ -4944,8 +5033,8 @@ fn draw_term_caret(d: &mut Display, wm: &WindowManager, win: &Window) {
     let ch = if idx < wm.term_grid.len() { wm.term_grid[idx] } else { ' ' };
     let bg = if wm.caret_visible { (84, 64, 24) } else { TEXT_BG };
     d.draw_cell_px(
-        (cx as usize) + c * CELL as usize,
-        (cy as usize) + r * CELL as usize,
+        (cx as usize) + c * CELL_W as usize,
+        (cy as usize) + r * CELL_H as usize,
         ch,
         PAPER,
         2,
@@ -4959,8 +5048,8 @@ fn draw_term_grid(d: &mut Display, wm: &WindowManager, win: &Window) {
         for c in 0..wm.term_cols {
             let ch = wm.term_grid[r * wm.term_cols + c];
             d.draw_cell_px(
-                (cx as usize) + c * CELL as usize,
-                (cy as usize) + r * CELL as usize,
+                (cx as usize) + c * CELL_W as usize,
+                (cy as usize) + r * CELL_H as usize,
                 ch,
                 PAPER,
                 2,
@@ -5007,8 +5096,8 @@ fn redraw_term_cmdline(d: &mut Display, wm: &mut WindowManager, win: &Window) {
                 ' '
             };
             d.draw_cell_px(
-                (cx as usize) + c * CELL as usize,
-                (cy as usize) + r * CELL as usize,
+                (cx as usize) + c * CELL_W as usize,
+                (cy as usize) + r * CELL_H as usize,
                 draw_ch,
                 PAPER,
                 2,
@@ -5139,6 +5228,21 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             },
             None => alloc::vec![alloc::format!("rm: no such file: {arg}")],
         },
+        "run" => {
+            if arg.is_empty() {
+                alloc::vec!["usage: run <hello|echo|/path/to/elf>".into()]
+            } else {
+                let r = if arg == "hello" || arg == "echo" {
+                    crate::process::spawn_embedded(arg)
+                } else {
+                    crate::process::spawn_from_file(arg)
+                };
+                match r {
+                    Ok(pid) => alloc::vec![alloc::format!("started '{arg}' as pid {pid}")],
+                    Err(e) => alloc::vec![alloc::format!("run: {e}")],
+                }
+            }
+        }
         "echo" => alloc::vec![arg.to_string()],
         "clear" | "reboot" | "shutdown" => Vec::new(), // handled by caller
         other => alloc::vec![alloc::format!("unknown command: {other} (try 'help')")],
