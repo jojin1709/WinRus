@@ -27,7 +27,10 @@ pub const TASKBAR_H: i32 = 40;
 const TITLE_H: i32 = 30;
 const MIN_W: i32 = 280;
 const MIN_H: i32 = 180;
-const CELL: i32 = 16; // text cell px (scale 2, smaller window font since M6-fix)
+/// Text grid pitch: column width is the REAL 15px JetBrains Mono
+/// advance (9.0px) rounded up to 10; row height fits the 15px font.
+const CELL_W: i32 = 10;
+const CELL_H: i32 = 16;
 const TEXT_BG: Color = (16, 18, 24);
 const CLIENT_BG: Color = (24, 28, 38);
 const GLASS_ACTIVE: Color = (32, 52, 96);
@@ -671,8 +674,8 @@ impl WindowManager {
         if cw == self.grid_client_w && ch == self.grid_client_h && !self.grid.is_empty() {
             return;
         }
-        let cols = ((cw.max(CELL)) / CELL).max(1) as usize;
-        let rows = ((ch.max(CELL)) / CELL).max(1) as usize;
+        let cols = ((cw.max(CELL_W)) / CELL_W).max(1) as usize;
+        let rows = ((ch.max(CELL_H)) / CELL_H).max(1) as usize;
         let mut new_grid = alloc::vec![' '; cols * rows];
         for r in 0..rows.min(self.grid_rows) {
             for c in 0..cols.min(self.grid_cols) {
@@ -695,7 +698,7 @@ pub fn init() {
         *addr_of_mut!(WM) = Some(WindowManager::new());
     });
     let wm = unsafe { wm_mut() };
-    wm.write_grid_str("WinRus terminal - Milestone 7\n");
+    wm.write_grid_str("WinRus Text Window\n");
     wm.write_grid_str("Type here. Backspace + Enter work.\n");
     wm.write_grid_str("Open About / Clock from Start menu.\n");
     serial_println!("WM init: Text window id=1 open, focused");
@@ -797,8 +800,8 @@ fn draw_cell_at(d: &mut Display, wm: &WindowManager, win: &Window, col: usize, r
         TEXT_BG
     };
     d.draw_cell_px(
-        (cx as usize) + col * CELL as usize,
-        (cy as usize) + row * CELL as usize,
+        (cx as usize) + col * CELL_W as usize,
+        (cy as usize) + row * CELL_H as usize,
         ch,
         PAPER,
         2,
@@ -835,14 +838,18 @@ impl core::fmt::Write for BufWriter<'_> {
 
 fn about_line(d: &mut Display, cx: i32, y: &mut i32, text: &str, color: Color, scale: usize) {
     d.draw_text((cx + 18) as usize, *y as usize, text, color, scale);
-    *y += (30 * scale / 2 + 8) as i32;
+    *y += match scale {
+        3 => 44,
+        2 => 28,
+        _ => 20,
+    };
 }
 
 fn draw_about_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let (cx, cy, cw, _) = win.client_rect();
-    let mut y = cy + 20;
+    let mut y = cy + 14;
     about_line(d, cx, &mut y, "WinRus OS", PAPER, 3);
-    about_line(d, cx, &mut y, "Window Manager - Milestone 7", (120, 255, 190), 2);
+    about_line(d, cx, &mut y, "A desktop OS written from scratch in Rust", (120, 255, 190), 2);
     y += 6;
     about_line(d, cx, &mut y, "Drag the title bar to move a window.", DIM, 2);
     about_line(d, cx, &mut y, "Drag right/bottom edges to resize.", DIM, 2);
@@ -867,7 +874,11 @@ fn draw_about_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
     let _ = write!(wtr2, "Frames: {} ({} MiB usable RAM)", total, total * 4 / 1024);
     let s3 = core::str::from_utf8(&wtr2.buf[..wtr2.pos]).unwrap_or("");
     about_line(d, cx, &mut y, s3, PAPER, 2);
-    about_line(d, cx, &mut y, "Heap: 8 MiB at 0xFFFF900000000000", DIM, 2);
+    let mut buf4 = [0u8; 64];
+    let mut wtr4 = BufWriter { buf: &mut buf4, pos: 0 };
+    let _ = write!(wtr4, "Heap: {} MiB at {:#x}", memory::HEAP_PAGES * 4 / 1024, memory::HEAP_START);
+    let s4 = core::str::from_utf8(&wtr4.buf[..wtr4.pos]).unwrap_or("");
+    about_line(d, cx, &mut y, s4, DIM, 2);
     let _ = wm;
     // Rocket sprite (transparent pixels) bottom-right of the client area.
     const ROCKET: [&str; 13] = [
@@ -4906,8 +4917,8 @@ fn sync_term_grid(wm: &mut WindowManager, win: &Window) {
     if cw == wm.term_client_w && ch == wm.term_client_h && !wm.term_grid.is_empty() {
         return;
     }
-    let cols = (((cw.max(16)) / CELL).max(1)) as usize;
-    let rows = (((ch.max(16)) / CELL).max(1)) as usize;
+    let cols = (((cw.max(CELL_W)) / CELL_W).max(1)) as usize;
+    let rows = (((ch.max(CELL_H)) / CELL_H).max(1)) as usize;
     let mut new_grid = alloc::vec![' '; cols * rows];
     for r in 0..rows.min(wm.term_rows) {
         for c in 0..cols.min(wm.term_cols) {
@@ -5022,8 +5033,8 @@ fn draw_term_caret(d: &mut Display, wm: &WindowManager, win: &Window) {
     let ch = if idx < wm.term_grid.len() { wm.term_grid[idx] } else { ' ' };
     let bg = if wm.caret_visible { (84, 64, 24) } else { TEXT_BG };
     d.draw_cell_px(
-        (cx as usize) + c * CELL as usize,
-        (cy as usize) + r * CELL as usize,
+        (cx as usize) + c * CELL_W as usize,
+        (cy as usize) + r * CELL_H as usize,
         ch,
         PAPER,
         2,
@@ -5037,8 +5048,8 @@ fn draw_term_grid(d: &mut Display, wm: &WindowManager, win: &Window) {
         for c in 0..wm.term_cols {
             let ch = wm.term_grid[r * wm.term_cols + c];
             d.draw_cell_px(
-                (cx as usize) + c * CELL as usize,
-                (cy as usize) + r * CELL as usize,
+                (cx as usize) + c * CELL_W as usize,
+                (cy as usize) + r * CELL_H as usize,
                 ch,
                 PAPER,
                 2,
@@ -5085,8 +5096,8 @@ fn redraw_term_cmdline(d: &mut Display, wm: &mut WindowManager, win: &Window) {
                 ' '
             };
             d.draw_cell_px(
-                (cx as usize) + c * CELL as usize,
-                (cy as usize) + r * CELL as usize,
+                (cx as usize) + c * CELL_W as usize,
+                (cy as usize) + r * CELL_H as usize,
                 draw_ch,
                 PAPER,
                 2,

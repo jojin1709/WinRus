@@ -54,7 +54,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
     serial_println!("WinRus");
-    serial_println!("Milestone 7: smooth fonts, glass blur, rounded windows");
+    serial_println!("WinRus desktop: window manager, user mode, scheduler");
 
     let Some(framebuffer) = boot_info.framebuffer.take() else {
         serial_println!("ERROR: BootInfo contains no framebuffer - halting (not faking success)");

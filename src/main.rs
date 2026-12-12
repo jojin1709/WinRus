@@ -143,6 +143,10 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
 
 fn spawn_qemu(qemu: &str, _bios_path: &str, extra: &[&str], piped_stdin: bool) -> std::process::Child {
     let mut cmd = Command::new(qemu);
+    if !piped_stdin {
+        // Interactive window: exact native size, centered, not maximized.
+        cmd.env("SDL_VIDEO_WINDOW_POS", "center");
+    }
     for a in extra {
         cmd.arg(a);
     }

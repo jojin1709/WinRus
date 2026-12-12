@@ -856,17 +856,22 @@ impl Display {
         }
     }
 
-    /// One console-style glyph cell, optionally with an opaque background.
+    /// One console-style glyph cell, optionally with an opaque
+    /// background. Horizontal pitch is the glyph's REAL advance
+    /// width (9px for JetBrains Mono at 15px), not a padded cell.
     pub fn draw_cell_px(&mut self, x: usize, y: usize, c: char, color: Color, scale: usize, bg: Option<Color>) {
         let scale = scale.max(1);
-        let cell = (8 * scale) as i32;
+        let cell_h = (8 * scale) as i32;
+        let g = self.glyph(2, c, 15);
+        let _cell_w = (g.advance + 0.5) as i32;
         if let Some(bg) = bg {
-            self.fill_rect(x, y, cell as usize, cell as usize, bg);
+            // Fill the full pitch (advance rounded up) so adjacent
+            // cells tile seamlessly with no 1px gaps.
+            let pitch_w = (g.advance as i32 + 1).max(1);
+            self.fill_rect(x, y, pitch_w as usize, cell_h as usize, bg);
         }
-        let px = ((cell * 15) / 16).max(6) as u16;
-        let g = self.glyph(2, c, px);
-        let gx0 = x as i32 + ((cell - (g.advance + 0.5) as i32) / 2).max(0) + g.xmin as i32;
-        let baseline = y as i32 + cell * 3 / 4;
+        let gx0 = x as i32 + g.xmin as i32;
+        let baseline = y as i32 + cell_h * 3 / 4;
         let gy0 = baseline - (g.ymin as i32 + g.h as i32);
         self.blend_glyph(gx0, gy0, &g, color);
     }
