@@ -21,6 +21,14 @@ use std::process::{exit, Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+#[cfg(test)]
+extern crate alloc;
+
+#[cfg(test)]
+mod golden_packets;
+#[cfg(test)]
+mod netproto_tests;
+
 fn find_qemu() -> Option<String> {
     if let Ok(p) = env::var("QEMU_BIN") {
         return Some(p);

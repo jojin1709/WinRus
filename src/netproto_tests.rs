@@ -1,0 +1,348 @@
+//! Host-side unit tests for the kernel's pure packet module
+//! (`kernel/src/netproto.rs`, included here by path so the exact
+//! shipping code is tested). Golden packets in
+//! `src/golden_packets.rs` were captured from QEMU user networking
+//! (`QEMU_NETDUMP=1` run of `cargo run -- test16`); see that file.
+//! Run with `cargo test` in the repo root.
+
+#[path = "../kernel/src/netproto.rs"]
+mod netproto;
+
+use crate::golden_packets as g;
+use netproto::*;
+
+const OUR_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+const GW_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+const OUR_IP: [u8; 4] = [10, 0, 2, 15];
+const GW_IP: [u8; 4] = [10, 0, 2, 2];
+
+fn eth_of(frame: &[u8]) -> EthPacket<'_> {
+    parse_eth(frame).expect("golden frame parses as Ethernet")
+}
+
+fn ip_of(frame: &[u8]) -> Ipv4Packet<'_> {
+    parse_ipv4(eth_of(frame).payload).expect("golden frame parses as IPv4")
+}
+
+fn udp_of(frame: &[u8]) -> UdpPacket<'_> {
+    parse_udp(ip_of(frame).payload).expect("golden frame parses as UDP")
+}
+
+#[test]
+fn checksum_rfc1071_vector() {
+    // RFC 1071 section 3 example: sum folds to 0xDDDF... complement 0x220D.
+    assert_eq!(checksum(&[0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7]), 0x220D);
+    assert_eq!(checksum(&[]), 0xFFFF);
+    assert_eq!(checksum(&[0xFF]), 0x00FF); // padded to 0xFF00, complement 0x00FF
+}
+
+#[test]
+fn discover_fields_and_roundtrip() {
+    let eth = eth_of(g::DISCOVER);
+    assert_eq!(eth.dst, [0xFF; 6]);
+    assert_eq!(eth.src, OUR_MAC);
+    assert_eq!(eth.ethertype, ETH_IPV4);
+
+    let ip = ip_of(g::DISCOVER);
+    assert_eq!(ip.ihl, 20);
+    assert_eq!(ip.total_len, 277);
+    assert_eq!(ip.ttl, 64);
+    assert_eq!(ip.proto, PROTO_UDP);
+    assert_eq!(ip.src, [0, 0, 0, 0]);
+    assert_eq!(ip.dst, [255, 255, 255, 255]);
+    assert!(checksum_valid(&g::DISCOVER[14..34]), "IPv4 header checksum valid");
+
+    let udp = udp_of(g::DISCOVER);
+    assert_eq!((udp.sport, udp.dport), (68, 67));
+
+    let dhcp = parse_dhcp(udp.payload).expect("DISCOVER parses as DHCP");
+    assert_eq!(dhcp.op, 1);
+    assert_eq!(dhcp.xid, 0x5749_4E52);
+    assert!(dhcp.broadcast, "broadcast flag 0x8000 set");
+    assert_eq!(dhcp.ciaddr, [0; 4]);
+    assert_eq!(dhcp.chaddr, OUR_MAC);
+    assert_eq!(dhcp.msg_type, DHCP_DISCOVER);
+    assert_eq!(dhcp.mask, None);
+
+    // Builders must reproduce the golden bytes exactly.
+    let payload = build_dhcp_discover(dhcp.xid, OUR_MAC);
+    assert_eq!(payload.as_slice(), udp.payload);
+    let seg = build_udp(68, 67, &payload);
+    assert_eq!(seg.as_slice(), ip.payload);
+    let pkt = build_ipv4(ip.id, ip.src, ip.dst, PROTO_UDP, &seg);
+    assert_eq!(pkt.as_slice(), eth.payload);
+    let frame = build_eth([0xFF; 6], OUR_MAC, ETH_IPV4, &pkt);
+    assert_eq!(frame.as_slice(), g::DISCOVER);
+}
+
+#[test]
+fn offer_fields() {
+    let eth = eth_of(g::OFFER);
+    assert_eq!(eth.dst, [0xFF; 6]);
+    assert_eq!(eth.src, GW_MAC);
+    let ip = ip_of(g::OFFER);
+    assert_eq!(ip.src, GW_IP);
+    assert_eq!(ip.dst, [255, 255, 255, 255]);
+    assert!(checksum_valid(&g::OFFER[14..34]));
+    let udp = udp_of(g::OFFER);
+    assert_eq!((udp.sport, udp.dport), (67, 68));
+    let d = parse_dhcp(udp.payload).expect("OFFER parses");
+    assert_eq!(d.op, 2);
+    assert_eq!(d.msg_type, DHCP_OFFER);
+    assert_eq!(d.xid, 0x5749_4E52);
+    assert_eq!(d.yiaddr, OUR_IP);
+    assert_eq!(d.mask, Some([255, 255, 255, 0]));
+    assert_eq!(d.router, Some(GW_IP));
+    assert_eq!(d.dns, Some([10, 0, 2, 3]));
+    assert_eq!(d.server, Some(GW_IP));
+    assert_eq!(d.chaddr, OUR_MAC);
+}
+
+#[test]
+fn request_fields_and_roundtrip() {
+    let ip = ip_of(g::REQUEST);
+    assert_eq!(ip.src, [0, 0, 0, 0]);
+    assert_eq!(ip.dst, [255, 255, 255, 255]);
+    assert!(checksum_valid(&g::REQUEST[14..34]));
+    let udp = udp_of(g::REQUEST);
+    assert_eq!((udp.sport, udp.dport), (68, 67));
+    let d = parse_dhcp(udp.payload).expect("REQUEST parses");
+    assert_eq!(d.msg_type, DHCP_REQUEST);
+    assert_eq!(d.ciaddr, [0; 4], "ciaddr must be 0 in SELECTING state");
+    assert_eq!(d.requested, Some(OUR_IP));
+    assert_eq!(d.server, Some(GW_IP));
+    // Builder reproduces the golden DHCP payload byte-for-byte.
+    let built = build_dhcp_request(d.xid, OUR_MAC, OUR_IP, Some(GW_IP));
+    assert_eq!(built.as_slice(), udp.payload);
+}
+
+#[test]
+fn ack_is_broadcast_by_slirp() {
+    let ip = ip_of(g::ACK);
+    // Slirp forces daddr to 255.255.255.255 before udp_output, so
+    // OFFER and ACK are both broadcast at IP level (while yiaddr
+    // inside carries our offered address).
+    assert_eq!(ip.dst, [255, 255, 255, 255]);
+    assert_eq!(ip.src, GW_IP);
+    let d = parse_dhcp(udp_of(g::ACK).payload).expect("ACK parses");
+    assert_eq!(d.msg_type, DHCP_ACK);
+    assert_eq!(d.yiaddr, OUR_IP);
+    assert_eq!(d.mask, Some([255, 255, 255, 0]));
+    assert_eq!(d.router, Some(GW_IP));
+    assert_eq!(d.dns, Some([10, 0, 2, 3]));
+}
+
+#[test]
+fn icmp_echo_request_reply() {
+    let req_ip = ip_of(g::ICMP_ECHO_REQ);
+    assert_eq!(req_ip.proto, PROTO_ICMP);
+    let req = parse_icmp(req_ip.payload).expect("echo request parses");
+    assert_eq!(req.typ, 8);
+    assert_eq!(req.code, 0);
+    assert_eq!(req.id, 0x5749);
+    assert_eq!(req.seq, 1);
+    assert_eq!(req.payload, &[0u8; 32]);
+    assert!(checksum_valid(req_ip.payload), "ICMP checksum valid");
+
+    let rep_ip = ip_of(g::ICMP_ECHO_REP);
+    let rep = parse_icmp(rep_ip.payload).expect("echo reply parses");
+    assert_eq!(rep.typ, 0);
+    assert_eq!((rep.id, rep.seq), (req.id, req.seq));
+    assert!(checksum_valid(rep_ip.payload));
+
+    // Builders reproduce both segments byte-for-byte.
+    assert_eq!(build_icmp_echo(req.id, req.seq, req.payload).as_slice(), req_ip.payload);
+    let reply = build_icmp_reply(req_ip.payload).expect("reply builds");
+    assert_eq!(reply.as_slice(), rep_ip.payload);
+}
+
+#[test]
+fn tcp_syn_and_synack() {
+    let syn_ip = ip_of(g::TCP_SYN);
+    let syn = parse_tcp(syn_ip.payload).expect("SYN parses");
+    assert_eq!(syn.sport, 40000);
+    assert_eq!(syn.dport, 8916);
+    assert_eq!(syn.flags, FLAG_SYN);
+    assert_eq!(syn.doff, 20);
+    assert_eq!(syn.window, 65535);
+    assert!(syn.payload.is_empty());
+    assert_eq!(pseudo_checksum(syn_ip.src, syn_ip.dst, PROTO_TCP, syn_ip.payload), 0);
+
+    let built = build_tcp(syn_ip.src, syn_ip.dst, syn.sport, syn.dport, syn.seq, syn.ack, syn.flags, syn.window, syn.payload);
+    assert_eq!(built.as_slice(), syn_ip.payload);
+
+    let sa_ip = ip_of(g::TCP_SYNACK);
+    let sa = parse_tcp(sa_ip.payload).expect("SYN-ACK parses");
+    assert_eq!(sa.sport, 8916);
+    assert_eq!(sa.dport, 40000);
+    assert_eq!(sa.flags, FLAG_SYN | FLAG_ACK);
+    assert_eq!(sa.doff, 24, "SYN-ACK carries an MSS option");
+    assert!(sa.payload.is_empty());
+    assert_eq!(sa.ack, syn.seq + 1, "SYN-ACK acknowledges the SYN");
+    assert_eq!(pseudo_checksum(sa_ip.src, sa_ip.dst, PROTO_TCP, sa_ip.payload), 0);
+}
+
+#[test]
+fn http_get_and_response() {
+    let syn = parse_tcp(ip_of(g::TCP_SYN).payload).unwrap();
+    let sa = parse_tcp(ip_of(g::TCP_SYNACK).payload).unwrap();
+
+    let get_ip = ip_of(g::HTTP_GET);
+    let get = parse_tcp(get_ip.payload).expect("GET parses");
+    assert_eq!(get.flags, FLAG_PSH | FLAG_ACK);
+    assert_eq!(get.seq, syn.seq + 1);
+    assert_eq!(get.ack, sa.seq + 1);
+    assert!(get.payload.starts_with(b"GET / HTTP/1.0\r\n"));
+    assert_eq!(pseudo_checksum(get_ip.src, get_ip.dst, PROTO_TCP, get_ip.payload), 0);
+    let built = build_tcp(get_ip.src, get_ip.dst, get.sport, get.dport, get.seq, get.ack, get.flags, get.window, get.payload);
+    assert_eq!(built.as_slice(), get_ip.payload);
+
+    let resp_ip = ip_of(g::HTTP_RESP);
+    let resp = parse_tcp(resp_ip.payload).expect("response parses");
+    assert_eq!(resp.sport, 8916);
+    assert_eq!(resp.flags & FLAG_PSH, FLAG_PSH);
+    assert!(resp.payload.starts_with(b"HTTP/1.0 200 OK"));
+    assert_eq!(pseudo_checksum(resp_ip.src, resp_ip.dst, PROTO_TCP, resp_ip.payload), 0);
+}
+
+#[test]
+fn dns_query_and_response() {
+    let q = build_dns_query(0x1234, "example.com").expect("query builds");
+    // id, flags RD, qdcount=1, labels example/com, qtype A, qclass IN.
+    let expected: &[u8] = &[
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+        0x00, 0x01, 0x00, 0x01,
+    ];
+    assert_eq!(q.as_slice(), expected);
+
+    // Hand-built response: same question, one A answer via pointer.
+    let mut r = Vec::new();
+    r.extend_from_slice(&0x1234u16.to_be_bytes());
+    r.extend_from_slice(&0x8180u16.to_be_bytes());
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&[0, 0, 0, 0]);
+    r.extend_from_slice(&expected[12..]);
+    r.extend_from_slice(&[0xC0, 0x0C]); // name pointer to offset 12
+    r.extend_from_slice(&1u16.to_be_bytes()); // A
+    r.extend_from_slice(&1u16.to_be_bytes()); // IN
+    r.extend_from_slice(&60u32.to_be_bytes()); // TTL
+    r.extend_from_slice(&4u16.to_be_bytes()); // rdlen
+    r.extend_from_slice(&[93, 184, 216, 34]);
+    assert_eq!(parse_dns_a(&r, 0x1234), Some([93, 184, 216, 34]));
+    assert_eq!(parse_dns_a(&r, 0x9999), None, "wrong id rejected");
+
+    assert!(build_dns_query(1, "").is_none());
+    assert!(build_dns_query(1, "a..b").is_none());
+    let long_label = "a".repeat(64);
+    assert!(build_dns_query(1, &long_label).is_none());
+}
+
+#[test]
+fn malformed_and_truncated_rejected_without_panic() {
+    let goldens: &[&[u8]] = &[
+        g::DISCOVER, g::OFFER, g::REQUEST, g::ACK,
+        g::ICMP_ECHO_REQ, g::ICMP_ECHO_REP,
+        g::TCP_SYN, g::TCP_SYNACK, g::HTTP_GET, g::HTTP_RESP,
+    ];
+    // Every prefix of every golden packet must parse without panicking.
+    for gframe in goldens {
+        for cut in 0..gframe.len() {
+            let part = &gframe[..cut];
+            if let Some(eth) = parse_eth(part) {
+                if let Some(ip) = parse_ipv4(eth.payload) {
+                    let _ = parse_tcp(ip.payload);
+                    let _ = parse_udp(ip.payload);
+                    let _ = parse_icmp(ip.payload);
+                    if let Some(udp) = parse_udp(ip.payload) {
+                        let _ = parse_dhcp(udp.payload);
+                        let _ = parse_dns_a(udp.payload, 0x1234);
+                    }
+                }
+            }
+        }
+    }
+
+    // Empty inputs are rejected everywhere.
+    assert!(parse_eth(&[]).is_none());
+    assert!(parse_ipv4(&[]).is_none());
+    assert!(parse_tcp(&[]).is_none());
+    assert!(parse_udp(&[]).is_none());
+    assert!(parse_icmp(&[]).is_none());
+    assert!(parse_dhcp(&[]).is_none());
+    assert!(parse_dns_a(&[], 1).is_none());
+    assert!(parse_arp(&[]).is_none());
+
+    // Corrupted IPv4 header fields.
+    let mut bad = g::TCP_SYN.to_vec();
+    bad[14] = 0x44; // IHL 16 < 20
+    assert!(parse_ipv4(&bad[14..]).is_none());
+    bad[14] = 0x4F; // IHL 60 > packet
+    assert!(parse_ipv4(&bad[14..]).is_none());
+    bad[14] = 0x65; // version 6
+    assert!(parse_ipv4(&bad[14..]).is_none());
+    let mut bad2 = g::TCP_SYN.to_vec();
+    bad2[16] = 0xFF; // total length 0xFF14 > packet
+    bad2[17] = 0x14;
+    assert!(parse_ipv4(&bad2[14..]).is_none());
+    let mut bad3 = g::TCP_SYN.to_vec();
+    bad3[16] = 0x00; // total length 20 < ihl... equals ihl: payload empty but TCP parse then fails
+    bad3[17] = 10;
+    assert!(parse_ipv4(&bad3[14..]).is_none());
+
+    // Corrupted TCP data-offset nibble.
+    let syn_ip = ip_of(g::TCP_SYN);
+    let mut seg = syn_ip.payload.to_vec();
+    seg[12] = 0x40; // doff 16 < 20
+    assert!(parse_tcp(&seg).is_none());
+    seg[12] = 0xF0; // doff 60 > segment
+    assert!(parse_tcp(&seg).is_none());
+
+    // Corrupted UDP length.
+    let udp_seg = udp_of(g::DISCOVER);
+    let mut useg = Vec::new();
+    useg.extend_from_slice(&g::DISCOVER[14 + 20..14 + 20 + 8]);
+    useg.extend_from_slice(udp_seg.payload);
+    useg[4] = 0xFF;
+    useg[5] = 0xFF;
+    assert!(parse_udp(&useg).is_none());
+    useg[4] = 0;
+    useg[5] = 4; // ulen < header
+    assert!(parse_udp(&useg).is_none());
+
+    // DHCP: bad cookie and overrunning option.
+    let dhcp_payload = udp_of(g::DISCOVER).payload;
+    let mut bad_dhcp = dhcp_payload.to_vec();
+    bad_dhcp[236] = 0;
+    assert!(parse_dhcp(&bad_dhcp).is_none());
+    let mut bad_dhcp2 = dhcp_payload.to_vec();
+    bad_dhcp2[240] = 53;
+    bad_dhcp2[241] = 200; // option length overruns the packet
+    assert!(parse_dhcp(&bad_dhcp2).is_none());
+
+    // DNS: every truncation of a valid response is rejected (or, once
+    // the full answer is present, accepted) - never a panic, and a
+    // truncated-before-answer prefix must not yield an address.
+    let mut r = Vec::new();
+    r.extend_from_slice(&0x1234u16.to_be_bytes());
+    r.extend_from_slice(&0x8180u16.to_be_bytes());
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&[0, 0, 0, 0]);
+    r.extend_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1]);
+    let answer_start = r.len();
+    r.extend_from_slice(&[0xC0, 0x0C]);
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&1u16.to_be_bytes());
+    r.extend_from_slice(&60u32.to_be_bytes());
+    r.extend_from_slice(&4u16.to_be_bytes());
+    r.extend_from_slice(&[93, 184, 216, 34]);
+    for cut in 0..answer_start {
+        assert_eq!(parse_dns_a(&r[..cut], 0x1234), None, "cut {cut} must not yield an address");
+    }
+    for cut in answer_start..r.len() {
+        let _ = parse_dns_a(&r[..cut], 0x1234); // must not panic
+    }
+    assert_eq!(parse_dns_a(&r, 0x1234), Some([93, 184, 216, 34]));
+}

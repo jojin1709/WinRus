@@ -486,7 +486,7 @@ pub fn build_dns_query(id: u16, host: &str) -> Option<Vec<u8>> {
     q.extend_from_slice(&id.to_be_bytes());
     q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
     q.extend_from_slice(&1u16.to_be_bytes()); // qdcount
-    q.extend_from_slice(&[0, 0, 0, 0]);
+    q.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // ancount, nscount, arcount
     for label in host.split('.') {
         if label.len() > 63 || label.is_empty() {
             return None;
