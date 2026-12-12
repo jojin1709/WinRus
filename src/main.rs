@@ -2032,7 +2032,84 @@ fn main() {
         );
         send_line(&mut stdin, &format!("screendump {}", ppm_b_arg.replace("browser", "dns")), 900);
         let ppm_dns = cwd.join("proof16-dns.ppm");
-        all &= check_step("proof screendumps taken", ppm_t.exists() && ppm_b.exists() && ppm_dns.exists());
+        // Occlusion pixel test: open Clock + Minesweeper UNDER the
+        // Browser, raise the Browser, wait >2s (at least two RTC
+        // ticks), then verify no periodic redraw (caret blink,
+        // terminal prompt, clock/TM/CP tick redraws) painted over
+        // the Browser body.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 4 * 38); // Clock pinned (row 5)
+        sleep(Duration::from_millis(500));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 9 * 38); // Minesweeper pinned (row 10)
+        sleep(Duration::from_millis(500));
+        click_at(&mut stdin, &slog, 300, 95); // Browser title bar: raise Browser
+        sleep(Duration::from_millis(2600));
+        let ppm_occl = cwd.join("proof16-occl.ppm");
+        let ppm_occl_arg = ppm_occl.display().to_string().replace('\\', "/");
+        send_line(&mut stdin, &format!("screendump {ppm_occl_arg}"), 900);
+        let occl_ok = (|| -> Option<bool> {
+            let data = std::fs::read(&ppm_occl).ok()?;
+            // Parse P6 header (4 whitespace-separated tokens).
+            let mut toks: Vec<String> = Vec::new();
+            let mut i = 0usize;
+            while toks.len() < 4 {
+                while i < data.len() && (data[i] as char).is_whitespace() {
+                    i += 1;
+                }
+                if i < data.len() && data[i] == b'#' {
+                    while i < data.len() && data[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                let start = i;
+                while i < data.len() && !(data[i] as char).is_whitespace() {
+                    i += 1;
+                }
+                toks.push(String::from_utf8_lossy(&data[start..i]).into_owned());
+            }
+            if toks[0] != "P6" {
+                return Some(false);
+            }
+            let w: usize = toks[1].parse().ok()?;
+            let h: usize = toks[2].parse().ok()?;
+            i += 1; // single whitespace after maxval
+            let px = |x: usize, y: usize| -> (u8, u8, u8) {
+                let o = i + (y * w + x) * 3;
+                (data[o], data[o + 1], data[o + 2])
+            };
+            // Browser body background must be intact at an empty spot.
+            if px(400, 500) != (242, 245, 250) {
+                return Some(false);
+            }
+            // No long near-black run anywhere in the body region
+            // (a stray Terminal prompt bar / clock redraw would be
+            // hundreds of pixels wide; text glyphs are not).
+            let mut y = 170usize;
+            while y < 560 {
+                let mut run = 0usize;
+                let mut x = 160usize;
+                while x < 880 {
+                    let (r, gch, b) = px(x, y);
+                    if r < 40 && gch < 40 && b < 40 {
+                        run += 1;
+                        if run >= 40 {
+                            return Some(false);
+                        }
+                    } else {
+                        run = 0;
+                    }
+                    x += 1;
+                }
+                y += 8;
+            }
+            let _ = h;
+            Some(true)
+        })()
+        .unwrap_or(false);
+        all &= check_step("no periodic redraw paints over Browser (pixel test)", occl_ok);
+        all &= check_step("proof screendumps taken", ppm_t.exists() && ppm_b.exists() && ppm_dns.exists() && ppm_occl.exists());
         send_line(&mut stdin, "quit", 100);
         drop(stdin);
         let status = child.wait().expect("failed to wait on qemu");

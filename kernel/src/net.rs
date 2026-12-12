@@ -182,6 +182,9 @@ fn same_subnet(a: [u8; 4], b: [u8; 4], mask: [u8; 4]) -> bool {
 fn pump<F: FnMut(&Iface) -> bool>(nominal_secs: u64, mut cond: F) -> bool {
     let deadline = tsc().wrapping_add(nominal_secs * TSC_PER_SEC);
     loop {
+        // Keep the UI/clock/user processes serviced during waits
+        // (and advance the watchdog progress counter).
+        crate::service_main_duties();
         poll();
         let done = with_iface(|s| cond(s)).unwrap_or(false);
         if done {

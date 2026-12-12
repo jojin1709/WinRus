@@ -341,6 +341,7 @@ timer_stub:
     push r13
     push r14
     push r15
+    mov rdi, rsp
     call pit_kernel_tick
     pop r15
     pop r14
@@ -522,11 +523,58 @@ pub fn init_pit() {
     serial_println!("PIT0 init: 100 Hz scheduler tick (IRQ0)");
 }
 
+/// Incremented by the kernel main loop (and by network waits while
+/// they service events). The timer IRQ compares it against its last
+/// seen value: if it stops changing for 5 s of ticks, the main loop
+/// is stalled even though the guest is still taking interrupts.
+static mut MAIN_PROGRESS: u64 = 0;
+static mut HB_LAST_PROGRESS: u64 = 0;
+static mut HB_LAST_TICK: u64 = 0;
+static mut HB_WARNED: bool = false;
+
+pub fn main_progress_inc() {
+    unsafe {
+        *addr_of_mut!(MAIN_PROGRESS) = MAIN_PROGRESS.wrapping_add(1);
+    }
+}
+
+/// Called on every PIT tick (100 Hz) from both timer paths.
+/// Prints "HB n" once per second, independent of the main loop, and
+/// reports a main-loop stall once per episode with the interrupted
+/// code's RIP/RSP. This distinguishes "guest stalled" (HB keeps
+/// coming, WATCHDOG fires) from "guest slow/dead" (no HB at all).
+fn heartbeat_tick(rip_rsp: Option<(u64, u64)>) {
+    let now = unsafe { *addr_of_mut!(PIT_TICKS) };
+    if now % 100 == 0 {
+        crate::serial_println!("HB {}", now / 100);
+    }
+    let prog = unsafe { *addr_of_mut!(MAIN_PROGRESS) };
+    unsafe {
+        if prog != *addr_of_mut!(HB_LAST_PROGRESS) {
+            *addr_of_mut!(HB_LAST_PROGRESS) = prog;
+            *addr_of_mut!(HB_LAST_TICK) = now;
+            *addr_of_mut!(HB_WARNED) = false;
+        } else if !*addr_of_mut!(HB_WARNED) && now.wrapping_sub(*addr_of_mut!(HB_LAST_TICK)) >= 500 {
+            *addr_of_mut!(HB_WARNED) = true;
+            let (rip, rsp) = rip_rsp.unwrap_or((0, 0));
+            crate::serial_println!(
+                "WATCHDOG: main loop stalled RIP=0x{rip:x} RSP=0x{rsp:x} (no progress for {} ticks)",
+                now.wrapping_sub(*addr_of_mut!(HB_LAST_TICK))
+            );
+        }
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn pit_kernel_tick() {
+pub extern "C" fn pit_kernel_tick(frame: *const u64) {
     crate::interrupts::pic::end_of_interrupt(0);
     unsafe {
         *addr_of_mut!(PIT_TICKS) = PIT_TICKS.wrapping_add(1);
+        // frame points at the saved r15 slot (pre-call rsp): qwords
+        // 15 = interrupted RIP, 18 = interrupted RSP (see timer_stub).
+        let rip = if frame.is_null() { 0 } else { *frame.add(15) };
+        let rsp = if frame.is_null() { 0 } else { *frame.add(18) };
+        heartbeat_tick(Some((rip, rsp)));
     }
 }
 
@@ -535,6 +583,8 @@ pub extern "C" fn scheduler_on_timer(cur: *mut UserContext) -> *mut UserContext 
     crate::interrupts::pic::end_of_interrupt(0);
     unsafe {
         *addr_of_mut!(PIT_TICKS) = PIT_TICKS.wrapping_add(1);
+        let (rip, rsp) = if cur.is_null() { (0, 0) } else { ((*cur).rip, (*cur).rsp) };
+        heartbeat_tick(Some((rip, rsp)));
     }
     let idx = current_idx();
     if idx < 0 {

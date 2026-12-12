@@ -466,6 +466,12 @@ pub struct WindowManager {
     browser_status: String,
     browser_addr_focus: bool,
     browser_addr_sel: bool,
+    // Deferred work for the main loop (never block in IRQ context):
+    // terminal commands queued on Enter, browser loads queued on
+    // Go/link click. Drained by service_pending().
+    term_pending: Vec<String>,
+    browser_pending: Option<String>,
+    in_service_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -596,6 +602,9 @@ impl WindowManager {
             browser_status: String::from("Ready (plain HTTP only, no HTTPS yet)"),
             browser_addr_focus: true,
             browser_addr_sel: false,
+            term_pending: Vec::new(),
+            browser_pending: None,
+            in_service_pending: false,
         };
         // Load the persisted wallpaper theme (Stage 11): written by
         // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
@@ -2751,6 +2760,12 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// Queue a browser load for the main loop (never block in IRQ).
+fn queue_browser_load(wm: &mut WindowManager, url: String) {
+    wm.browser_status = alloc::format!("Loading {url} ...");
+    wm.browser_pending = Some(url);
+}
+
 fn browser_load(wm: &mut WindowManager, raw: &str) {
     let mut url = raw.trim().to_string();
     if url.is_empty() {
@@ -2864,7 +2879,7 @@ fn browser_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32)
     let go_x = cx + cw - 88;
     if x >= go_x && x < go_x + 80 && y >= cy + 8 && y < cy + 36 {
         let url = wm.browser_url.clone();
-        browser_load(wm, &url);
+        queue_browser_load(wm, url);
         compose(d, wm);
         return;
     }
@@ -2883,7 +2898,8 @@ fn browser_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32)
             let li = row - wm.browser_lines.len() - 1;
             if li < wm.browser_links.len() {
                 let url = wm.browser_links[li].1.clone();
-                browser_load(wm, &url);
+                wm.browser_url = url.clone();
+                queue_browser_load(wm, url);
             }
         }
     }
@@ -4463,7 +4479,7 @@ pub fn on_key_enter() {
         }
         if focused_kind(wm) == Some(WinKind::Browser) && wm.browser_addr_focus {
             let url = wm.browser_url.clone();
-            browser_load(wm, &url);
+            queue_browser_load(wm, url);
             compose(d, wm);
             return;
         }
@@ -5756,6 +5772,10 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
     }
 }
 
+/// Enter pressed in the Terminal (IRQ context): echo handling and
+/// instant commands (clear/reboot/shutdown) run now; everything else
+/// is queued for the main loop (service_pending), so network/file
+/// waits never block inside the keyboard IRQ.
 fn term_execute_enter(d: &mut Display, wm: &mut WindowManager) {
     let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
     let was = d.hide_cursor();
@@ -5783,17 +5803,51 @@ fn term_execute_enter(d: &mut Display, wm: &mut WindowManager) {
         d.show_cursor(was);
         d.present();
         do_shutdown();
-    } else {
-        let outs = exec_command(wm, &trimmed);
-        for line in &outs {
-            serial_println!("TERM-OUT {}", line);
-            term_print_line(wm, line);
-        }
+    } else if !trimmed.is_empty() {
+        wm.term_pending.push(trimmed);
     }
     term_prompt(wm);
     draw_term_grid(d, wm, &win);
     d.show_cursor(was);
     d.present();
+}
+
+/// Run one queued terminal command (main-loop context).
+fn term_exec_queued(d: &mut Display, wm: &mut WindowManager, trimmed: &str) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
+    let was = d.hide_cursor();
+    let outs = exec_command(wm, trimmed);
+    for line in &outs {
+        serial_println!("TERM-OUT {}", line);
+        term_print_line(wm, line);
+    }
+    term_prompt(wm);
+    draw_term_grid(d, wm, &win);
+    d.show_cursor(was);
+    d.present();
+}
+
+/// Drain deferred terminal commands and browser loads. Called from
+/// the main loop (directly and via network waits); the reentrancy
+/// guard keeps nested calls (from a pump inside an exec) from
+/// draining recursively - the outer drain picks the work up.
+pub fn service_pending() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        if wm.in_service_pending {
+            return;
+        }
+        wm.in_service_pending = true;
+        while !wm.term_pending.is_empty() {
+            let cmd = wm.term_pending.remove(0);
+            term_exec_queued(d, wm, &cmd);
+        }
+        if let Some(url) = wm.browser_pending.take() {
+            browser_load(wm, &url);
+            compose(d, wm);
+        }
+        wm.in_service_pending = false;
+    });
 }
 
 // ------------------------------------------------------------ explorer logic
@@ -6189,22 +6243,31 @@ pub fn tick_second() {
             }
         }
         draw_taskbar_clock(d, wm);
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {
-            let (cx, cy, cw, ch) = win.client_rect();
-            d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
-            draw_clock_content(d, &win);
-        }
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel && !w.minimized).cloned() {
-            if wm.cp_section == 0 {
+        // Periodic full-window redraws obey the same occlusion rule:
+        // only the topmost window redraws itself on the tick; buried
+        // windows repaint on focus via compose().
+        if topmost_kind == Some(WinKind::Clock) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {
                 let (cx, cy, cw, ch) = win.client_rect();
                 d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
-                draw_control_panel(d, wm, &win);
+                draw_clock_content(d, &win);
             }
         }
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::TaskManager && !w.minimized).cloned() {
-            let (cx, cy, cw, ch) = win.client_rect();
-            d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
-            draw_task_manager(d, wm, &win);
+        if topmost_kind == Some(WinKind::ControlPanel) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel && !w.minimized).cloned() {
+                if wm.cp_section == 0 {
+                    let (cx, cy, cw, ch) = win.client_rect();
+                    d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+                    draw_control_panel(d, wm, &win);
+                }
+            }
+        }
+        if topmost_kind == Some(WinKind::TaskManager) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::TaskManager && !w.minimized).cloned() {
+                let (cx, cy, cw, ch) = win.client_rect();
+                d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+                draw_task_manager(d, wm, &win);
+            }
         }
         d.present();
         d.show_cursor(was);

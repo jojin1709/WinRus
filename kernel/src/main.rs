@@ -141,18 +141,38 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     );
     serial_println!("READY: interrupts on (IRQ1 keyboard, IRQ12 mouse, RTC clock). Type / move mouse / click!");
 
-    let mut last_minute = rtc::read().min;
+    unsafe {
+        *core::ptr::addr_of_mut!(LAST_MINUTE) = rtc::read().min;
+    }
     loop {
-        process::maybe_run_user();
+        service_main_duties();
         net::poll();
         x86_64::instructions::hlt();
-        if interrupts::take_rtc_tick() {
-            let now = rtc::read();
-            wm::tick_second();
-            if now.min != last_minute {
-                last_minute = now.min;
-                serial_println!("RTC {:02}:{:02}:{:02}", now.hour, now.min, now.sec);
+    }
+}
+
+static mut LAST_MINUTE: u8 = 0;
+
+/// Everything the main loop must keep doing while any long-running
+/// work (network waits) is in progress: advance the watchdog
+/// progress counter, run user processes, drain deferred terminal/
+/// browser work, and service the 1-second RTC tick (clock/carets).
+/// Called by the main loop and by every network pump iteration, so
+/// the UI and clock keep running during DHCP/TCP/HTTP waits (which
+/// now execute here in main-loop context, never inside an IRQ).
+pub fn service_main_duties() {
+    process::main_progress_inc();
+    process::maybe_run_user();
+    wm::service_pending();
+    if interrupts::take_rtc_tick() {
+        let now = rtc::read();
+        wm::tick_second();
+        let lm = unsafe { *core::ptr::addr_of!(LAST_MINUTE) };
+        if now.min != lm {
+            unsafe {
+                *core::ptr::addr_of_mut!(LAST_MINUTE) = now.min;
             }
+            serial_println!("RTC {:02}:{:02}:{:02}", now.hour, now.min, now.sec);
         }
     }
 }
