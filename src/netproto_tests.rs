@@ -207,31 +207,20 @@ fn http_get_and_response() {
 
 #[test]
 fn dns_query_and_response() {
-    let q = build_dns_query(0x1234, "example.com").expect("query builds");
-    // id, flags RD, qdcount=1, labels example/com, qtype A, qclass IN.
-    let expected: &[u8] = &[
-        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
-        0x00, 0x01, 0x00, 0x01,
-    ];
-    assert_eq!(q.as_slice(), expected);
+    // Golden query/response captured from slirp's DNS proxy.
+    let qu = udp_of(g::DNS_QUERY);
+    assert_eq!((qu.sport, qu.dport), (5353, 53));
+    let id = u16::from_be_bytes([qu.payload[0], qu.payload[1]]);
+    assert_eq!(u16::from_be_bytes([qu.payload[2], qu.payload[3]]), 0x0100, "RD flag");
+    assert_eq!(u16::from_be_bytes([qu.payload[4], qu.payload[5]]), 1, "qdcount");
+    let built = build_dns_query(id, "example.com").expect("query builds");
+    assert_eq!(built.as_slice(), qu.payload);
 
-    // Hand-built response: same question, one A answer via pointer.
-    let mut r = Vec::new();
-    r.extend_from_slice(&0x1234u16.to_be_bytes());
-    r.extend_from_slice(&0x8180u16.to_be_bytes());
-    r.extend_from_slice(&1u16.to_be_bytes());
-    r.extend_from_slice(&1u16.to_be_bytes());
-    r.extend_from_slice(&[0, 0, 0, 0]);
-    r.extend_from_slice(&expected[12..]);
-    r.extend_from_slice(&[0xC0, 0x0C]); // name pointer to offset 12
-    r.extend_from_slice(&1u16.to_be_bytes()); // A
-    r.extend_from_slice(&1u16.to_be_bytes()); // IN
-    r.extend_from_slice(&60u32.to_be_bytes()); // TTL
-    r.extend_from_slice(&4u16.to_be_bytes()); // rdlen
-    r.extend_from_slice(&[93, 184, 216, 34]);
-    assert_eq!(parse_dns_a(&r, 0x1234), Some([93, 184, 216, 34]));
-    assert_eq!(parse_dns_a(&r, 0x9999), None, "wrong id rejected");
+    let ru = udp_of(g::DNS_RESP);
+    assert_eq!((ru.sport, ru.dport), (53, 5353));
+    let ip = parse_dns_a(ru.payload, id).expect("response yields an A record");
+    assert_ne!(ip, [0, 0, 0, 0]);
+    assert_eq!(parse_dns_a(ru.payload, id ^ 1), None, "wrong id rejected");
 
     assert!(build_dns_query(1, "").is_none());
     assert!(build_dns_query(1, "a..b").is_none());
@@ -245,6 +234,7 @@ fn malformed_and_truncated_rejected_without_panic() {
         g::DISCOVER, g::OFFER, g::REQUEST, g::ACK,
         g::ICMP_ECHO_REQ, g::ICMP_ECHO_REP,
         g::TCP_SYN, g::TCP_SYNACK, g::HTTP_GET, g::HTTP_RESP,
+        g::DNS_QUERY, g::DNS_RESP,
     ];
     // Every prefix of every golden packet must parse without panicking.
     for gframe in goldens {
