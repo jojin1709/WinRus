@@ -5155,7 +5155,57 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
     let arg = parts.next().unwrap_or("").trim();
     match name {
         "" => Vec::new(),
-        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk echo clear reboot shutdown".into()],
+        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk ip ping get fill echo clear reboot shutdown".into()],
+        "ip" => {
+            if !crate::net::present() {
+                alloc::vec!["ip: no network interface".into()]
+            } else if crate::net::ensure_ip() {
+                let mac = crate::e1000::mac();
+                let (ip, mask, gw, dns) = crate::net::addrs();
+                let (rx, tx) = crate::net::counters();
+                alloc::vec![
+                    alloc::format!("ip {} mask {}", crate::net::fmt_ip(ip), crate::net::fmt_ip(mask)),
+                    alloc::format!("gateway {} dns {}", crate::net::fmt_ip(gw), crate::net::fmt_ip(dns)),
+                    alloc::format!("mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]),
+                    alloc::format!("frames: rx {rx}, tx {tx}"),
+                ]
+            } else {
+                let (rx, tx) = crate::net::counters();
+                serial_println!("NET: ip has no lease (rx={rx} tx={tx} RDH={})", crate::e1000::rx_rdh());
+                alloc::vec![alloc::format!("ip: DHCP failed (rx {rx}, tx {tx})")]
+            }
+        }
+        "ping" => {
+            if arg.is_empty() {
+                alloc::vec!["usage: ping <ip-or-hostname>".into()]
+            } else if !crate::net::present() {
+                alloc::vec!["ping: no network interface".into()]
+            } else {
+                match crate::net::ping(arg) {
+                    Some(ms) => alloc::vec![alloc::format!("Reply from {arg}: time={ms}ms")],
+                    None => alloc::vec![alloc::format!("ping: no reply from {arg}")],
+                }
+            }
+        }
+        "get" => {
+            if arg.is_empty() {
+                alloc::vec!["usage: get http://host/path".into()]
+            } else if !crate::net::present() {
+                alloc::vec!["get: no network interface".into()]
+            } else {
+                match crate::net::http_get(arg) {
+                    Ok(resp) => {
+                        let text = String::from_utf8_lossy(&resp.body).into_owned();
+                        let mut lines: Vec<String> = alloc::vec![alloc::format!("HTTP {}", resp.status)];
+                        for l in text.lines().take(40) {
+                            lines.push(l.to_string());
+                        }
+                        lines
+                    }
+                    Err(e) => alloc::vec![alloc::format!("get: {e}")],
+                }
+            }
+        }
         "fsck" => {
             let (p, f, e) = crate::fs::run_fsck();
             if p == u32::MAX {

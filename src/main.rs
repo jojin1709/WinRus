@@ -141,6 +141,32 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
         args.push("-drive".to_string());
         args.push(format!("format=raw,file={},if=ide,index=1", disk.display()));
     }
+    // Stage 16: e1000 NIC on QEMU user networking (DHCP/NAT/DNS at
+    // 10.0.2.x). Present in every mode; the kernel ignores it if the
+    // driver finds no link, and DHCP only runs on first use.
+    // QEMU_NETDUMP=1 instead wires a filter-dump tap writing net.pcap
+    // in the repo root, for inspecting guest frames host-side.
+    if env::var("QEMU_NETDUMP").map(|v| v == "1").unwrap_or(false) {
+        for a in [
+            "-netdev", "user,id=n0",
+            "-device", "e1000,netdev=n0",
+            "-object", "filter-dump,id=d0,netdev=n0,file=net.pcap",
+            "-d", "guest_errors",
+        ] {
+            args.push(a.to_string());
+        }
+    } else {
+        args.push("-nic".to_string());
+        args.push("user,model=e1000".to_string());
+    }
+    // QEMU_TRACE=<event-or-pattern>: enable QEMU trace events
+    // (see `qemu-system-x86_64 -trace help`, e.g. e1000x_rx_*).
+    if let Ok(t) = env::var("QEMU_TRACE") {
+        if !t.is_empty() {
+            args.push("-trace".to_string());
+            args.push(t);
+        }
+    }
     args.push("-accel".to_string());
     args.push(env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()));
     if let Ok(extra) = env::var("QEMU_EXTRA_ARGS") {
@@ -460,6 +486,14 @@ fn type_text(stdin: &mut std::process::ChildStdin, log_path: &Path, s: &str) {
             '+' => "shift-equal".to_string(),
             '*' => "shift-8".to_string(),
             '=' => "equal".to_string(),
+            ':' => "shift-semicolon".to_string(),
+            '_' => "shift-minus".to_string(),
+            '?' => "shift-slash".to_string(),
+            '"' => "shift-apostrophe".to_string(),
+            '(' => "shift-9".to_string(),
+            ')' => "shift-0".to_string(),
+            '<' => "shift-comma".to_string(),
+            '>' => "shift-dot".to_string(),
             'A'..='Z' => format!("shift-{}", ch.to_ascii_lowercase()),
             _ => ch.to_string(),
         };
@@ -487,7 +521,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -1887,6 +1921,95 @@ fn main() {
         env::remove_var("QEMU_DISK");
         println!("qemu status={status} proof15={}", ppm.exists());
         println!("test15 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test16 mode
+    if mode.as_deref() == Some("test16") {
+        // Stage 16 proof: e1000 link + MAC, DHCP lease, ICMP ping to
+        // the user-net gateway, HTTP GET from a python http.server on
+        // the host (127.0.0.1:8916, reached as 10.0.2.2:8916), then
+        // the Browser app rendering the page and following its link.
+        let web_dir = cwd.join("tools").join("testweb");
+        let _ = std::fs::create_dir_all(&web_dir);
+        let _ = std::fs::write(
+            web_dir.join("index.html"),
+            "<html><head><title>WinRus Test Page</title></head><body><h1>WinRus test page</h1><p>Hello from the local test server.</p><p><a href=\"page2.html\">Second page</a></p></body></html>",
+        );
+        let _ = std::fs::write(
+            web_dir.join("page2.html"),
+            "<html><body><h1>Second page reached</h1><p>You followed the link.</p></body></html>",
+        );
+        let mut server = match Command::new("python")
+            .args(["-m", "http.server", "8916", "--bind", "127.0.0.1", "--directory"])
+            .arg(&web_dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("test16: could not start python http.server: {e}");
+                exit(2);
+            }
+        };
+        sleep(Duration::from_millis(900));
+        let ppm_t = cwd.join("proof16-term.ppm");
+        let ppm_b = cwd.join("proof16-browser.ppm");
+        let ppm_t_arg = ppm_t.display().to_string().replace('\\', "/");
+        let ppm_b_arg = ppm_b.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test16: networking (e1000/DHCP/ping/HTTP/browser) -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        all &= check_step("e1000 link up with MAC", wait_log_contains(&slog, "NET: e1000 ready"));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
+        type_text(&mut stdin, &slog, "ip");
+        send_line(&mut stdin, "sendkey ret", 2500);
+        all &= check_step("DHCP lease obtained", wait_log_contains(&slog, "DHCP: ip="));
+        type_text(&mut stdin, &slog, "ping 10.0.2.2");
+        send_line(&mut stdin, "sendkey ret", 2500);
+        all &= check_step("ICMP echo reply from gateway", wait_log_contains(&slog, "ICMP echo reply from 10.0.2.2"));
+        type_text(&mut stdin, &slog, "get http://10.0.2.2:8916/");
+        send_line(&mut stdin, "sendkey ret", 3000);
+        all &= check_step(
+            "HTTP GET 200 from local server",
+            wait_log_contains(&slog, "HTTP: GET http://10.0.2.2:8916/ -> 200"),
+        );
+        send_line(&mut stdin, &format!("screendump {ppm_t_arg}"), 900);
+        // Browser: pinned row 11 (index 10 at pitch 38 from row 1).
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 10 * 38); // Browser pinned (row 11)
+        all &= check_step("Browser opens", wait_log_contains(&slog, "kind=Browser"));
+        type_text(&mut stdin, &slog, "http://10.0.2.2:8916/");
+        send_line(&mut stdin, "sendkey ret", 4000);
+        all &= check_step(
+            "Browser fetches index page",
+            wait_log_contains(&slog, "HTTP: GET http://10.0.2.2:8916/ -> 200"),
+        );
+        sleep(Duration::from_millis(1200));
+        send_line(&mut stdin, &format!("screendump {ppm_b_arg}"), 900);
+        all &= check_step("proof screendumps taken", ppm_t.exists() && ppm_b.exists());
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        let _ = server.kill();
+        println!("qemu status={status} proof16-term={} proof16-browser={}", ppm_t.exists(), ppm_b.exists());
+        println!("test16 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

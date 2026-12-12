@@ -19,12 +19,15 @@ extern crate alloc;
 mod ahci;
 mod ata;
 mod display;
+mod e1000;
 mod fs;
 mod gdt;
 mod interrupts;
 mod keyboard;
 mod memory;
 mod mouse;
+mod net;
+mod netproto;
 mod pci;
 mod process;
 mod ps2;
@@ -106,6 +109,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     fs::init();
+    net::init(); // e1000 if present; DHCP is lazy (first ping/browser use)
 
     // Display (Milestone 4): the back buffer is heap-allocated, so this
     // comes after heap init. Wallpaper + welcome text draw into the back
@@ -140,6 +144,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     let mut last_minute = rtc::read().min;
     loop {
         process::maybe_run_user();
+        net::poll();
         x86_64::instructions::hlt();
         if interrupts::take_rtc_tick() {
             let now = rtc::read();
