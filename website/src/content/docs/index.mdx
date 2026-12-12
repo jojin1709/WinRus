@@ -1,0 +1,124 @@
+---
+title: WinRus
+description: A hobby x86_64 operating system written from scratch in Rust — window manager, persistent filesystem, Ring-3 user programs and a preemptive scheduler, tested in QEMU.
+template: splash
+hero:
+  title: "An operating system built from scratch in Rust"
+  tagline: "WinRus is an independent hobby OS: its own kernel, drivers, window manager, filesystem and apps, written in pure Rust and tested live in QEMU. You type `run hello` in its Terminal and a real Ring-3 program answers."
+  actions:
+    - text: Get started
+      link: getting-started/
+      icon: right-arrow
+    - text: See the roadmap
+      link: roadmap/
+      icon: open-book
+      variant: minimal
+  image:
+    html: |
+      <img class="winrus-hero-img" src="/WinRus/screenshots/desktop.png" alt="The WinRus desktop: night-lake wallpaper, glass taskbar with a live clock, desktop icons and a Text window" style="width:100%;max-width:560px;height:auto;display:block" />
+---
+
+import data from '../../data/generated.json';
+
+<section class="winrus-section">
+
+## Built, stage by stage, in the open
+
+WinRus started as "print hello into the framebuffer". Today it boots
+into a glass desktop with movable windows, a persistent filesystem,
+and real user-mode programs scheduled preemptively — every stage
+built on its own branch, proven in QEMU, then merged to master.
+
+<div class="winrus-stats">
+  <div class="winrus-stat">
+    <span class="num">{data.completedStages}/{data.numberedStages}</span>
+    <span class="lbl">roadmap stages complete</span>
+  </div>
+  <div class="winrus-stat">
+    <span class="num">{data.bootSeconds}s</span>
+    <span class="lbl">cold boot to desktop (measured in QEMU)</span>
+  </div>
+  <div class="winrus-stat">
+    <span class="num">{data.testsPass}/{data.testsTotal}</span>
+    <span class="lbl">automated test modes passing</span>
+  </div>
+  <div class="winrus-stat">
+    <span class="num">100% Rust</span>
+    <span class="lbl">kernel, drivers, window manager and apps</span>
+  </div>
+</div>
+
+</section>
+
+<section class="winrus-section">
+
+## What's inside
+
+- **Window manager** — drag, resize, minimize, snap to edges, Alt+Tab
+  switching, a glass taskbar with tray and calendar, and a
+  two-column Start menu with live search.
+- **Persistent files** — WinRusFS on its own virtual disk: Explorer
+  with sidebar and icon/list views, copy/cut/paste, multi-select,
+  and a Recycle Bin that really restores after a reboot.
+- **User mode** — Ring-3 ELF programs with private page tables,
+  `int 0x80` syscalls, a 100 Hz preemptive scheduler, and a window
+  per program. A crashing program is terminated; the OS continues.
+- **Apps** — Text editor, Terminal, Files, Calculator, Paint (saves
+  real files), Image Viewer, Minesweeper, Clock, Control Panel and
+  Task Manager — every button works.
+- **Smooth text** — TrueType UI and mono fonts rasterized once and
+  cached, at native QEMU resolution with no upscaling blur.
+
+<div class="winrus-shots">
+
+<figure>
+  <img src="/WinRus/screenshots/start-menu.png" alt="Start menu with search box filtering pinned apps, Terminal as the only match" />
+  <figcaption>Start menu: pinned apps on the left (filtered live by search), places and system actions on the right.</figcaption>
+</figure>
+
+<figure>
+  <img src="/WinRus/screenshots/files.png" alt="Files window showing the sidebar with Home and Recycle Bin, two-row toolbar, and a details list with a folder and a text file" />
+  <figcaption>Files: sidebar navigation, disk-usage summary, and list view.</figcaption>
+</figure>
+
+<figure>
+  <img src="/WinRus/screenshots/control-panel.png" alt="Control Panel Display section showing logical and real resolution and the wallpaper theme list" />
+  <figcaption>Control Panel: date/time from the hardware clock, display info, wallpaper themes that persist, and system stats.</figcaption>
+</figure>
+
+<figure>
+  <img src="/WinRus/screenshots/task-manager.png" alt="Task Manager listing two windows with Focus, Minimize and Close buttons per row" />
+  <figcaption>Task Manager: live window list with per-row actions and memory footer.</figcaption>
+</figure>
+
+<figure>
+  <img src="/WinRus/screenshots/paint.png" alt="Paint window with colour palette and a white canvas" />
+  <figcaption>Paint: freehand canvas with palette — Save writes a real file the Image Viewer can open.</figcaption>
+</figure>
+
+<figure>
+  <img src="/WinRus/screenshots/terminal-ring3.png" alt="Terminal window showing started user programs while a crashed user app window sits in front, titled echo (user) [crashed], listing its E1 E2 E3 output" />
+  <figcaption>Ring-3 in action: two user programs interleaved, one crashed and isolated, kernel unharmed.</figcaption>
+</figure>
+
+</div>
+
+</section>
+
+<section class="winrus-section">
+
+## Run it
+
+You need Rust (nightly) and QEMU. One command builds the boot
+images and opens the desktop:
+
+```sh
+git clone https://github.com/jojin1709/WinRus.git
+cd WinRus
+cargo run
+```
+
+Head to [Getting started](getting-started/) for the full Windows
+setup, test modes and troubleshooting.
+
+</section>

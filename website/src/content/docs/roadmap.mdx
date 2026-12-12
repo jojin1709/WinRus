@@ -1,0 +1,60 @@
+---
+title: Roadmap
+description: Stage-by-stage progress generated from ROADMAP.md at build time, plus the changelog.
+---
+
+import data from '../../data/generated.json';
+
+## Progress
+
+**{data.completedStages} of {data.numberedStages} numbered stages complete.**
+This list is generated from `ROADMAP.md` on every build, so it
+cannot drift from the source of truth.
+
+<div>
+  {data.stages.map((s) => (
+    <div class="winrus-stage-row">
+      <span>{s.title}</span>
+      <span class={s.complete ? 'state-done' : 'state-next'}>
+        {s.complete ? `done ${s.done}/${s.total}` : `${s.done}/${s.total}`}
+      </span>
+    </div>
+  ))}
+</div>
+
+## Changelog
+
+- **Stage 13** — Ring-3 user mode: ELF loader, per-process page
+  tables, `int 0x80` syscalls, PIT preemptive scheduler, UserApp
+  windows, crash isolation.
+- **Quality pass** — DPI-sharp native window (PerMonitorV2
+  manifest, measured 1296×759 physical for 1280×720), full 24-bit
+  wallpaper (fixed a channel-shift bug that crushed green/red),
+  edge-to-edge framebuffer fill, contrast pass, 15px small text.
+  Resolution trials measured: UEFI 1600×900 rejected as default
+  (WHPX warm-reset hang; TCG too slow), BIOS 1280×720 chosen.
+- **Step 0 fixes** — About window fits its client with real
+  values (no stale labels), true monospace advance (10px pitch),
+  centered native-size QEMU window.
+- **Stage 12** — Calculator, Paint + Image Viewer, Minesweeper,
+  optional login accounts (salted SHA-256, in-kernel).
+- **Stage 11** — Control Panel, persisted wallpaper themes,
+  Task Manager.
+- **Stage 10** — Explorer sidebar/views, copy/paste, multi-select,
+  Recycle Bin. **10.1** UI polish pass.
+- **Stage 9** — right-click menu, icon interactions, snapping,
+  Alt+Tab (and a mouse-release edge bugfix).
+- **Stage 8** — two-column Start menu with search, tray +
+  calendar, Show desktop.
+- **Stage 7** — smooth TrueType fonts, higher resolution, glass
+  blur, rounded windows, hover effects; 7.1 fit-to-monitor fix.
+- **Stages 1–6** — boot, interrupts, memory, graphics, window
+  manager, persistent filesystem with Explorer/Text/Terminal.
+
+## Coming next
+
+In order: apps stored as files on disk (SDK + launcher), better
+filesystem + SATA/AHCI, networking + text browser, sound, USB +
+UEFI fixes + installer, and finally a word processor and
+spreadsheet. Each lands on its own branch, passes the full suite,
+then merges to master — no pull requests.

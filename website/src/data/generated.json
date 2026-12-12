@@ -1,0 +1,122 @@
+{
+  "stages": [
+    {
+      "id": "completed",
+      "title": "Completed",
+      "done": 6,
+      "total": 6,
+      "complete": true
+    },
+    {
+      "id": "stage-7",
+      "title": "Stage 7 — Smooth fonts, higher resolution, glass blur, rounded windows",
+      "done": 8,
+      "total": 8,
+      "complete": true
+    },
+    {
+      "id": "stage-8",
+      "title": "Stage 8 — Two-column Start menu, search, tray, calendar, Show desktop",
+      "done": 7,
+      "total": 7,
+      "complete": true
+    },
+    {
+      "id": "stage-9",
+      "title": "Stage 9 — Desktop interactions: right-click, double-click, drag icons, snapping, Alt+Tab",
+      "done": 6,
+      "total": 6,
+      "complete": true
+    },
+    {
+      "id": "stage-10",
+      "title": "Stage 10 — Explorer upgrades and Recycle Bin",
+      "done": 6,
+      "total": 6,
+      "complete": true
+    },
+    {
+      "id": "stage-11",
+      "title": "Stage 11 — Control Panel, wallpapers/themes, Task Manager",
+      "done": 4,
+      "total": 4,
+      "complete": true
+    },
+    {
+      "id": "stage-12",
+      "title": "Stage 12 — Calculator, Paint, image viewer, Minesweeper, login screen",
+      "done": 6,
+      "total": 6,
+      "complete": true
+    },
+    {
+      "id": "stage-13",
+      "title": "Stage 13 — User mode, syscalls, separate address spaces, scheduler",
+      "done": 7,
+      "total": 7,
+      "complete": true
+    },
+    {
+      "id": "quality-pass",
+      "title": "Quality pass (after Stage 13) — sharpness, wallpaper, edges, brightness, text",
+      "done": 0,
+      "total": 0,
+      "complete": false
+    },
+    {
+      "id": "stage-14",
+      "title": "Stage 14 — Load and run own Rust apps from disk",
+      "done": 0,
+      "total": 5,
+      "complete": false
+    },
+    {
+      "id": "stage-15",
+      "title": "Stage 15 — Better filesystem and SATA",
+      "done": 0,
+      "total": 5,
+      "complete": false
+    },
+    {
+      "id": "stage-16",
+      "title": "Stage 16 — Networking and a simple text web browser",
+      "done": 0,
+      "total": 6,
+      "complete": false
+    },
+    {
+      "id": "stage-17",
+      "title": "Stage 17 — Sound",
+      "done": 0,
+      "total": 4,
+      "complete": false
+    },
+    {
+      "id": "stage-18",
+      "title": "Stage 18 — USB, UEFI, installer, real hardware",
+      "done": 0,
+      "total": 5,
+      "complete": false
+    }
+  ],
+  "numberedStages": 12,
+  "completedStages": 7,
+  "bootSeconds": 5.7,
+  "bootSource": "test7 spawn-to-READY, BIOS+WHPX (varies 5-10s with machine load)",
+  "dragTest9Seconds": 31.7,
+  "testsTotal": 11,
+  "testsPass": 11,
+  "tests": {
+    "test2": "PASS",
+    "test5": "PASS",
+    "test6": "PASS",
+    "test7": "PASS",
+    "test8": "PASS",
+    "test9": "PASS",
+    "test10": "PASS",
+    "test11": "PASS",
+    "test12": "PASS",
+    "test13": "PASS",
+    "testexc": "PASS"
+  }
+}

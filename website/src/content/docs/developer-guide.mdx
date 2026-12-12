@@ -1,0 +1,129 @@
+---
+title: Developer guide
+description: WinRus architecture, kernel modules, the Ring-3 syscall ABI, writing a user program, testing and debugging.
+---
+
+import data from '../../data/generated.json';
+
+## Architecture
+
+WinRus is a single `no_std` Rust kernel. Boot order
+(`kernel/src/main.rs`): serial → GDT/IDT (double-fault on its own
+IST stack) → frame allocator + paged heap → filesystem → display
+(double-buffered framebuffer, cached TrueType glyphs) → window
+manager → PIT/RTC/PIC interrupts on. Everything draws into a heap
+back buffer; only the dirty rectangle is copied to the real
+framebuffer per present, so redraws are cheap.
+
+```text
+QEMU (BIOS/UEFI firmware)
+└─ bootloader images (build.rs)
+   └─ kernel (no_std Rust)
+      ├─ interrupts.rs · gdt.rs · ps2/keyboard/mouse — IRQ0/1/8/12, RTC
+      ├─ memory.rs ─ frame allocator + 64 MiB kernel heap
+      ├─ ata.rs · fs.rs ─ IDE PIO driver + WinRusFS (16 MiB disk)
+      ├─ display.rs ─ primitives, wallpaper, glass blur, fontdue text
+      ├─ wm.rs ─ windows, taskbar, Start menu, apps, login screen
+      ├─ process.rs ─ Ring-3 processes, ELF loader, scheduler, syscalls
+      └─ sha256.rs ─ password hashing (login accounts)
+```
+
+| Module | Role |
+|---|---|
+| `kernel/src/main.rs` | Boot order, bootloader config, main loop |
+| `kernel/src/memory.rs` | Frame allocator from the firmware memory map; paged kernel heap |
+| `kernel/src/interrupts.rs` · `gdt.rs` | IDT (incl. IST double-fault), remapped PIC, PIT/RTC |
+| `kernel/src/ps2.rs`, `keyboard.rs`, `mouse.rs` | PS/2 set-2 keyboard, relative mouse packets |
+| `kernel/src/ata.rs`, `fs.rs` | IDE PIO driver; WinRusFS (128 entries, contiguous extents) |
+| `kernel/src/display.rs` | Double-buffered graphics, wallpaper, blurred-glass cache, cached glyphs |
+| `kernel/src/wm.rs` | Window manager, taskbar, Start menu, Explorer, apps, login |
+| `kernel/src/process.rs` | Processes, page tables, ELF loader, `int 0x80` syscalls, PIT scheduler |
+| `kernel/src/sha256.rs` | SHA-256 + iterated KDF for login passwords |
+| `src/main.rs` | Host runner: QEMU spawn, DPI manifest, harness test modes |
+
+## Syscall ABI (Ring 3)
+
+User programs run at CPL 3 in private page tables (code/data at
+`0x40000000`, stack top `0x50000000`, 256 KiB). The gate is
+`int 0x80` (DPL 3). Calling convention: number in `rax`, args in
+`rdi`, `rsi`, `rdx`; result in `rax`. Pointer arguments are
+validated against the process's mapped ranges.
+
+| # | Call | Args | Returns |
+|---|---|---|---|
+| 0 | exit | code | never returns |
+| 1 | write | fd=1, ptr, len | bytes written or −1 |
+| 2 | open | path ptr, len | fd (0–3) or −1 |
+| 3 | read | fd, buf, cap | bytes read or −1 |
+| 4 | close | fd | 0 or −1 |
+| 5 | yield | — | 0 (hands over the timeslice) |
+| 6 | getpid | — | pid |
+| 7 | spawn_count | — | processes spawned since boot |
+
+Scheduling is preemptive: a 100 Hz PIT tick round-robins runnable
+processes in 100 ms slices (asm context-save stubs in
+`process.rs`), on top of cooperative `yield`. A faulting process
+(#PF) is reported (`USER CRASH pid=… cr2=… rip=… err=…`) and
+terminated; the kernel keeps running.
+
+## Writing a user program
+
+Include the SDK (`user/sdk.rs`) and build for the bare target:
+
+```rust
+#[path = "sdk.rs"]
+mod sdk;
+
+#[no_mangle]
+pub extern "C" fn _start() -> ! {
+    sdk::write_str("Hello from user mode!\n");
+    sdk::exit(0);
+}
+```
+
+```powershell
+rustc --edition 2021 --target x86_64-unknown-none -C panic=abort `
+  -C opt-level=2 myapp.rs -o myapp.elf -C "link-arg=-Tuser/link.ld"
+```
+
+Copy the `.elf` onto the WinRusFS disk (Explorer: New File won't do
+— use a small host-side copy or the Terminal `run` flow below),
+then launch it with Terminal `run /path/to/myapp.elf` or by
+double-clicking it in Files. The two worked examples are
+`user/hello.rs` (writes, computation, yield loop, timed exit code)
+and `user/echo.rs` (interleaving, then a deliberate crash).
+
+## Testing
+
+Each stage ships a harness mode in `src/main.rs` (`cargo run --
+test<N>`): it boots QEMU headless, polls the serial log for
+`READY`, injects closed-loop keyboard/mouse input (synchronized on
+the kernel's own cursor/KEY log lines), asserts on serial proof
+lines, and writes screendumps (`proof*.ppm`).
+
+Current suite: **{data.testsPass}/{data.testsTotal} test modes
+passing** (test2 keyboard/mouse, test5 window manager, test6
+filesystem persistence, test7 boot/resolution/hover — boot
+measured **{data.bootSeconds}s** spawn→READY, test8 Start menu,
+test9 desktop interactions, test10 Explorer/Recycle Bin, test11
+Control Panel/Task Manager, test12 apps + login, test13 Ring-3
+spawn/interleave/crash, testexc fault handlers).
+
+Disk-wiping tests (6/10/11/12) need a fresh `winrus-disk.img`;
+delete it before running them. After test runs, restore the
+owner's disk backup if the repo has one in `tools\`.
+
+## Debugging
+
+- **Serial log** — `winrus-serial.log` carries boot, FS, WM and
+  `USER …` lines; most harness assertions read it.
+- **QEMU exceptions** — run with `-d int,cpu_reset -D trace.log
+  -no-reboot` (via `QEMU_EXTRA_ARGS`) to see the first faulting
+  vector/RIP/CR2 when the guest dies silently.
+- **Triple-fault protection** — the double-fault handler runs on
+  its own IST stack and prints CR2/error code before halting;
+  a silent reboot means the fault escalated further (check the
+  IDT/GDT and the stack the gate uses).
+- **Accelerator quirks** — WHPX + OVMF warm reset currently
+  hangs in firmware (see Limitations); TCG is the fallback for
+  reset testing, much slower.

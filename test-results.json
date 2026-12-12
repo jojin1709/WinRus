@@ -1,0 +1,19 @@
+{
+  "note": "Recorded from the last full-suite run on the dev PC. Update this file after each stage's suite so the website stats never go stale.",
+  "bootSeconds": 5.7,
+  "bootSource": "test7 spawn-to-READY, BIOS+WHPX (varies 5-10s with machine load)",
+  "dragTest9Seconds": 31.7,
+  "tests": {
+    "test2": "PASS",
+    "test5": "PASS",
+    "test6": "PASS",
+    "test7": "PASS",
+    "test8": "PASS",
+    "test9": "PASS",
+    "test10": "PASS",
+    "test11": "PASS",
+    "test12": "PASS",
+    "test13": "PASS",
+    "testexc": "PASS"
+  }
+}

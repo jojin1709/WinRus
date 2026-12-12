@@ -1,0 +1,197 @@
+/* WinRus site tokens — translated from DESIGN.md (kernel UI palette). */
+:root {
+  --sl-font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --sl-font-mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  --sl-color-accent-low: #0b2a44;
+  --sl-color-accent: #38bdf8;
+  --sl-color-accent-high: #bae6fd;
+  --sl-color-white: #f0f4ff;
+  --sl-color-gray-1: #dbeafe;
+  --sl-color-gray-2: #c3d4ee;
+  --sl-color-gray-3: #aab6cd;
+  --sl-color-gray-4: #8296b5;
+  --sl-color-gray-5: #44597c;
+  --sl-color-gray-6: #22335494;
+  --sl-color-black: #070d1a;
+  --sl-color-bg: #070d1a;
+  --sl-color-bg-nav: #0b1424;
+  --sl-color-bg-inline-code: #12233f;
+  --sl-color-hairline: #1d3355;
+  --sl-color-hairline-light: #2a4470;
+  --sl-color-text-accent: #38bdf8;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #e0f2fe;
+  --sl-color-accent: #0369a1;
+  --sl-color-accent-high: #075985;
+  --sl-color-white: #0b1424;
+  --sl-color-gray-1: #1e293b;
+  --sl-color-gray-2: #334155;
+  --sl-color-gray-3: #475569;
+  --sl-color-gray-4: #64748b;
+  --sl-color-gray-5: #cbd5e1;
+  --sl-color-gray-6: #e2e8f0;
+  --sl-color-black: #ffffff;
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #f8fafc;
+  --sl-color-bg-inline-code: #f1f5f9;
+  --sl-color-hairline: #e2e8f0;
+  --sl-color-hairline-light: #cbd5e1;
+  --sl-color-text-accent: #0369a1;
+}
+
+/* Wide content (tables, code) must never stretch the page. */
+body {
+  overflow-x: clip;
+}
+.page,
+.main-frame,
+.main-pane,
+.content-panel,
+.sl-container,
+.sl-markdown-content {
+  min-width: 0 !important;
+  max-width: 100%;
+}
+.page > * {
+  min-width: 0 !important;
+}
+.sl-markdown-content img,
+.sl-markdown-content table,
+.sl-markdown-content pre {
+  max-width: 100%;
+}
+.sl-markdown-content table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Visible keyboard focus everywhere (ui-ux-pro-max priority 1). */
+:focus-visible {
+  outline: 2px solid #ffb042;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+:root[data-theme="light"] :focus-visible {
+  outline-color: #b45309;
+}
+
+/* Splash sections breathe: 96px between them (64px on small screens). */
+.winrus-section {
+  padding-block: 96px;
+}
+@media (max-width: 720px) {
+  .winrus-section {
+    padding-block: 64px;
+  }
+}
+
+.winrus-hero-img {
+  border-radius: 14px;
+  border: 1px solid var(--sl-color-hairline);
+  box-shadow: 0 24px 70px rgba(2, 8, 23, 0.45);
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Starlight splash hero image must never exceed its column. */
+.hero .hero-html {
+  width: 100% !important;
+  max-width: 600px !important;
+  min-width: 0 !important;
+}
+.hero .hero-html img {
+  width: 100% !important;
+  max-width: 100% !important;
+  height: auto !important;
+  display: block;
+}
+
+.winrus-shots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
+}
+@media (max-width: 820px) {
+  .winrus-shots {
+    grid-template-columns: 1fr;
+  }
+}
+.winrus-shots figure {
+  margin: 0;
+}
+.winrus-shots img {
+  width: 100%;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--sl-color-hairline);
+}
+.winrus-shots figcaption {
+  color: var(--sl-color-gray-3);
+  font-size: 0.9rem;
+  margin-top: 10px;
+}
+
+.winrus-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 32px;
+}
+@media (max-width: 820px) {
+  .winrus-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.winrus-stat {
+  border: 1px solid var(--sl-color-hairline);
+  border-radius: 12px;
+  padding: 18px 16px;
+  text-align: center;
+}
+.winrus-stat .num {
+  display: block;
+  font-size: 1.5rem;
+  font-weight: 700;
+  color: var(--sl-color-text-accent);
+}
+.winrus-stat .lbl {
+  color: var(--sl-color-gray-3);
+  font-size: 0.9rem;
+}
+
+.winrus-stage-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--sl-color-hairline);
+}
+.winrus-stage-row .state-done {
+  color: #34d399;
+  font-weight: 600;
+}
+.winrus-stage-row .state-next {
+  color: var(--sl-color-gray-3);
+}
+
+/* Motion answers actions only; respect reduced-motion preferences. */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

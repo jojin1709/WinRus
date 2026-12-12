@@ -25,6 +25,25 @@ QEMU — never write to real disks/USB.
 - See also the `winrus-release-and-git` skill in
   `.opencode/skills/winrus-release-and-git/SKILL.md`.
 
+## Website rules
+
+- Site lives in `website/` (Astro + Starlight), deployed by the
+  GitHub Actions workflow in `.github/workflows/pages.yml`;
+  Pages source is **GitHub Actions** (not a branch).
+- Never mention other websites by name in commits or on the site.
+- Roadmap/stats pages are generated at build time from
+  `ROADMAP.md` + `test-results.json` (`website/scripts/gen.mjs`) —
+  keep `test-results.json` current after each suite run.
+- Screenshots must come from the current build at native size
+  (harness proof dumps), optimized PNGs with alt text.
+- Verify before pushing: `npm run build`, `npm run check-links`,
+  and visual checks at 375/768/1440 (headless Chrome/Edge
+  screenshots; note headless window-size clamps layout to 500px —
+  use CDP device emulation for true 375px captures).
+- Design tokens for the kernel UI live in `DESIGN.md`; website
+  colours/type follow the same tokens (see
+  `website/src/styles/custom.css`).
+
 ## Engineering rules
 
 - Rust only for OS code; inline asm only where the CPU requires it.
