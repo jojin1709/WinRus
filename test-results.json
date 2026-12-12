@@ -14,6 +14,9 @@
     "test11": "PASS",
     "test12": "PASS",
     "test13": "PASS",
-    "testexc": "PASS"
+    "test14": "PASS",
+    "testfix": "PASS",
+    "testexc": "PASS",
+    "testwrap": "PASS"
   }
 }

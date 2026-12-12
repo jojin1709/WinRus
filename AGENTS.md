@@ -19,9 +19,11 @@ QEMU — never write to real disks/USB.
 - **Never force-push to master and never rewrite published history**
   without asking the owner first. Fix conflicts/rejections properly
   and report them.
-- GitHub Pages serves from **master /docs** (source branch = master).
-  After pushing master, verify the live site serves the latest
-  version (check `gh api repos/jojin1709/WinRus/pages` + curl).
+- GitHub Pages is built and deployed by GitHub Actions from
+  **master** (`.github/workflows/pages.yml`; Pages source =
+  GitHub Actions). After pushing master, verify the workflow run
+  and the live site (check `gh api repos/jojin1709/WinRus/pages`
+  + curl).
 - See also the `winrus-release-and-git` skill in
   `.opencode/skills/winrus-release-and-git/SKILL.md`.
 
