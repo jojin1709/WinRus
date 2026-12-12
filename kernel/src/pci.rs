@@ -92,7 +92,11 @@ fn probe(bus: u8, dev: u8, func: u8) -> Option<PciDevice> {
 /// Scan all buses/functions; call `f` for each present device and stop
 /// (returning true) when `f` returns true.
 pub fn scan<F: FnMut(&PciDevice) -> bool>(mut f: F) -> bool {
+    // Port-I/O config reads are slow under WHPX, so stop after the
+    // first empty bus beyond bus 0 (bridges enumerate contiguously
+    // from bus 0; QEMU's pc machine has just bus 0 populated).
     for bus in 0u16..=255 {
+        let mut bus_devices = 0u32;
         for dev in 0u8..32 {
             let Some(d0) = probe(bus as u8, dev, 0) else { continue };
             let header = (read32(d0.bus, d0.dev, 0, 0x0C) >> 16) & 0xFF;
@@ -101,10 +105,14 @@ pub fn scan<F: FnMut(&PciDevice) -> bool>(mut f: F) -> bool {
                 let d = if func == 0 { d0 } else {
                     match probe(d0.bus, d0.dev, func) { Some(x) => x, None => continue }
                 };
+                bus_devices += 1;
                 if f(&d) {
                     return true;
                 }
             }
+        }
+        if bus >= 1 && bus_devices == 0 {
+            break;
         }
     }
     false
