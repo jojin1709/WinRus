@@ -252,14 +252,23 @@ Measured on the dev PC (primary 1920x1080 @125%, working 1536x816 logical):
 
 ## Stage 14 — Load and run own Rust apps from disk
 
-- [ ] A small SDK/example apps built to the Stage 13 ABI, stored as
-      files on the WinRusFS disk.
-- [ ] Launcher: start an app by path from the Terminal and from Files
-      (double-click), with exit status reported back.
-- [ ] App lifecycle in the window manager: each running app gets a
+Status: implemented and tested on branch `stage14-apps`
+(pending merge to master per the master-first git rule).
+Proof: `cargo run -- test14` ALL PASS (auto-install to /apps,
+Terminal `run /apps/hello.elf`, Explorer double-click launch,
+window-close terminates pid 3, run-from-disk after reboot).
+
+- [x] A small SDK/example apps built to the Stage 13 ABI, stored as
+      files on the WinRusFS disk (`user/sdk.rs`; examples
+      auto-installed to `/apps/hello.elf` + `/apps/echo.elf`).
+- [x] Launcher: start an app by path from the Terminal and from Files
+      (double-click), with exit status reported back (window title
+      + Terminal line on exit/crash).
+- [x] App lifecycle in the window manager: each running app gets a
       window/taskbar button; closing the window terminates the app.
-- [ ] Documentation of the ABI so new apps can be written against it.
-- [ ] Regression + proof (run an app after reboot, from disk).
+- [x] Documentation of the ABI so new apps can be written against it
+      (`user/README.md`, syscall table + build command).
+- [x] Regression + proof (run an app after reboot, from disk).
 
 ## Stage 15 — Better filesystem and SATA
 

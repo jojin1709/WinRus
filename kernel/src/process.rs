@@ -1043,7 +1043,55 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
     Ok(pid)
 }
 
+/// Stage 14: install the embedded example apps as real files under
+/// /apps on the WinRusFS disk (once; existing files are kept). After
+/// this they launch from disk like any other ELF (and survive
+/// reboots), e.g. Terminal `run /apps/hello.elf`.
+pub fn ensure_apps_installed() {
+    if !crate::fs::is_mounted() {
+        return;
+    }
+    let apps = match crate::fs::find_child(0, "apps") {
+        Some(i) => i,
+        None => match crate::fs::create(0, "apps", true) {
+            Ok(i) => i,
+            Err(_) => return,
+        },
+    };
+    for (name, bytes) in [("hello.elf", HELLO_ELF), ("echo.elf", ECHO_ELF)] {
+        if crate::fs::find_child(apps, name).is_none() {
+            if let Ok(idx) = crate::fs::create(apps, name, false) {
+                let _ = crate::fs::write_file(idx, bytes);
+            }
+        }
+    }
+}
+
+/// Terminate the process hosting window `window_id` (window closed
+/// by the user). The scheduler simply never picks it again.
+pub fn terminate_by_window(window_id: u32) -> bool {
+    for i in 0..MAX_PROCS {
+        let mut hit = false;
+        if let Some(p) = proc_slot(i) {
+            if p.window_id == window_id && p.state != ProcState::Exited {
+                hit = true;
+            }
+        }
+        if hit {
+            let p = proc_mut(i);
+            p.state = ProcState::Exited;
+            p.exit_code = -2;
+            serial_println!("USER TERMINATED pid={} '{}' (window closed)", p.pid, p.name);
+            return true;
+        }
+    }
+    false
+}
+
 pub fn spawn_embedded(name: &str) -> Result<u32, &'static str> {
+    // First embedded run also installs /apps/*.elf onto the disk
+    // (lazy: boot alone never mutates the owner's disk).
+    ensure_apps_installed();
     match name {
         "hello" => spawn_elf(HELLO_ELF, "hello"),
         "echo" => spawn_elf(ECHO_ELF, "echo"),

@@ -477,7 +477,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -1660,6 +1660,122 @@ fn main() {
             }
         }
         println!("test13 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // --------------------------------------------------------- test14 mode
+    if mode.as_deref() == Some("test14") {
+        // Stage 14 proof: example apps auto-installed to /apps on
+        // disk, launched by path from Terminal and by double-click
+        // in Explorer, window-close terminates, runs after reboot.
+        // Requires a clean disk (delete winrus-disk.img first).
+        // Layout: Terminal title (280,135); Explorer (140,90,620x440)
+        // sidebar folders start (218,248) pitch 24; /apps entries
+        // rows y=271 (hello.elf) / 293 (echo.elf), x=400; UserApp
+        // window for pid 3 spawns at (300,140,560x360) (offset wraps
+        // to 0 with 4 windows open) close button center (837,155).
+        let ppm_h = cwd.join("proof14-hello.ppm");
+        let ppm_f = cwd.join("proof14-final.ppm");
+        let ppm_h_arg = ppm_h.display().to_string().replace('\\', "/");
+        let ppm_f_arg = ppm_f.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test14: disk apps (install/run/close/reboot) proof -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let qemu_stdout = std::fs::File::create(cwd.join("qemu-stdout.log")).expect("qemu stdout log");
+        let mut child = match Command::new(&qemu)
+            .arg("-serial").arg(&serial_arg)
+            .arg("-monitor").arg("stdio")
+            .arg("-display").arg("none")
+            .arg("-device").arg("isa-debug-exit,iobase=0xf4,iosize=0x04")
+            .args(boot_drive_args(&qemu))
+            .stdin(std::process::Stdio::piped())
+            .stdout(qemu_stdout)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed to start '{qemu}': {e}");
+                exit(2);
+            }
+        };
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
+        // First embedded run lazily installs /apps/*.elf on disk.
+        type_text(&mut stdin, &slog, "run hello");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step(
+            "first embedded run installs apps to /apps",
+            wait_log_contains(&slog, "FS write /apps/hello.elf"),
+        );
+        all &= check_step("embedded hello runs", wait_log_contains(&slog, "USER-OUT pid=1 Hello from user mode!"));
+        let mut exited = false;
+        for _ in 0..8 {
+            if wait_log_contains(&slog, "USER EXIT pid=1 code=7") {
+                exited = true;
+                break;
+            }
+        }
+        all &= check_step("embedded hello exits 7", exited);
+        // Now the on-disk copy.
+        click_at(&mut stdin, &slog, 392, sh - 20); // Terminal taskbar button (index 1)
+        type_text(&mut stdin, &slog, "run /apps/hello.elf");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("hello runs from disk path", wait_log_contains(&slog, "USER-OUT pid=2 Hello from user mode!"));
+        let mut exited2 = false;
+        for _ in 0..8 {
+            if wait_log_contains(&slog, "USER EXIT pid=2 code=7") {
+                exited2 = true;
+                break;
+            }
+        }
+        all &= check_step("disk hello exits 7 (reported in terminal)", exited2);
+        send_line(&mut stdin, &format!("screendump {ppm_h_arg}"), 900);
+        // Explorer: open /apps, double-click echo.elf (crashes).
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 2 * 38); // Files pinned (row 2)
+        all &= check_step("Explorer opens", wait_log_contains(&slog, "kind=Explorer"));
+        click_at(&mut stdin, &slog, 218, 248); // sidebar: apps folder (only folder on clean disk)
+        all &= check_step("navigate to /apps", wait_log_contains(&slog, "WM explorer cd /apps"));
+        click_at(&mut stdin, &slog, 400, 293); // echo.elf row: select
+        click_at(&mut stdin, &slog, 400, 293); // double-click: run
+        all &= check_step("explorer launches echo.elf", wait_log_contains(&slog, "USER SPAWN pid=3"));
+        all &= check_step("disk echo crashes in isolation", wait_log_contains(&slog, "USER CRASH pid=3"));
+        // Closing a user-app window terminates the process.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned entry refocuses Terminal
+        type_text(&mut stdin, &slog, "run /apps/hello.elf");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("hello respawns as pid 4", wait_log_contains(&slog, "USER SPAWN pid=4"));
+        click_at(&mut stdin, &slog, 889, 207); // close button of pid4 UserApp window (352,192,560x360)
+        all &= check_step("closing window terminates app", wait_log_contains(&slog, "USER TERMINATED pid=4"));
+        // Reboot: apps still on disk and runnable.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (side row 3)
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
+        sleep(Duration::from_millis(800));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        type_text(&mut stdin, &slog, "run /apps/hello.elf");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step(
+            "app runs from disk after reboot",
+            wait_log_contains(&slog, "USER-OUT pid=1 Hello from user mode!"),
+        );
+        send_line(&mut stdin, &format!("screendump {ppm_f_arg}"), 900);
+        all &= check_step("proof screendumps taken", ppm_h.exists() && ppm_f.exists());
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!("qemu status={status} proof14-hello={} proof14-final={}", ppm_h.exists(), ppm_f.exists());
+        println!("test14 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 
