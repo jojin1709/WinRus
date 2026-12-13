@@ -70,8 +70,33 @@ pub struct Fs {
 
 static mut FS: Option<Fs> = None;
 
+static FS_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Serialize Fs access between main-loop and syscall contexts with a
+/// spinlock held with interrupts ENABLED (only the test-and-set runs
+/// with interrupts off). The previous implementation disabled
+/// interrupts for entire filesystem operations (disk copies took
+/// seconds), stalling the timer heartbeat and all input. Called
+/// only from main-loop and syscall contexts - never from IRQ
+/// handlers - so IF-on spinning cannot self-deadlock: the holder
+/// always gets scheduled back by the round-robin timer.
 fn with_fs<R>(f: impl FnOnce(&mut Fs) -> R) -> Option<R> {
-    crate::serial::with_disabled(|| unsafe { (*addr_of_mut!(FS)).as_mut().map(f) })
+    use core::sync::atomic::Ordering;
+    loop {
+        let mut got = false;
+        crate::serial::with_disabled(|| {
+            if !FS_LOCK.swap(true, Ordering::Acquire) {
+                got = true;
+            }
+        });
+        if got {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let r = unsafe { (*addr_of_mut!(FS)).as_mut().map(f) };
+    FS_LOCK.store(false, Ordering::Release);
+    r
 }
 
 impl Fs {

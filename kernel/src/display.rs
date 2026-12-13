@@ -1078,9 +1078,10 @@ impl Display {
 
 pub fn init(front: &'static mut [u8], info: FrameBufferInfo) {
     let (w, h, byte_len) = (info.width, info.height, info.byte_len);
-    crate::serial::with_disabled(|| unsafe {
+    // Boot is single-threaded with interrupts still off; no lock needed.
+    unsafe {
         *addr_of_mut!(DISPLAY) = Some(Display::new(front, info));
-    });
+    }
     serial_println!("display: {w}x{h} double-buffered (back buffer {byte_len} bytes in heap)");
     // Glyphs rasterize lazily on first use and are cached after that
     // (see `glyph`). A full prewarm here made emulated boots take
@@ -1089,7 +1090,14 @@ pub fn init(front: &'static mut [u8], info: FrameBufferInfo) {
 }
 
 pub fn with_display<R>(f: impl FnOnce(&mut Display) -> R) -> Option<R> {
-    crate::serial::with_disabled(|| unsafe { (*addr_of_mut!(DISPLAY)).as_mut().map(f) })
+    // No interrupt disabling: since the input rings refactor, ALL
+    // display work runs in main-loop context (IRQ handlers only
+    // queue input). The previous with_disabled wrapper shut off
+    // timer/keyboard/mouse interrupts for entire composes (tens to
+    // hundreds of ms, seconds under load) and caused the stalls the
+    // watchdog/heartbeat exposed. Fault handlers call display
+    // helpers directly with interrupts already off by the gate.
+    unsafe { (*addr_of_mut!(DISPLAY)).as_mut().map(f) }
 }
 
 /// Exception/panic banner: opaque dark strip + red text, then present.

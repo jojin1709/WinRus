@@ -549,7 +549,7 @@ fn heartbeat_tick(rip_rsp: Option<(u64, u64)>) {
         crate::serial_println!("HB {}", now / 100);
     }
     if now % 1000 == 0 {
-        crate::serial_println!("MAXOFF {} cycles", crate::serial::max_disabled_cycles());
+        crate::serial_println!("MAXOFF {} cycles", crate::serial::take_max_disabled_cycles());
     }
     let prog = unsafe { *addr_of_mut!(MAIN_PROGRESS) };
     unsafe {

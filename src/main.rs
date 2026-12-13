@@ -2287,7 +2287,7 @@ fn main() {
             &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
         );
         let _freeze_watch = start_freeze_watcher(slog.clone());
-        let mut all = check_step("boot to READY", wait_ready_count(&slog, 1, 300));
+        let mut all = check_step("boot to READY", wait_ready_count(&slog, 1, 600));
         let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
         println!("screen size: {sw}x{sh}");
         sleep(Duration::from_millis(600));

@@ -70,9 +70,15 @@ fn tsc() -> u64 {
 }
 
 /// Worst measured interrupt-disabled span (TSC cycles) across every
-/// with_disabled section. Reported periodically by the heartbeat.
-pub fn max_disabled_cycles() -> u64 {
-    unsafe { *core::ptr::addr_of!(MAX_OFF_CYCLES) }
+/// with_disabled section since the last call (print-and-reset, so
+/// the heartbeat reports a sliding-window maximum, not boot noise).
+pub fn take_max_disabled_cycles() -> u64 {
+    unsafe {
+        let m = core::ptr::addr_of_mut!(MAX_OFF_CYCLES);
+        let v = *m;
+        *m = 0;
+        v
+    }
 }
 
 /// Run `f` with interrupts disabled, restoring the *previous* state
