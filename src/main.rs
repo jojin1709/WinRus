@@ -475,60 +475,43 @@ fn screen_size(log_path: &Path) -> Option<(i32, i32)> {
 }
 
 fn move_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32) {
-    // Seed: no cursor= line exists until the guest moves once - probe first.
-    let seeded = std::fs::read_to_string(log_path)
-        .map(|s| last_cursor(&s).is_some())
-        .unwrap_or(false);
-    if !seeded {
-        let _ = writeln!(stdin, "mouse_move 10 0");
-        let _ = stdin.flush();
-        sleep(Duration::from_millis(600));
-    }
-    // Guest cursor clamp derived from the reported screen size
-    // (cursor is kept 14px inside the right/bottom edges).
+    // The guest no longer logs per-packet cursor lines (VERBOSE off),
+    // so the host tracks the assumed cursor position itself: it
+    // starts at screen centre after every boot (READY count changes
+    // reset the assumption) and each relative delta is paced so the
+    // guest ring never overflows during normal test input.
+    static CURSOR: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+    static READY_SEEN: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
     let (sw, sh) = screen_size(log_path).unwrap_or((1280, 720));
     let (max_x, max_y) = ((sw - 14).max(0), (sh - 14).max(0));
-    // One delta at a time, synchronized on the *predicted* destination:
-    // after sending, wait until the logged cursor reaches that exact
-    // spot before the next delta. This prevents stale-read overshoot
-    // when the guest lags behind queued input. All waits are bounded
-    // (an unresponsive guest must fail fast, never hang the suite).
+    let ready_count = std::fs::read_to_string(log_path)
+        .map(|t| t.matches("READY:").count())
+        .unwrap_or(0);
+    let mut pos = {
+        let mut g = CURSOR.lock().unwrap();
+        let mut rs = READY_SEEN.lock().unwrap();
+        if *rs != ready_count {
+            *rs = ready_count;
+            *g = None;
+        }
+        let p = g.unwrap_or((sw / 2, sh / 2));
+        *g = Some(p);
+        p
+    };
     for _ in 0..40 {
-        let text = std::fs::read_to_string(log_path).unwrap_or_default();
-        let Some((cx, cy)) = last_cursor(&text) else {
-            sleep(Duration::from_millis(200));
-            continue;
-        };
-        let (dx, dy) = (x - cx, y - cy);
-        if dx.abs() <= 2 && dy.abs() <= 2 {
+        let dx = (x - pos.0).clamp(-127, 127);
+        let dy = (y - pos.1).clamp(-127, 127);
+        if dx == 0 && dy == 0 {
             break;
         }
-        let (ex, ey) = ((cx + dx).clamp(0, max_x), (cy + dy).clamp(0, max_y));
         let _ = writeln!(stdin, "mouse_move {dx} {dy}");
         let _ = stdin.flush();
-        // Wait for the predicted position, but stop waiting if the
-        // guest produces no new cursor line for ~2s (wedged guest).
-        let mut stale = 0;
-        let mut prev_len = text.len();
-        for _ in 0..60 {
-            sleep(Duration::from_millis(100));
-            let now_text = std::fs::read_to_string(log_path).unwrap_or_default();
-            if now_text.len() == prev_len {
-                stale += 1;
-                if stale >= 20 {
-                    break;
-                }
-            } else {
-                stale = 0;
-                prev_len = now_text.len();
-            }
-            if let Some((lx, ly)) = last_cursor(&now_text) {
-                if (lx - ex).abs() <= 2 && (ly - ey).abs() <= 2 {
-                    break;
-                }
-            }
+        pos = ((pos.0 + dx).clamp(0, max_x), (pos.1 + dy).clamp(0, max_y));
+        *CURSOR.lock().unwrap() = Some(pos);
+        sleep(Duration::from_millis(60));
+        if (x - pos.0).abs() <= 2 && (y - pos.1).abs() <= 2 {
+            break;
         }
-        sleep(Duration::from_millis(120));
     }
     sleep(Duration::from_millis(250));
 }
@@ -652,10 +635,10 @@ fn wait_idle(log_path: &Path) {
     }
 }
 
-fn type_text(stdin: &mut std::process::ChildStdin, log_path: &Path, s: &str) {
-    // Synchronized typing: wait for the kernel's KEY log line for each
-    // char before sending the next, so queued keys can never be
-    // overtaken by later mouse commands (separate device queues).
+fn type_text(stdin: &mut std::process::ChildStdin, _log_path: &Path, s: &str) {
+    // Paced typing: per-event KEY echo logs are gated off in the
+    // kernel, so pace keys at 90 ms intervals (the guest redraws on
+    // every keystroke; faster pacing drops PS/2 bytes under load).
     for ch in s.chars() {
         let key = match ch {
             ' ' => "spc".to_string(),
@@ -676,21 +659,9 @@ fn type_text(stdin: &mut std::process::ChildStdin, log_path: &Path, s: &str) {
             'A'..='Z' => format!("shift-{}", ch.to_ascii_lowercase()),
             _ => ch.to_string(),
         };
-        let needle = format!("KEY '{ch}'");
-        let before = std::fs::read_to_string(log_path)
-            .map(|t| t.matches(&needle).count())
-            .unwrap_or(0);
         let _ = writeln!(stdin, "sendkey {key}");
         let _ = stdin.flush();
-        for _ in 0..30 {
-            sleep(Duration::from_millis(200));
-            let now = std::fs::read_to_string(log_path)
-                .map(|t| t.matches(&needle).count())
-                .unwrap_or(0);
-            if now > before {
-                break;
-            }
-        }
+        sleep(Duration::from_millis(90));
     }
     sleep(Duration::from_millis(300));
 }

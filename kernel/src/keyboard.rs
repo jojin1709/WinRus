@@ -104,12 +104,12 @@ pub fn on_scancode(code: u8) {
         }
         if !is_break {
             match code {
-                0x75 => { serial_println!("KEY ARROW UP"); wm::on_arrow(crate::wm::Arrow::Up); }
-                0x72 => { serial_println!("KEY ARROW DOWN"); wm::on_arrow(crate::wm::Arrow::Down); }
-                0x6B => { serial_println!("KEY ARROW LEFT"); wm::on_arrow(crate::wm::Arrow::Left); }
-                0x74 => { serial_println!("KEY ARROW RIGHT"); wm::on_arrow(crate::wm::Arrow::Right); }
-                0x71 => { serial_println!("KEY DELETE"); wm::on_delete_key(); }
-                _ => { serial_println!("KEY extended code 0x{code:02X} (ignored)"); }
+                0x75 => { if crate::serial::VERBOSE { serial_println!("KEY ARROW UP"); } wm::on_arrow(crate::wm::Arrow::Up); }
+                0x72 => { if crate::serial::VERBOSE { serial_println!("KEY ARROW DOWN"); } wm::on_arrow(crate::wm::Arrow::Down); }
+                0x6B => { if crate::serial::VERBOSE { serial_println!("KEY ARROW LEFT"); } wm::on_arrow(crate::wm::Arrow::Left); }
+                0x74 => { if crate::serial::VERBOSE { serial_println!("KEY ARROW RIGHT"); } wm::on_arrow(crate::wm::Arrow::Right); }
+                0x71 => { if crate::serial::VERBOSE { serial_println!("KEY DELETE"); } wm::on_delete_key(); }
+                _ => { if crate::serial::VERBOSE { serial_println!("KEY extended code 0x{code:02X} (ignored)"); } }
             }
         }
         return;
@@ -147,21 +147,21 @@ pub fn on_scancode(code: u8) {
         let caps = !caps;
         unsafe { *core::ptr::addr_of_mut!(CAPS) = caps };
         crate::ps2::set_leds(caps);
-        serial_println!("KEY CAPS {}", if caps { "on" } else { "off" });
+        if crate::serial::VERBOSE { serial_println!("KEY CAPS {}", if caps { "on" } else { "off" }); }
         return;
     }
     if code == 0x76 {
-        serial_println!("KEY ESC");
+        if crate::serial::VERBOSE { serial_println!("KEY ESC"); }
         wm::on_escape();
         return;
     }
     // Deliberate fault triggers for the exception-handler proof (F10/F11).
     if code == 0x09 {
-        serial_println!("KEY F10 -> triggering deliberate PAGE FAULT test");
+        if crate::serial::VERBOSE { serial_println!("KEY F10 -> triggering deliberate PAGE FAULT test"); }
         crate::interrupts::trigger_page_fault_test();
     }
     if code == 0x78 {
-        serial_println!("KEY F11 -> triggering deliberate STACK OVERFLOW test");
+        if crate::serial::VERBOSE { serial_println!("KEY F11 -> triggering deliberate STACK OVERFLOW test"); }
         crate::interrupts::trigger_stack_overflow_test();
     }
     // Alt held: Tab (set-2 0x0D) cycles the Alt+Tab switcher; other
@@ -178,19 +178,19 @@ pub fn on_scancode(code: u8) {
     let ctrl = unsafe { *core::ptr::addr_of!(CTRL) };
     match map_make(code, shift, caps) {
         KeyAction::Char(ch) => {
-            serial_println!("KEY '{ch}' (set2 make 0x{code:02X})");
+            if crate::serial::VERBOSE { serial_println!("KEY '{ch}' (set2 make 0x{code:02X})"); }
             wm::on_key_char(ch, ctrl);
         }
         KeyAction::Backspace => {
-            serial_println!("KEY BACKSPACE (set2 make 0x{code:02X})");
+            if crate::serial::VERBOSE { serial_println!("KEY BACKSPACE (set2 make 0x{code:02X})"); }
             wm::on_key_backspace();
         }
         KeyAction::Enter => {
-            serial_println!("KEY ENTER (set2 make 0x{code:02X})");
+            if crate::serial::VERBOSE { serial_println!("KEY ENTER (set2 make 0x{code:02X})"); }
             wm::on_key_enter();
         }
         KeyAction::None => {
-            serial_println!("KEY UNMAPPED make=0x{code:02X}");
+            if crate::serial::VERBOSE { serial_println!("KEY UNMAPPED make=0x{code:02X}"); }
         }
     }
 }

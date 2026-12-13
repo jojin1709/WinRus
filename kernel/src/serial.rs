@@ -58,15 +58,41 @@ impl FmtWrite for Serial {
 
 static mut SERIAL: Serial = Serial;
 
+/// Per-event logging (mouse packets, keystrokes) is off by default:
+/// at input-flood rates it dominates serial output and masks real
+/// events. Flip to true only for input debugging.
+pub const VERBOSE: bool = false;
+
+static mut MAX_OFF_CYCLES: u64 = 0;
+
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Worst measured interrupt-disabled span (TSC cycles) across every
+/// with_disabled section. Reported periodically by the heartbeat.
+pub fn max_disabled_cycles() -> u64 {
+    unsafe { *core::ptr::addr_of!(MAX_OFF_CYCLES) }
+}
+
 /// Run `f` with interrupts disabled, restoring the *previous* state
 /// afterwards (unlike a blind cli/sti pair, this is safe to call from
 /// interrupt handlers, where interrupts are already off).
+/// Every section is timed; the worst span is kept in MAX_OFF_CYCLES.
 pub fn with_disabled<R>(f: impl FnOnce() -> R) -> R {
     let was_enabled = interrupts::are_enabled();
     if was_enabled {
         interrupts::disable();
     }
+    let t0 = tsc();
     let result = f();
+    let dt = tsc().wrapping_sub(t0);
+    unsafe {
+        let m = core::ptr::addr_of_mut!(MAX_OFF_CYCLES);
+        if dt > *m {
+            *m = dt;
+        }
+    }
     if was_enabled {
         interrupts::enable();
     }
@@ -85,9 +111,39 @@ pub fn write_str(s: &str) {
     });
 }
 
+struct StackBuf {
+    buf: [u8; 512],
+    len: usize,
+}
+
+impl fmt::Write for StackBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &b in s.as_bytes() {
+            if self.len < self.buf.len() {
+                self.buf[self.len] = b;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Format into a stack buffer, then emit the whole line (plus CRLF)
+/// inside ONE interrupt-disabled section: lines can never interleave
+/// with IRQ-context prints. Overlong lines truncate at 512 bytes.
 pub fn write_fmt(args: fmt::Arguments) {
+    let mut sb = StackBuf { buf: [0; 512], len: 0 };
+    let _ = sb.write_fmt(args);
     with_disabled(|| unsafe {
-        let _ = (*addr_of_mut!(SERIAL)).write_fmt(args);
+        let s = &mut *addr_of_mut!(SERIAL);
+        for &b in &sb.buf[..sb.len] {
+            if b == b'\n' {
+                s.write_byte(b'\r');
+            }
+            s.write_byte(b);
+        }
+        s.write_byte(b'\r');
+        s.write_byte(b'\n');
     });
 }
 
@@ -97,7 +153,6 @@ macro_rules! serial_println {
         $crate::serial::write_str("\n")
     };
     ($($arg:tt)*) => {
-        $crate::serial::write_fmt(format_args!($($arg)*));
-        $crate::serial::write_str("\n")
+        $crate::serial::write_fmt(format_args!($($arg)*))
     };
 }
