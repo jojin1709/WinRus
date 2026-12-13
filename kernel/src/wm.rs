@@ -4216,6 +4216,99 @@ fn focused_kind(wm: &WindowManager) -> Option<WinKind> {
         .and_then(|id| wm.windows.iter().find(|w| w.id == id).map(|w| w.kind))
 }
 
+// ------------------------------------------------------- input rings
+// IRQ handlers (keyboard IRQ1, mouse IRQ12) only read the device and
+// push events here; ALL window-manager/display work happens in the
+// main loop (drain_input), never inside an interrupt handler. This
+// removes the freeze class where seconds of compose/font work ran
+// with interrupts off inside IRQ1/IRQ12. Single producer (IRQ) /
+// single consumer (main loop); indices are monotonic so the full
+// check is a wrapping subtraction. Overflow drops newest + counts.
+
+const KBD_RING_SIZE: usize = 256;
+const MOUSE_RING_SIZE: usize = 512;
+static mut KBD_RING: [u8; KBD_RING_SIZE] = [0; KBD_RING_SIZE];
+static mut KBD_HEAD: usize = 0;
+static mut KBD_TAIL: usize = 0;
+static mut MOUSE_RING: [(i32, i32, u8); MOUSE_RING_SIZE] = [(0, 0, 0); MOUSE_RING_SIZE];
+static mut MOUSE_HEAD: usize = 0;
+static mut MOUSE_TAIL: usize = 0;
+static mut INPUT_DROPS: u64 = 0;
+static mut INPUT_DROPS_LOGGED: u64 = 0;
+
+pub fn push_scancode(byte: u8) {
+    unsafe {
+        let head = *core::ptr::addr_of!(KBD_HEAD);
+        let tail = *core::ptr::addr_of!(KBD_TAIL);
+        if head.wrapping_sub(tail) >= KBD_RING_SIZE {
+            *core::ptr::addr_of_mut!(INPUT_DROPS) += 1;
+            return;
+        }
+        (*core::ptr::addr_of_mut!(KBD_RING))[head % KBD_RING_SIZE] = byte;
+        *core::ptr::addr_of_mut!(KBD_HEAD) = head + 1;
+    }
+}
+
+pub fn push_mouse_packet(dx: i32, dy: i32, buttons: u8) {
+    unsafe {
+        let head = *core::ptr::addr_of!(MOUSE_HEAD);
+        let tail = *core::ptr::addr_of!(MOUSE_TAIL);
+        if head.wrapping_sub(tail) >= MOUSE_RING_SIZE {
+            *core::ptr::addr_of_mut!(INPUT_DROPS) += 1;
+            return;
+        }
+        (*core::ptr::addr_of_mut!(MOUSE_RING))[head % MOUSE_RING_SIZE] = (dx, dy, buttons);
+        *core::ptr::addr_of_mut!(MOUSE_HEAD) = head + 1;
+    }
+}
+
+/// Drain queued input events in main-loop context (called from
+/// service_main_duties). Keyboard decoding, WM and display work all
+/// happen here, with interrupts enabled.
+pub fn drain_input() {
+    unsafe {
+        let drops = *core::ptr::addr_of!(INPUT_DROPS);
+        if drops != *core::ptr::addr_of!(INPUT_DROPS_LOGGED) {
+            *core::ptr::addr_of_mut!(INPUT_DROPS_LOGGED) = drops;
+            serial_println!("INPUT: {drops} events dropped (ring full)");
+        }
+    }
+    loop {
+        let byte = unsafe {
+            let tail = *core::ptr::addr_of!(KBD_TAIL);
+            let head = *core::ptr::addr_of!(KBD_HEAD);
+            if tail == head {
+                None
+            } else {
+                let b = (*core::ptr::addr_of!(KBD_RING))[tail % KBD_RING_SIZE];
+                *core::ptr::addr_of_mut!(KBD_TAIL) = tail + 1;
+                Some(b)
+            }
+        };
+        match byte {
+            Some(b) => crate::keyboard::on_scancode(b),
+            None => break,
+        }
+    }
+    loop {
+        let pkt = unsafe {
+            let tail = *core::ptr::addr_of!(MOUSE_TAIL);
+            let head = *core::ptr::addr_of!(MOUSE_HEAD);
+            if tail == head {
+                None
+            } else {
+                let p = (*core::ptr::addr_of!(MOUSE_RING))[tail % MOUSE_RING_SIZE];
+                *core::ptr::addr_of_mut!(MOUSE_TAIL) = tail + 1;
+                Some(p)
+            }
+        };
+        match pkt {
+            Some((dx, dy, buttons)) => crate::mouse::dispatch_packet(dx, dy, buttons),
+            None => break,
+        }
+    }
+}
+
 pub fn on_key_char(ch: char, ctrl: bool) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };

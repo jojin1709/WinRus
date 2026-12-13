@@ -9,12 +9,18 @@ static mut PACKET: [u8; 3] = [0; 3];
 static mut PACKET_LEN: usize = 0;
 static mut BUTTONS: u8 = 0;
 
+/// Called from the IRQ12 handler via on_byte: translate the raw
+/// packet and queue it for the main loop. No WM/display work here.
 fn handle_packet(b0: u8, b1: u8, b2: u8) {
     let dx = b1 as i8 as i32;
     // PS/2 reports positive Y as "up"; the framebuffer grows downwards.
     let dy = -(b2 as i8 as i32);
     let buttons = b0 & 0x07;
+    crate::wm::push_mouse_packet(dx, dy, buttons);
+}
 
+/// Main-loop dispatch of one queued packet: WM handling + logging.
+pub fn dispatch_packet(dx: i32, dy: i32, buttons: u8) {
     let prev = unsafe { *core::ptr::addr_of!(BUTTONS) };
     unsafe { *core::ptr::addr_of_mut!(BUTTONS) = buttons };
 

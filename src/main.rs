@@ -185,6 +185,62 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
     args
 }
 
+// ---------------------------------------------------------- freeze watch
+// The guest prints "HB n" from its timer IRQ once per second. If no
+// new HB line appears for 5 s the guest is frozen (not merely slow):
+// the watcher sets FROZEN, waits fail fast, and the test dumps the
+// QEMU monitor state (registers, disassembly, stack, screendump)
+// to freeze-<time>.log before killing QEMU.
+static FROZEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FREEZE_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn start_freeze_watcher(slog: PathBuf) -> std::thread::JoinHandle<()> {
+    FROZEN.store(false, std::sync::atomic::Ordering::Relaxed);
+    FREEZE_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::thread::spawn(move || {
+        let mut last_hb: u64 = 0;
+        let mut last_change = std::time::Instant::now();
+        let mut last_size: u64 = 0;
+        while !FREEZE_STOP.load(std::sync::atomic::Ordering::Relaxed) {
+            // Read errors (sharing violations while QEMU appends) must
+            // not count as silence - only successful reads count.
+            // A true freeze has BOTH a stale HB counter and a static
+            // serial file; a merely slow/flooded guest keeps the file
+            // growing (and HB numbers advancing, possibly glued onto
+            // the end of a console line by print interleaving).
+            if let Ok(text) = std::fs::read_to_string(&slog) {
+                let size = text.len() as u64;
+                let mut mx = last_hb;
+                for line in text.lines() {
+                    if let Some(pos) = line.rfind("HB ") {
+                        let rest = &line[pos + 3..];
+                        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if let Ok(n) = digits.parse::<u64>() {
+                            mx = mx.max(n);
+                        }
+                    }
+                }
+                if mx > last_hb || size > last_size {
+                    if mx > last_hb {
+                        last_hb = mx;
+                    }
+                    last_size = size;
+                    last_change = std::time::Instant::now();
+                } else if last_hb > 0 && last_change.elapsed() >= Duration::from_secs(5) {
+                    eprintln!("FREEZE DETECTED: no new HB and serial static for 5s (last HB {last_hb})");
+                    FROZEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(250));
+        }
+    })
+}
+
+fn freeze_stop() {
+    FREEZE_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn spawn_qemu(qemu: &str, _bios_path: &str, extra: &[&str], piped_stdin: bool) -> std::process::Child {
     let mut cmd = Command::new(qemu);
     if !piped_stdin {
@@ -211,6 +267,115 @@ fn spawn_qemu(qemu: &str, _bios_path: &str, extra: &[&str], piped_stdin: bool) -
             exit(2);
         }
     }
+}
+
+/// Like spawn_qemu (piped stdin/stdout) but captures QEMU stdout
+/// (monitor replies) into a bounded ring buffer for freeze dumps.
+fn spawn_qemu_tee(
+    qemu: &str,
+    _bios_path: &str,
+    extra: &[&str],
+) -> (std::process::Child, std::process::ChildStdin, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::BufRead as _;
+    let mut cmd = Command::new(qemu);
+    for a in extra {
+        cmd.arg(a);
+    }
+    for a in boot_drive_args(qemu) {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed to start '{qemu}': {e}");
+            exit(2);
+        }
+    };
+    let stdin = child.stdin.take().expect("qemu stdin");
+    let mut stdout = child.stdout.take().expect("qemu stdout");
+    let ring = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let ring2 = ring.clone();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(mut v) = ring2.lock() {
+                        v.push(line.clone());
+                        if v.len() > 6000 {
+                            v.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    (child, stdin, ring)
+}
+
+/// Ask the QEMU monitor for status/registers/disassembly/stack and a
+/// screendump, then save everything (monitor tail + serial tail) to
+/// freeze-<unixsecs>.log in the repo root. Returns the log path.
+fn dump_freeze(
+    stdin: &mut std::process::ChildStdin,
+    ring: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    slog: &Path,
+) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ppm_path = cwd.join(format!("freeze-{secs}.ppm"));
+    let ppm_arg = ppm_path.display().to_string().replace('\\', "/");
+    for cmd in [
+        "info status".to_string(),
+        "info registers".to_string(),
+        "info pic".to_string(),
+        "x/16i $pc".to_string(),
+        "x/16gx $rsp".to_string(),
+    ] {
+        let _ = writeln!(stdin, "{cmd}");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(500));
+    }
+    // Second register snapshot 3 s later: identical RIP/RSP means a
+    // true stall; movement means the guest is alive but slow.
+    sleep(Duration::from_secs(3));
+    let _ = writeln!(stdin, "info registers");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(500));
+    let _ = writeln!(stdin, "info status");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(500));
+    let _ = writeln!(stdin, "screendump {ppm_arg}");
+    let _ = stdin.flush();
+    sleep(Duration::from_millis(600));
+    let mon_tail: String = {
+        let v = ring.lock().unwrap();
+        let start = v.len().saturating_sub(200);
+        v[start..].concat()
+    };
+    let serial_tail: String = {
+        let text = std::fs::read_to_string(slog).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let start = lines.len().saturating_sub(300);
+        lines[start..].join("\n")
+    };
+    let log_path = cwd.join(format!("freeze-{secs}.log"));
+    let _ = std::fs::write(
+        &log_path,
+        format!(
+            "FREEZE DUMP {secs}\n--- QEMU monitor (tail) ---\n{mon_tail}\n--- serial tail ---\n{serial_tail}\n--- screendump: {} ---\n",
+            ppm_path.display()
+        ),
+    );
+    println!("FREEZE DUMP saved to {} (screendump {})", log_path.display(), ppm_path.display());
+    log_path
 }
 
 fn print_serial_log(path: &Path) {
@@ -405,6 +570,9 @@ fn drag_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x1: i32, y1: i
 fn wait_ready_count(log_path: &Path, want: usize, timeout_secs: u64) -> bool {
     let mut logged_errs = 0;
     for _ in 0..(timeout_secs * 5) {
+        if FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         let text = match std::fs::read_to_string(log_path) {
             Ok(t) => t,
             Err(e) => {
@@ -450,6 +618,9 @@ fn ensure_disk_image() -> PathBuf {
 
 fn wait_log_contains(log_path: &Path, needle: &str) -> bool {
     for _ in 0..75 {
+        if FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
         if std::fs::read_to_string(log_path)
             .map(|s| s.contains(needle))
             .unwrap_or(false)
@@ -529,7 +700,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") | Some("stress") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -1970,13 +2141,12 @@ fn main() {
         let _ = std::fs::remove_file(&slog);
         println!("test16: networking (e1000/DHCP/ping/HTTP/browser) -> {qemu}");
         let serial_arg = format!("file:{}", slog.display());
-        let mut child = spawn_qemu(
+        let (mut child, mut stdin, mon_ring) = spawn_qemu_tee(
             &qemu,
             bios_path,
             &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
-            true,
         );
-        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let _freeze_watch = start_freeze_watcher(slog.clone());
         let mut all = true;
         all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
         all &= check_step("e1000 link up with MAC", wait_log_contains(&slog, "NET: e1000 ready"));
@@ -2110,12 +2280,108 @@ fn main() {
         .unwrap_or(false);
         all &= check_step("no periodic redraw paints over Browser (pixel test)", occl_ok);
         all &= check_step("proof screendumps taken", ppm_t.exists() && ppm_b.exists() && ppm_dns.exists() && ppm_occl.exists());
+        if FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+            let dump = dump_freeze(&mut stdin, &mon_ring, &slog);
+            let _ = child.kill();
+            let _ = server.kill();
+            freeze_stop();
+            println!("test16 summary: FAILURES PRESENT (guest freeze, dump at {})", dump.display());
+            return;
+        }
+        freeze_stop();
         send_line(&mut stdin, "quit", 100);
         drop(stdin);
         let status = child.wait().expect("failed to wait on qemu");
         let _ = server.kill();
         println!("qemu status={status} proof16-term={} proof16-browser={}", ppm_t.exists(), ppm_b.exists());
         println!("test16 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // ---------------------------------------------------------- stress mode
+    if mode.as_deref() == Some("stress") {
+        // Freeze hunt: open several windows, then flood the guest
+        // with 2000 mouse moves + clicks + typed keys at full speed.
+        // A freeze watcher (5 s without a new HB line) dumps the
+        // QEMU monitor state to freeze-<time>.log and kills QEMU.
+        // Layout: Start (64,sh-20); pinned rows at sh-459+j*38:
+        // Terminal j=1, Clock j=4, Minesweeper j=9, Browser j=10.
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("stress: input flood freeze hunt -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let (mut child, mut stdin, mon_ring) = spawn_qemu_tee(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+        );
+        let _freeze_watch = start_freeze_watcher(slog.clone());
+        let mut all = check_step("boot to READY", wait_ready_count(&slog, 1, 300));
+        let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        println!("screen size: {sw}x{sh}");
+        sleep(Duration::from_millis(600));
+        for (name, row) in [("Terminal", 1usize), ("Browser", 10), ("Clock", 4), ("Minesweeper", 9)] {
+            if FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            click_at(&mut stdin, &slog, 64, sh - 20); // Start
+            click_at(&mut stdin, &slog, 146, sh - 459 + (row as i32) * 38);
+            let _ = name;
+            sleep(Duration::from_millis(400));
+        }
+        click_at(&mut stdin, &slog, 300, 95); // raise Browser
+        // Deterministic pseudo-random flood.
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 33) as i32
+        };
+        let letters = b"etaoinsrhldu";
+        let mut frozen_hit = false;
+        for i in 0..2000 {
+            if i % 100 == 0 && FROZEN.load(std::sync::atomic::Ordering::Relaxed) {
+                frozen_hit = true;
+                break;
+            }
+            let dx = next() % 255 - 127;
+            let dy = next() % 255 - 127;
+            let _ = writeln!(stdin, "mouse_move {dx} {dy}");
+            if i % 16 == 15 {
+                let _ = stdin.flush();
+            }
+            if i % 13 == 0 {
+                let _ = writeln!(stdin, "mouse_button 1");
+                let _ = writeln!(stdin, "mouse_button 0");
+            }
+            if i % 17 == 0 {
+                let ch = letters[(i / 17) as usize % letters.len()] as char;
+                let _ = writeln!(stdin, "sendkey {ch}");
+            }
+        }
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(2500));
+        frozen_hit = frozen_hit || FROZEN.load(std::sync::atomic::Ordering::Relaxed);
+        let responsive = !frozen_hit && {
+            click_at(&mut stdin, &slog, 64, sh - 20);
+            wait_log_contains(&slog, "WM start-menu open")
+        };
+        all &= check_step("guest responsive after flood (Start menu opens)", responsive);
+        if frozen_hit || !responsive {
+            let dump = dump_freeze(&mut stdin, &mon_ring, &slog);
+            let _ = child.kill();
+            freeze_stop();
+            println!("stress summary: FAIL (freeze dump at {})", dump.display());
+            return;
+        }
+        freeze_stop();
+        let hb_count = std::fs::read_to_string(&slog)
+            .map(|t| t.lines().filter(|l| l.starts_with("HB ")).count())
+            .unwrap_or(0);
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!("qemu status={status} HB lines={hb_count}");
+        println!("stress summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 

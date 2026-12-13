@@ -168,8 +168,10 @@ pub const KEYBOARD_VECTOR: u8 = 32 + KEYBOARD_IRQ; // 33
 pub const MOUSE_VECTOR: u8 = 40 + (MOUSE_IRQ - 8); // 44
 
 extern "x86-interrupt" fn keyboard_irq_handler(_frame: InterruptStackFrame) {
+    // Tiny handler: read one byte, queue it. Decoding and all WM work
+    // happen in the main loop (wm::drain_input).
     if let Some(byte) = ps2::read_data_if_available() {
-        keyboard::on_scancode(byte);
+        crate::wm::push_scancode(byte);
     }
     pic::end_of_interrupt(KEYBOARD_IRQ);
 }

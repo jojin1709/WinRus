@@ -163,6 +163,7 @@ static mut LAST_MINUTE: u8 = 0;
 pub fn service_main_duties() {
     process::main_progress_inc();
     process::maybe_run_user();
+    wm::drain_input();
     wm::service_pending();
     if interrupts::take_rtc_tick() {
         let now = rtc::read();
