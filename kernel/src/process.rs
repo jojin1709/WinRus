@@ -84,6 +84,8 @@ pub struct Process {
     exit_code: i64,
     crashed: bool,
     kernel_stack_top: u64,
+    // Owned kernel stack (freed when the slot is reaped; was leaked).
+    kstack: alloc::boxed::Box<[u8]>,
     ranges: Vec<(u64, u64)>,
     fds: [Option<String>; 4],
     out_lines: Vec<String>,
@@ -484,10 +486,90 @@ fn enter_and_run(idx: usize) {
     core::hint::black_box(());
 }
 
+const FRAME_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+fn free_frame_phys(phys: u64) {
+    if phys != 0 {
+        crate::memory::free_frame(PhysFrame::containing_address(PhysAddr::new(phys)));
+    }
+}
+
+/// Free a dead process's private page-table subtree: leaf frames,
+/// PT frames, the PD frame, the cloned PDPT frame and the PML4
+/// frame. Only PDPT[1] (VA 0x40000000..0x80000000, the user range)
+/// is walked - every other entry in the cloned tables points at
+/// shared kernel tables that must NOT be freed.
+fn free_user_tables(cr3: u64) {
+    unsafe {
+        let pml4 = phys_to_virt(cr3) as *const u64;
+        let e0 = *pml4;
+        if e0 & 1 != 0 {
+            let pdpt_phys = e0 & FRAME_MASK;
+            let pdpt = phys_to_virt(pdpt_phys) as *const u64;
+            let e1 = *pdpt.add(1);
+            if e1 & 1 != 0 {
+                let pd_phys = e1 & FRAME_MASK;
+                let pd = phys_to_virt(pd_phys) as *const u64;
+                for di in 0..512 {
+                    let de = *pd.add(di);
+                    if de & 1 == 0 {
+                        continue;
+                    }
+                    if de & 0x80 != 0 {
+                        // 2 MiB huge page (never created by map_page,
+                        // but free defensively if present).
+                        free_frame_phys(de & FRAME_MASK);
+                        continue;
+                    }
+                    let pt_phys = de & FRAME_MASK;
+                    let pt = phys_to_virt(pt_phys) as *const u64;
+                    for ti in 0..512 {
+                        let le = *pt.add(ti);
+                        if le & 1 != 0 {
+                            free_frame_phys(le & FRAME_MASK);
+                        }
+                    }
+                    free_frame_phys(pt_phys);
+                }
+                free_frame_phys(pd_phys);
+            }
+            free_frame_phys(pdpt_phys);
+        }
+        free_frame_phys(cr3);
+    }
+}
+
+/// Free every Exited process slot: cache its output for its window,
+/// free user frames/page tables (via the PDPT[1] walk) and drop the
+/// Process (freeing its kernel stack, name, ranges and output vec).
+/// Without this, boots died after 4 spawns (MAX_PROCS slots leaked).
+fn reap_exited() {
+    let cur = current_idx();
+    for i in 0..MAX_PROCS {
+        if cur == i as i32 {
+            continue;
+        }
+        let exited = matches!(proc_slot(i).map(|p| p.state), Some(ProcState::Exited));
+        if !exited {
+            continue;
+        }
+        let proc = unsafe { (*addr_of_mut!(PROCS))[i].take() };
+        if let Some(p) = proc {
+            crate::wm::cache_user_app_output(p.window_id, &p.out_lines);
+            let pid = p.pid;
+            let name = p.name.clone();
+            free_user_tables(p.ctx.cr3);
+            serial_println!("USER REAPED pid={pid} '{name}' (slot, frames, tables, kstack freed)");
+            // p drops here: kstack Box, name, ranges, out_lines freed.
+        }
+    }
+}
+
 /// Called from the kernel main loop: run user processes while any
 /// are runnable. Returns when all have exited (or every 50 syscalls,
 /// so the main loop keeps servicing the clock/input-driven redraws).
 pub fn maybe_run_user() {
+    reap_exited();
     if current_idx() >= 0 {
         return;
     }
@@ -1055,9 +1137,10 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
     }
     ranges.push((stack_lo, STACK_TOP));
     // Kernel stack for this process (fault/syscall entry via TSS).
-    let kstack = alloc::boxed::Box::leak(alloc::vec![0u8; 64 * 1024].into_boxed_slice());
+    // Owned by the Process and freed on reap (was Box::leak'ed).
+    let kstack: alloc::boxed::Box<[u8]> = alloc::vec![0u8; 64 * 1024].into_boxed_slice();
     let kstack_top = {
-        let base = kstack.as_mut_ptr() as u64 + kstack.len() as u64;
+        let base = kstack.as_ptr() as u64 + kstack.len() as u64;
         base & !0xF
     };
     let pid = unsafe {
@@ -1082,6 +1165,7 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
         exit_code: 0,
         crashed: false,
         kernel_stack_top: kstack_top,
+        kstack,
         ranges,
         fds: [None, None, None, None],
         out_lines: Vec::new(),

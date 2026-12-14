@@ -472,6 +472,9 @@ pub struct WindowManager {
     term_pending: Vec<String>,
     browser_pending: Option<String>,
     in_service_pending: bool,
+    // Output of reaped user processes, kept for their windows after
+    // the process slot/page tables/stack have been freed (Stage 16.5).
+    exited_outputs: Vec<(u32, Vec<String>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -605,6 +608,7 @@ impl WindowManager {
             term_pending: Vec::new(),
             browser_pending: None,
             in_service_pending: false,
+            exited_outputs: Vec::new(),
         };
         // Load the persisted wallpaper theme (Stage 11): written by
         // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
@@ -3418,6 +3422,7 @@ fn close_window(wm: &mut WindowManager, id: u32) {
         // Closing a user-app window terminates its process (Stage 14).
         if wm.windows[pos].kind == WinKind::UserApp {
             crate::process::terminate_by_window(id);
+            wm.exited_outputs.retain(|(wid, _)| *wid != id);
         }
         wm.windows.remove(pos);
         serial_println!("WM close id={id}");
@@ -5168,9 +5173,23 @@ pub fn user_window_dirty() {
     });
 }
 
-fn draw_user_app(d: &mut Display, _wm: &WindowManager, win: &Window) {
+/// Cache a reaped process's output so its window keeps showing the
+/// final lines (and exit status in the title) after the process
+/// slot, page tables and stacks have been freed (Stage 16.5).
+pub fn cache_user_app_output(window_id: u32, lines: &[String]) {
+    let wm = unsafe { wm_mut() };
+    wm.exited_outputs.retain(|(wid, _)| *wid != window_id);
+    wm.exited_outputs.push((window_id, lines.to_vec()));
+}
+
+fn draw_user_app(d: &mut Display, wm: &WindowManager, win: &Window) {
     let (cx, cy, cw, ch) = win.client_rect();
-    match crate::process::output_for_window(win.id) {
+    match crate::process::output_for_window(win.id).or_else(|| {
+        wm.exited_outputs
+            .iter()
+            .find(|(wid, _)| *wid == win.id)
+            .map(|(_, lines)| (lines.clone(), true))
+    }) {
         None => {
             d.draw_text((cx + 12).max(0) as usize, (cy + 12).max(0) as usize, "(no process)", DIM, 1);
         }
