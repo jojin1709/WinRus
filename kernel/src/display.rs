@@ -1110,3 +1110,27 @@ pub fn banner(msg: &str) {
         d.present();
     });
 }
+
+/// Stage 16.5 item 6: full-screen kernel crash display in the same
+/// style as `banner` (near-black red background, red title, light
+/// body text). Shows the panic message, RIP/RSP/CR2/CR3, a register
+/// snapshot, and the most recent serial lines. Best-effort: does
+/// nothing if the display was never initialized.
+pub fn crash_screen(lines: &[alloc::string::String]) {
+    let _ = with_display(|d| {
+        let (w, h) = (d.width, d.height);
+        d.fill_rect(0, 0, w, h, (14, 5, 7));
+        d.fill_rect(0, 0, w, 64, (26, 6, 8));
+        d.draw_text(24, 18, "WinRus kernel panic", RED, 2);
+        let mut y = 84usize;
+        for line in lines {
+            if y + 16 > h.saturating_sub(12) {
+                break;
+            }
+            let color = if line.starts_with("PANIC") || line.starts_with("RIP") { RED } else { WHITE };
+            d.draw_text(24, y, line, color, 1);
+            y += 20;
+        }
+        d.present();
+    });
+}

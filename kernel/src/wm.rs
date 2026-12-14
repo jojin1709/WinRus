@@ -5879,6 +5879,8 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             }
         }
         "echo" => alloc::vec![arg.to_string()],
+        // Debug hook: exercises the Stage 16.5 panic crash screen.
+        "panic" => panic!("deliberate panic from terminal (crash-screen test)"),
         "clear" | "reboot" | "shutdown" => Vec::new(), // handled by caller
         other => alloc::vec![alloc::format!("unknown command: {other} (try 'help')")],
     }

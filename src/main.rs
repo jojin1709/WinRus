@@ -450,6 +450,88 @@ fn run_fault_boot(qemu: &str, bios_path: &str, cwd: &Path, key: &str, ppm_name: 
     pass
 }
 
+/// Stage 16.5 item 6 proof: type `panic` in the Terminal, expect the
+/// PANIC serial lines and a full-screen crash display (dark red
+/// background, red title strip) in the screendump.
+fn run_panic_boot(qemu: &str, bios_path: &str, cwd: &Path) -> bool {
+    let ppm = cwd.join("proof-panic.ppm");
+    let ppm_arg = ppm.display().to_string().replace('\\', "/");
+    let slog = cwd.join("winrus-serial.log");
+    let _ = std::fs::remove_file(&slog);
+    let _ = std::fs::remove_file(&ppm);
+    let serial_arg = format!("file:{}", slog.display());
+    let mut child = spawn_qemu(
+        qemu,
+        bios_path,
+        &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+        true,
+    );
+    let mut stdin = child.stdin.take().expect("qemu stdin");
+    let ready = wait_for_ready(&slog);
+    let (sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+    sleep(Duration::from_millis(600));
+    click_at(&mut stdin, &slog, 64, sh - 20); // Start
+    click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+    let _ = wait_log_contains(&slog, "kind=Terminal");
+    type_text(&mut stdin, &slog, "panic");
+    send_line(&mut stdin, "sendkey ret", 700);
+    let panicked = wait_log_contains(&slog, "PANIC:");
+    sleep(Duration::from_millis(1200));
+    send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
+    send_line(&mut stdin, "quit", 100);
+    drop(stdin);
+    let _ = child.wait();
+    let log = std::fs::read_to_string(&slog).unwrap_or_default();
+    let serial_ok = panicked
+        && log.contains("deliberate panic from terminal")
+        && log.contains("PANIC RIP=")
+        && log.contains("PANIC rax=");
+    // Pixel check: (8,8) inside the red title strip (26,6,8) and
+    // (sw/2, sh-16) on the crash background (14,5,7).
+    let px_ok = (|| -> Option<bool> {
+        let data = std::fs::read(&ppm).ok()?;
+        let mut toks: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while toks.len() < 4 {
+            while i < data.len() && (data[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i < data.len() && data[i] == b'#' {
+                while i < data.len() && data[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            let start = i;
+            while i < data.len() && !(data[i] as char).is_whitespace() {
+                i += 1;
+            }
+            toks.push(String::from_utf8_lossy(&data[start..i]).into_owned());
+        }
+        if toks[0] != "P6" {
+            return Some(false);
+        }
+        let w: usize = toks[1].parse().ok()?;
+        let h: usize = toks[2].parse().ok()?;
+        i += 1;
+        let px = |x: usize, y: usize| -> (u8, u8, u8) {
+            let o = i + (y * w + x) * 3;
+            (data[o], data[o + 1], data[o + 2])
+        };
+        let title = px(8, 8);
+        let bg = px((w / 2).min(sw as usize / 2), h.saturating_sub(16));
+        Some(title == (26, 6, 8) && bg == (14, 5, 7))
+    })()
+    .unwrap_or(false);
+    let pass = ready && serial_ok && px_ok;
+    println!(
+        "panic-test: serial={serial_ok} pixels={px_ok} -> {} (screendump {})",
+        if pass { "PASS" } else { "FAIL" },
+        ppm.display()
+    );
+    pass
+}
+
 fn last_cursor(log: &str) -> Option<(i32, i32)> {
     let p = log.rfind("cursor=(")?;
     let rest = &log[p + "cursor=(".len()..];
@@ -856,10 +938,12 @@ fn main() {
         println!("testexc: deliberate page fault (F10) then stack overflow (F11)");
         let pf = run_fault_boot(&qemu, bios_path, &cwd, "f10", "proof-pf.ppm", "EXCEPTION PAGE FAULT");
         let df = run_fault_boot(&qemu, bios_path, &cwd, "f11", "proof-df.ppm", "DOUBLE FAULT");
+        let pn = run_panic_boot(&qemu, bios_path, &cwd);
         println!(
-            "testexc summary: page-fault={} double-fault={}",
+            "testexc summary: page-fault={} double-fault={} panic-screen={}",
             if pf { "PASS" } else { "FAIL" },
-            if df { "PASS" } else { "FAIL" }
+            if df { "PASS" } else { "FAIL" },
+            if pn { "PASS" } else { "FAIL" }
         );
         return;
     }
