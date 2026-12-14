@@ -302,16 +302,33 @@ seconds (ctime/mtime per entry, shown by Terminal `ls`).
 
 ## Stage 16 — Networking and a simple text web browser
 
-- [ ] NIC driver for a QEMU-emulated NIC (e.g. e1000 or virtio-net):
+Status: implemented and tested on branch `stage16-networking`.
+Proof: `cargo run -- test16` ALL PASS (e1000 link+MAC, DHCP lease
+10.0.2.15, ping 10.0.2.2, HTTP GET 200 from a host-local server,
+Browser renders it and follows its link to page 2, DNS resolves
+example.com and the Browser loads it via slirp NAT) plus
+`cargo test` host unit tests for the packet module (10 tests over
+golden pcap packets, incl. malformed/truncated rejection).
+Debugging notes (see the winrus-kernel-debugging skill): e1000
+TX requires TCTL.EN (bit1) — with it clear nothing transmits;
+DHCP REQUEST must use msgtype 3 (5 is ACK) with ciaddr 0 in
+SELECTING; TCP source port is at segment offset 0. Packet
+building/parsing lives in the pure, hardware-free
+`kernel/src/netproto.rs`, shared between kernel and host tests.
+Known limits: plain HTTP only (no TLS, stated in the UI), TCP is
+a simple client (one connection, SYN retries only), no IPv6,
+QEMU user-net only.
+
+- [x] NIC driver for a QEMU-emulated NIC (e1000):
       link up, MAC configuration, frame send/receive.
-- [ ] Minimal network stack: ARP, IPv4, ICMP echo, UDP, TCP client.
-- [ ] DHCP client to obtain an address in QEMU's user-mode network.
-- [ ] Text web browser app: fetch `http://` pages (no TLS initially,
-      say so plainly), render stripped text with links, follow links
-      with keyboard/mouse.
-- [ ] Ping/echo diagnostics in the Terminal.
-- [ ] Regression + proof (browser renders a page served locally/QEMU
-      user-net host).
+- [x] Minimal network stack: ARP, IPv4, ICMP echo, UDP, TCP client.
+- [x] DHCP client to obtain an address in QEMU's user-mode network.
+- [x] Text web browser app: fetch `http://` pages (no TLS, stated
+      plainly in the UI), render stripped text with links, follow
+      links with the mouse (keyboard: j/k/space scroll).
+- [x] Ping/echo diagnostics in the Terminal (`ping`, `ip`, `get`).
+- [x] Regression + proof (browser renders a page served locally;
+      `cargo test` packet unit tests over golden captures).
 
 ## Stage 17 — Sound
 
