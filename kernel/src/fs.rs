@@ -36,6 +36,7 @@ const EXT_SLOT_SIZE: usize = 32;
 const DATA_START: u32 = 32;
 const MAGIC: &[u8; 8] = b"WINRUSFS";
 const VERSION: u32 = 2;
+pub const MAX_FILE_SIZE: usize = 16 * 1024 * 1024; // 16 MiB per file
 // Superblock feature bits (offset 24).
 const FEAT_EXTENTS: u32 = 1;
 const FEAT_TIMESTAMPS: u32 = 2;
@@ -80,8 +81,34 @@ static FS_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 /// only from main-loop and syscall contexts - never from IRQ
 /// handlers - so IF-on spinning cannot self-deadlock: the holder
 /// always gets scheduled back by the round-robin timer.
+static FS_OWNER_RSP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn current_rsp() -> u64 {
+    let rsp: u64;
+    unsafe {
+        core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack));
+    }
+    rsp
+}
+
 fn with_fs<R>(f: impl FnOnce(&mut Fs) -> R) -> Option<R> {
     use core::sync::atomic::Ordering;
+    // Re-entrancy guard: a nested with_fs from the SAME stack would
+    // spin forever on FS_LOCK (the holder is this very call stack).
+    // Detect it by comparing stack pointers: if the lock is held and
+    // our RSP sits just below the owner's RSP on the same stack
+    // (< 1 MiB deeper), return None (callers map that to Err/default).
+    // A caller on a DIFFERENT stack (e.g. a user process's kernel
+    // stack while the main loop holds the lock) spins normally and
+    // is scheduled back by the timer round-robin.
+    if FS_LOCK.load(Ordering::Acquire) {
+        let owner = FS_OWNER_RSP.load(Ordering::Relaxed);
+        let mine = current_rsp();
+        if owner != 0 && mine <= owner && owner - mine < 1024 * 1024 {
+            serial_println!("FS REENTRANT with_fs blocked (owner rsp={owner:#x})");
+            return None;
+        }
+    }
     loop {
         let mut got = false;
         crate::serial::with_disabled(|| {
@@ -94,7 +121,9 @@ fn with_fs<R>(f: impl FnOnce(&mut Fs) -> R) -> Option<R> {
         }
         core::hint::spin_loop();
     }
+    FS_OWNER_RSP.store(current_rsp(), Ordering::Relaxed);
     let r = unsafe { (*addr_of_mut!(FS)).as_mut().map(f) };
+    FS_OWNER_RSP.store(0, Ordering::Relaxed);
     FS_LOCK.store(false, Ordering::Release);
     r
 }
@@ -482,6 +511,9 @@ impl Fs {
         }
         let mut parts: Vec<String> = Vec::new();
         loop {
+            if idx >= ENTRY_COUNT {
+                break;
+            }
             parts.push(self.name(idx));
             let p = self.parent(idx);
             if p == idx || p == 0 {
@@ -756,8 +788,15 @@ pub fn run_fsck() -> (u32, u32, u32) {
     .unwrap_or((u32::MAX, 0, 0))
 }
 
+fn valid_idx(idx: usize) -> bool {
+    idx < ENTRY_COUNT
+}
+
 /// (created, modified) Unix timestamps for an entry; 0 = unknown (v1 file).
 pub fn entry_times(idx: usize) -> (u32, u32) {
+    if !valid_idx(idx) {
+        return (0, 0);
+    }
     with_fs(|fs| (fs.ctime(idx), fs.mtime(idx))).unwrap_or((0, 0))
 }
 
@@ -768,6 +807,9 @@ pub fn disk_kind() -> &'static str {
 
 /// List (entry index, name, is_dir, size) of a directory's children.
 pub fn list(parent: usize) -> Vec<(usize, String, bool, u32)> {
+    if !valid_idx(parent) {
+        return Vec::new();
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Vec::new();
@@ -782,6 +824,9 @@ pub fn list(parent: usize) -> Vec<(usize, String, bool, u32)> {
 
 #[allow(dead_code)] // kept as a small public lookup helper for later milestones
 pub fn find_child(parent: usize, name: &str) -> Option<usize> {
+    if !valid_idx(parent) {
+        return None;
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return None;
@@ -792,6 +837,9 @@ pub fn find_child(parent: usize, name: &str) -> Option<usize> {
 }
 
 pub fn resolve(path: &str, cwd: usize) -> Option<usize> {
+    if !valid_idx(cwd) {
+        return None;
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return None;
@@ -802,18 +850,30 @@ pub fn resolve(path: &str, cwd: usize) -> Option<usize> {
 }
 
 pub fn path_of(idx: usize) -> String {
+    if !valid_idx(idx) {
+        return String::from("/");
+    }
     with_fs(|fs| fs.path_of_inner(idx)).unwrap_or_else(|| String::from("/"))
 }
 
 pub fn is_dir(idx: usize) -> bool {
+    if !valid_idx(idx) {
+        return false;
+    }
     with_fs(|fs| fs.kind(idx) == KIND_DIR).unwrap_or(false)
 }
 
 pub fn entry_name(idx: usize) -> String {
+    if !valid_idx(idx) {
+        return String::new();
+    }
     with_fs(|fs| fs.name(idx)).unwrap_or_default()
 }
 
 pub fn entry_size(idx: usize) -> u32 {
+    if !valid_idx(idx) {
+        return 0;
+    }
     with_fs(|fs| fs.size(idx)).unwrap_or(0)
 }
 
@@ -834,6 +894,9 @@ fn valid_name(name: &str) -> Result<(), &'static str> {
 }
 
 pub fn create(parent: usize, name: &str, is_dir_entry: bool) -> Result<usize, &'static str> {
+    if !valid_idx(parent) {
+        return Err("invalid parent entry");
+    }
     valid_name(name)?;
     with_fs(|fs| {
         if !fs.mounted {
@@ -856,6 +919,9 @@ pub fn create(parent: usize, name: &str, is_dir_entry: bool) -> Result<usize, &'
 }
 
 pub fn delete(idx: usize) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -883,6 +949,9 @@ pub fn delete(idx: usize) -> Result<(), &'static str> {
 }
 
 pub fn rename(idx: usize, new_name: &str) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
     valid_name(new_name)?;
     with_fs(|fs| {
         if !fs.mounted {
@@ -910,12 +979,18 @@ pub fn rename(idx: usize, new_name: &str) -> Result<(), &'static str> {
 }
 
 pub fn parent_of(idx: usize) -> usize {
+    if !valid_idx(idx) {
+        return 0;
+    }
     with_fs(|fs| fs.parent(idx)).unwrap_or(0)
 }
 
 /// Permanently delete an entry and its whole subtree (used by the
 /// Recycle Bin view's Delete; normal Delete trashes instead).
 pub fn delete_permanent(idx: usize) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -955,6 +1030,9 @@ pub fn ensure_recycle_dir() -> Result<usize, &'static str> {
 /// parent and name so `restore` can put it back). Folders keep their
 /// subtree. Name collisions in the bin get a `~N` suffix (recorded).
 pub fn trash(idx: usize) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -1011,6 +1089,9 @@ pub fn trash(idx: usize) -> Result<(), &'static str> {
 /// Restore a trashed entry to its original folder under its original
 /// name. Fails if that folder is gone or the name is taken again.
 pub fn restore(idx: usize) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -1077,6 +1158,9 @@ pub fn empty_trash() -> Result<u32, &'static str> {
 /// Deep-copy an entry (file contents or folder subtree) into another
 /// folder. Name collisions get " (copy)" suffixes. Returns new index.
 pub fn copy_entry(src: usize, dest_parent: usize) -> Result<usize, &'static str> {
+    if !valid_idx(src) || !valid_idx(dest_parent) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -1095,6 +1179,9 @@ pub fn copy_entry(src: usize, dest_parent: usize) -> Result<usize, &'static str>
 /// Move an entry to another folder (cut/paste). Name collisions in
 /// the destination get " (copy)" suffixes. Clears recycle metadata.
 pub fn move_entry(idx: usize, dest_parent: usize) -> Result<usize, &'static str> {
+    if !valid_idx(idx) || !valid_idx(dest_parent) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -1150,12 +1237,18 @@ pub fn stats() -> (u32, u32, u32, u32) {
 }
 
 pub fn read_file(idx: usize, out: &mut Vec<u8>) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
         }
         if fs.kind(idx) != KIND_FILE {
             return Err("not a file");
+        }
+        if fs.size(idx) as usize > MAX_FILE_SIZE {
+            return Err("file too large");
         }
         out.clear();
         let mut remaining = fs.size(idx) as usize;
@@ -1182,6 +1275,12 @@ pub fn read_file(idx: usize, out: &mut Vec<u8>) -> Result<(), &'static str> {
 }
 
 pub fn write_file(idx: usize, data: &[u8]) -> Result<(), &'static str> {
+    if !valid_idx(idx) {
+        return Err("invalid entry");
+    }
+    if data.len() > MAX_FILE_SIZE {
+        return Err("file too large");
+    }
     with_fs(|fs| {
         if !fs.mounted {
             return Err("no disk mounted");
@@ -1190,7 +1289,10 @@ pub fn write_file(idx: usize, data: &[u8]) -> Result<(), &'static str> {
             return Err("not a file");
         }
         let needed = data.len().div_ceil(512) as u32;
-        let frags = fs.alloc_fragments(needed, Some(idx)).ok_or("disk full")?;
+        // Crash-safe allocation: reserve space OUTSIDE the file's
+        // current extents (exclude=None), so the old contents stay
+        // intact until the new ones are fully written.
+        let frags = fs.alloc_fragments(needed, None).ok_or("disk full")?;
         let mut sector = [0u8; 512];
         let mut logical: u32 = 0;
         for &(ds, dl) in frags.iter() {
@@ -1207,14 +1309,21 @@ pub fn write_file(idx: usize, data: &[u8]) -> Result<(), &'static str> {
                 logical += 1;
             }
         }
+        // Crash-safe commit order: (1) new extents already written
+        // above, (2) save the extent table, (3) save the directory
+        // (size/start/count), (4) old extents are freed only now by
+        // dropping the old extent list (set_extents overwrites it;
+        // the sectors become allocatable free space from here on).
         let first = frags.first().map(|f| f.0).unwrap_or(0);
         let parent = fs.parent(idx);
+        let old_extents = fs.extents(idx);
         fs.set_fields(idx, KIND_FILE, parent, first, data.len() as u32);
         fs.set_extents(idx, &frags);
         fs.stamp(idx, false);
-        if !fs.save_dir() || !fs.save_ext_table() {
+        if !fs.save_ext_table() || !fs.save_dir() {
             return Err("disk write failed");
         }
+        drop(old_extents);
         serial_println!("FS write {} {} bytes", fs.path_of_inner(idx), data.len());
         Ok(())
     })
