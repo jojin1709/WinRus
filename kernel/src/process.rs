@@ -813,6 +813,76 @@ pub extern "C" fn scheduler_resume_inner() {
 
 // --------------------------------------------------------------- syscalls
 
+/// True when SMAP was enabled at boot (CPUID-gated). STAC/CLAC are
+/// only valid with SMAP on, so user-access wrapping checks this.
+pub static mut SMAP_ENABLED: bool = false;
+
+/// Stage 16.5 item 7: enable NXE (and NX on user data/stack pages),
+/// SMEP and SMAP - each only when CPUID reports support - and log
+/// exactly what was turned on. Kernel pages keep NX=0 (executable);
+/// user pages get per-segment permissions in the ELF loader.
+pub fn paging_hardening_init() {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    use x86_64::registers::control::{Cr4, Cr4Flags};
+    use x86_64::registers::model_specific::{Efer, EferFlags};
+
+    let mut nxe = "unsupported";
+    let max_ext = unsafe { __cpuid(0x8000_0000).eax };
+    if max_ext >= 0x8000_0001 {
+        let ext1 = unsafe { __cpuid(0x8000_0001) };
+        if ext1.edx & (1 << 20) != 0 {
+            unsafe {
+                Efer::update(|f| *f |= EferFlags::NO_EXECUTE_ENABLE);
+            }
+            nxe = "on";
+        }
+    }
+
+    let mut smep = "unsupported";
+    let mut smap = "unsupported";
+    let basic = unsafe { __cpuid(0) };
+    if basic.eax >= 7 {
+        let leaf7 = unsafe { __cpuid_count(7, 0) };
+        let mut bits = Cr4Flags::empty();
+        if leaf7.ebx & (1 << 7) != 0 {
+            bits |= Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION;
+            smep = "on";
+        }
+        if leaf7.ebx & (1 << 8) != 0 {
+            bits |= Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION;
+            smap = "on";
+            unsafe {
+                *addr_of_mut!(SMAP_ENABLED) = true;
+            }
+        }
+        if !bits.is_empty() {
+            unsafe {
+                Cr4::update(|f| *f |= bits);
+            }
+        }
+    }
+    serial_println!("paging hardening: NXE={nxe} SMEP={smep} SMAP={smap} (CPUID-gated)");
+}
+
+/// Run `f` with supervisor user-page access allowed (STAC/CLAC)
+/// when SMAP is on; a no-op otherwise. Required for the syscall
+/// paths that dereference user pointers under the user CR3.
+fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
+    let on = unsafe { *addr_of_mut!(SMAP_ENABLED) };
+    if on {
+        unsafe {
+            core::arch::asm!("stac", options(nomem, nostack));
+        }
+    }
+    let r = f();
+    if on {
+        unsafe {
+            core::arch::asm!("clac", options(nomem, nostack));
+        }
+    }
+    r
+}
+
 fn valid_range(p: &Process, ptr: u64, len: u64) -> bool {
     if len > 1_048_576 {
         return false;
@@ -880,10 +950,10 @@ fn dispatch_syscall(idx: usize) -> Flow {
         1 => {
             // write(fd=1, ptr, len)
             if a1 == 1 && valid_range(proc_ref(idx), a2, a3) {
-                let text = unsafe {
+                let text = with_user_access(|| unsafe {
                     let s = core::slice::from_raw_parts(a2 as *const u8, a3 as usize);
                     String::from_utf8_lossy(s).into_owned()
-                };
+                });
                 let shown: String = text.trim_end_matches('\n').chars().take(110).collect();
                 serial_println!("USER-OUT pid={pid} {shown}");
                 proc_append_text(proc_mut(idx), &text);
@@ -898,10 +968,10 @@ fn dispatch_syscall(idx: usize) -> Flow {
             // Stage 16.5: open validates existence now, and user
             // programs may not open anything under /.config/*.
             if valid_range(proc_ref(idx), a1, a2) {
-                let path = unsafe {
+                let path = with_user_access(|| unsafe {
                     let s = core::slice::from_raw_parts(a1 as *const u8, a2 as usize);
                     String::from_utf8_lossy(s).into_owned()
-                };
+                });
                 let lexical_deny = path == "/.config"
                     || path.starts_with("/.config/")
                     || path == ".config"
@@ -947,13 +1017,13 @@ fn dispatch_syscall(idx: usize) -> Flow {
                                 let avail = buf.len().saturating_sub(offset);
                                 let n = (avail as u64).min(a3) as usize;
                                 if n > 0 {
-                                    unsafe {
+                                    with_user_access(|| unsafe {
                                         core::ptr::copy_nonoverlapping(
                                             buf.as_ptr().add(offset),
                                             a2 as *mut u8,
                                             n,
                                         );
-                                    }
+                                    });
                                     let p = proc_mut(idx);
                                     if let Some(slot) = p.fds.get_mut(fd) {
                                         if let Some((_, off)) = slot {
@@ -1013,8 +1083,21 @@ fn alloc_zeroed_frame() -> Option<u64> {
     }
     Some(phys)
 }
-const PAGE_FLAGS_TABLE: u64 = 0x7; // present | writable | user
-fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
+const PAGE_FLAGS_TABLE: u64 = 0x7; // present | writable | user (intermediate entries)
+const PAGE_NX: u64 = 1 << 63;
+
+/// Map one user page with explicit permissions (Stage 16.5 item 7):
+/// data pages get NX, code pages lose W. When several ELF segments
+/// share a page (tiny apps put text+data on page 0), permissions
+/// merge: W is OR-ed in by any writable segment, and NX is cleared
+/// if any segment is executable.
+fn map_page_ex(
+    cr3: u64,
+    va: u64,
+    phys: u64,
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
     let pml4_i = ((va >> 39) & 0x1FF) as usize;
     let pdpt_i = ((va >> 30) & 0x1FF) as usize;
     let pd_i = ((va >> 21) & 0x1FF) as usize;
@@ -1043,11 +1126,32 @@ fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
         // keep the existing frame for an already-mapped page
         // instead of replacing it with a fresh zeroed one.
         let leaf = pt.add(pt_i);
+        let mut flags: u64 = 0x5; // present | user
+        if writable {
+            flags |= 0x2;
+        }
+        if !executable {
+            flags |= PAGE_NX;
+        }
         if *leaf & 1 == 0 {
-            *leaf = phys | PAGE_FLAGS_TABLE;
+            *leaf = phys | flags;
+        } else {
+            // Merge with the existing mapping for this page.
+            let mut merged = *leaf | 0x5;
+            if writable {
+                merged |= 0x2;
+            }
+            if executable {
+                merged &= !PAGE_NX;
+            }
+            *leaf = merged;
         }
     }
     Ok(())
+}
+
+fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
+    map_page_ex(cr3, va, phys, true, true)
 }
 fn lookup_phys(cr3: u64, va: u64) -> Option<u64> {
     let pml4_i = ((va >> 39) & 0x1FF) as usize;
@@ -1142,10 +1246,12 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
                 .checked_add(0xFFF)
                 .ok_or("segment address overflow")?
                 & !0xFFF;
+            let seg_w = seg.flags & 2 != 0; // PF_W
+            let seg_x = seg.flags & 1 != 0; // PF_X
             let mut va = start_page;
             while va < end_page {
                 let frame = alloc_zeroed_frame().ok_or("out of frames (segment)")?;
-                map_page(new_cr3, va, frame)?;
+                map_page_ex(new_cr3, va, frame, seg_w, seg_x)?;
                 va += 4096;
             }
             ranges.push((start_page, end_page));
@@ -1178,7 +1284,8 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
         let stack_lo = STACK_TOP - STACK_PAGES * 4096;
         for i in 0..STACK_PAGES {
             let frame = alloc_zeroed_frame().ok_or("out of frames (stack)")?;
-            map_page(new_cr3, stack_lo + i * 4096, frame)?;
+            // User stack: writable, never executable (NX).
+            map_page_ex(new_cr3, stack_lo + i * 4096, frame, true, false)?;
         }
         ranges.push((stack_lo, STACK_TOP));
         Ok(())

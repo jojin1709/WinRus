@@ -17,6 +17,9 @@ pub struct Segment {
     pub vaddr: u64,
     pub filesz: u64,
     pub memsz: u64,
+    /// ELF p_flags (PF_X=1, PF_W=2, PF_R=4) - drives per-page
+    /// permissions (Stage 16.5 item 7).
+    pub flags: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -79,6 +82,7 @@ pub fn parse_elf(bytes: &[u8]) -> Result<ElfInfo, &'static str> {
         if rd_u32(bytes, ph) != 1 {
             continue; // PT_LOAD only
         }
+        let p_flags = rd_u32(bytes, ph + 4);
         let p_offset = rd_u64(bytes, ph + 8);
         let p_vaddr = rd_u64(bytes, ph + 16);
         let p_filesz = rd_u64(bytes, ph + 32);
@@ -106,6 +110,7 @@ pub fn parse_elf(bytes: &[u8]) -> Result<ElfInfo, &'static str> {
             vaddr: p_vaddr,
             filesz: p_filesz,
             memsz: p_memsz,
+            flags: p_flags,
         });
     }
     if segments.is_empty() {

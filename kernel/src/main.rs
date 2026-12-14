@@ -59,6 +59,9 @@ entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu_interrupts::disable();
     serial::init();
+    // Stage 16.5 item 7: NXE/SMEP/SMAP when CPUID supports them
+    // (paging is already on, enabled by the bootloader).
+    process::paging_hardening_init();
     serial_println!("WinRus");
     serial_println!("WinRus desktop: window manager, user mode, scheduler");
 
