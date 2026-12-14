@@ -2314,7 +2314,7 @@ fn main() {
             for _attempt in 0..3 {
                 if k > 1 || _attempt > 0 {
                     if _attempt == 1 {
-                        let tx = 132 + ((k - 2) as i32) * 176 + 84;
+                        let tx = 132 + ((k.saturating_sub(2)) as i32) * 176 + 84;
                         click_at(&mut stdin, &slog, tx, sh - 20); // Terminal taskbar button
                     } else {
                         click_at(&mut stdin, &slog, 64, sh - 20); // Start
@@ -2355,6 +2355,38 @@ fn main() {
         let log_now = std::fs::read_to_string(&slog).unwrap_or_default();
         all &= check_step("no 'process table full' error", !log_now.contains("process table full"));
         all &= check_step("pid reached beyond MAX_PROCS slots", log_now.contains("USER SPAWN pid=7"));
+        // Stage 16.5 item 4: syscall hardening probe (iotest app):
+        // open(missing) fails, open(/ .config/...) denied, chunked
+        // reads honor the per-fd offset and return ELF magic bytes.
+        let mut io_ok = false;
+        for attempt in 0..3 {
+            if attempt == 1 {
+                // Terminal taskbar button (windows have shifted since
+                // the hello spawns; best-effort alternate refocus).
+                click_at(&mut stdin, &slog, 216, sh - 20);
+            } else {
+                click_at(&mut stdin, &slog, 64, sh - 20); // Start
+                click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+            }
+            type_text(&mut stdin, &slog, "run iotest");
+            send_line(&mut stdin, "sendkey ret", 700);
+            for _ in 0..40 {
+                let t = std::fs::read_to_string(&slog).unwrap_or_default();
+                if t.contains("IOCHK done") {
+                    io_ok = t.contains("open-missing=-1")
+                        && t.contains("open-config=-1")
+                        && t.contains("reads=2,2")
+                        && t.contains("USER OPEN-FAIL")
+                        && t.contains("USER DENIED-OPEN");
+                    break;
+                }
+                sleep(Duration::from_millis(200));
+            }
+            if io_ok {
+                break;
+            }
+        }
+        all &= check_step("iotest: open-missing/config denied=-1, chunked reads advance", io_ok);
         sleep(Duration::from_millis(800));
         send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
         all &= check_step("proof screendump taken", ppm.exists());

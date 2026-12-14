@@ -5838,9 +5838,9 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
         },
         "run" => {
             if arg.is_empty() {
-                alloc::vec!["usage: run <hello|echo|/path/to/elf>".into()]
+                alloc::vec!["usage: run <hello|echo|iotest|/path/to/elf>".into()]
             } else {
-                let r = if arg == "hello" || arg == "echo" {
+                let r = if arg == "hello" || arg == "echo" || arg == "iotest" {
                     crate::process::spawn_embedded(arg)
                 } else {
                     crate::process::spawn_from_file(arg)

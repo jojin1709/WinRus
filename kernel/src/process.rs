@@ -31,6 +31,7 @@ use crate::{serial_println, PHYS_MEMORY_OFFSET};
 
 static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 static ECHO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo.elf"));
+static IOTEST_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/iotest.elf"));
 
 pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_END: u64 = 0x6000_0000;
@@ -87,7 +88,8 @@ pub struct Process {
     // Owned kernel stack (freed when the slot is reaped; was leaked).
     kstack: alloc::boxed::Box<[u8]>,
     ranges: Vec<(u64, u64)>,
-    fds: [Option<String>; 4],
+    // (path, per-fd read offset) - Stage 16.5 item 4.
+    fds: [Option<(String, usize)>; 4],
     out_lines: Vec<String>,
     window_id: u32,
     timeslice: u32,
@@ -881,40 +883,75 @@ fn dispatch_syscall(idx: usize) -> Flow {
             }
         }
         2 => {
-            // open(path_ptr, len) -> fd
+            // open(path_ptr, len) -> fd, or -1 (missing/dir/denied).
+            // Stage 16.5: open validates existence now, and user
+            // programs may not open anything under /.config/*.
             if valid_range(proc_ref(idx), a1, a2) {
                 let path = unsafe {
                     let s = core::slice::from_raw_parts(a1 as *const u8, a2 as usize);
                     String::from_utf8_lossy(s).into_owned()
                 };
-                let p = proc_mut(idx);
-                for (fd, slot) in p.fds.iter_mut().enumerate() {
-                    if slot.is_none() {
-                        *slot = Some(path);
-                        ret = fd as i64;
-                        break;
+                let lexical_deny = path == "/.config"
+                    || path.starts_with("/.config/")
+                    || path == ".config"
+                    || path.starts_with(".config/");
+                if lexical_deny {
+                    serial_println!("USER DENIED-OPEN pid={pid} '{path}' (/.config)");
+                } else if let Some(fidx) = crate::fs::resolve(&path, 0) {
+                    let canon = crate::fs::path_of(fidx);
+                    if canon == "/.config" || canon.starts_with("/.config/") {
+                        serial_println!("USER DENIED-OPEN pid={pid} '{canon}' (/.config)");
+                    } else if crate::fs::is_dir(fidx) {
+                        serial_println!("USER OPEN-DIR pid={pid} '{path}'");
+                    } else {
+                        let p = proc_mut(idx);
+                        for (fd, slot) in p.fds.iter_mut().enumerate() {
+                            if slot.is_none() {
+                                *slot = Some((path.clone(), 0));
+                                ret = fd as i64;
+                                break;
+                            }
+                        }
                     }
+                } else {
+                    serial_println!("USER OPEN-FAIL pid={pid} '{path}' (missing)");
                 }
             }
         }
         3 => {
-            // read(fd, buf, cap) -> n
+            // read(fd, buf, cap) -> n, honoring the per-fd offset:
+            // successive reads continue where the last one stopped;
+            // 0 at EOF, -1 on bad fd/denied/missing.
             let fd = a1 as usize;
-            let path = proc_ref(idx).fds.get(fd).cloned().flatten();
-            if let Some(path) = path {
+            let cur = proc_ref(idx).fds.get(fd).cloned().flatten();
+            if let Some((path, offset)) = cur {
                 if valid_range(proc_ref(idx), a2, a3) {
                     if let Some(fidx) = crate::fs::resolve(&path, 0) {
-                        let mut buf: Vec<u8> = Vec::new();
-                        if crate::fs::read_file(fidx, &mut buf).is_ok() {
-                            let n = (buf.len() as u64).min(a3);
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    buf.as_ptr(),
-                                    a2 as *mut u8,
-                                    n as usize,
-                                );
+                        let canon = crate::fs::path_of(fidx);
+                        if canon == "/.config" || canon.starts_with("/.config/") {
+                            serial_println!("USER DENIED-READ pid={pid} '{canon}' (/.config)");
+                        } else if !crate::fs::is_dir(fidx) {
+                            let mut buf: Vec<u8> = Vec::new();
+                            if crate::fs::read_file(fidx, &mut buf).is_ok() {
+                                let avail = buf.len().saturating_sub(offset);
+                                let n = (avail as u64).min(a3) as usize;
+                                if n > 0 {
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            buf.as_ptr().add(offset),
+                                            a2 as *mut u8,
+                                            n,
+                                        );
+                                    }
+                                    let p = proc_mut(idx);
+                                    if let Some(slot) = p.fds.get_mut(fd) {
+                                        if let Some((_, off)) = slot {
+                                            *off += n;
+                                        }
+                                    }
+                                }
+                                ret = n as i64;
                             }
-                            ret = n as i64;
                         }
                     }
                 }
@@ -1196,7 +1233,7 @@ pub fn ensure_apps_installed() {
             Err(_) => return,
         },
     };
-    for (name, bytes) in [("hello.elf", HELLO_ELF), ("echo.elf", ECHO_ELF)] {
+    for (name, bytes) in [("hello.elf", HELLO_ELF), ("echo.elf", ECHO_ELF), ("iotest.elf", IOTEST_ELF)] {
         if crate::fs::find_child(apps, name).is_none() {
             if let Ok(idx) = crate::fs::create(apps, name, false) {
                 let _ = crate::fs::write_file(idx, bytes);
@@ -1233,6 +1270,7 @@ pub fn spawn_embedded(name: &str) -> Result<u32, &'static str> {
     match name {
         "hello" => spawn_elf(HELLO_ELF, "hello"),
         "echo" => spawn_elf(ECHO_ELF, "echo"),
+        "iotest" => spawn_elf(IOTEST_ELF, "iotest"),
         _ => Err("unknown embedded program (try hello/echo)"),
     }
 }
