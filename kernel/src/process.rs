@@ -842,6 +842,17 @@ fn proc_append_text(p: &mut Process, text: &str) {
 }
 
 fn dispatch_syscall(idx: usize) -> Flow {
+    // Stage 16.5 item 5: the int 0x80 gate cleared IF, so syscalls
+    // used to run disk I/O and window redraws with interrupts off
+    // (heartbeat/watchdog/input all stalled for the duration).
+    // Re-enable interrupts for the body of the syscall: we are in
+    // kernel context with IN_USER=0, so the timer IRQ takes the
+    // pit_kernel_tick path (EOI + counters + heartbeat only, no
+    // preemption, no scheduler/PROCS access), and IRQ1/IRQ12 only
+    // push scancodes/mouse packets to rings. Scheduler state below
+    // (proc_mut etc.) is only touched here and in scheduler_resume,
+    // which runs after we cli again at the end.
+    x86_64::instructions::interrupts::enable();
     // regs order: rax rbx rcx rdx rsi rdi rbp r8..r15
     let (nr, a1, a2, a3, pid, win) = {
         let p = proc_ref(idx);
@@ -982,6 +993,8 @@ fn dispatch_syscall(idx: usize) -> Flow {
             serial_println!("USER BAD-SYSCALL pid={pid} nr={nr}");
         }
     }
+    // Back to interrupt-disabled scheduler bookkeeping.
+    x86_64::instructions::interrupts::disable();
     proc_mut(idx).ctx.regs[0] = ret as u64;
     let _ = a3;
     flow
