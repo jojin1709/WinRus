@@ -20,6 +20,7 @@ mod ahci;
 mod ata;
 mod display;
 mod e1000;
+mod elfload;
 mod fs;
 mod gdt;
 mod interrupts;

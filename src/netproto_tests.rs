@@ -8,6 +8,9 @@
 #[path = "../kernel/src/netproto.rs"]
 mod netproto;
 
+#[path = "../kernel/src/elfload.rs"]
+mod elfload;
+
 use crate::golden_packets as g;
 use netproto::*;
 
@@ -335,4 +338,90 @@ fn malformed_and_truncated_rejected_without_panic() {
         let _ = parse_dns_a(&r[..cut], 0x1234); // must not panic
     }
     assert_eq!(parse_dns_a(&r, 0x1234), Some([93, 184, 216, 34]));
+}
+
+// ---- Stage 16.5 item 2: ELF loader validation (malformed inputs) ----
+
+fn make_elf(
+    entry: u64,
+    phentsize: u16,
+    phoff: u64,
+    segs: &[(u32, u64, u64, u64, u64)],
+    total: usize,
+) -> Vec<u8> {
+    let mut b = vec![0u8; total.max(64)];
+    b[0..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2;
+    b[5] = 1;
+    b[6] = 1;
+    b[18..20].copy_from_slice(&62u16.to_le_bytes());
+    b[24..32].copy_from_slice(&entry.to_le_bytes());
+    b[32..40].copy_from_slice(&phoff.to_le_bytes());
+    b[52..54].copy_from_slice(&56u16.to_le_bytes());
+    b[54..56].copy_from_slice(&phentsize.to_le_bytes());
+    b[56..58].copy_from_slice(&(segs.len() as u16).to_le_bytes());
+    for (i, s) in segs.iter().enumerate() {
+        let ph = (phoff as usize) + i * (phentsize as usize).max(56);
+        if ph + 56 <= b.len() {
+            b[ph..ph + 4].copy_from_slice(&s.0.to_le_bytes());
+            b[ph + 8..ph + 16].copy_from_slice(&s.1.to_le_bytes());
+            b[ph + 16..ph + 24].copy_from_slice(&s.2.to_le_bytes());
+            b[ph + 32..ph + 40].copy_from_slice(&s.3.to_le_bytes());
+            b[ph + 40..ph + 48].copy_from_slice(&s.4.to_le_bytes());
+        }
+    }
+    b
+}
+
+#[test]
+fn elf_valid_minimal_parses() {
+    let b = make_elf(0x4000_0000, 56, 64, &[(1, 0x1000, 0x4000_0000, 0x100, 0x100)], 0x1100);
+    let info = elfload::parse_elf(&b).expect("valid ELF parses");
+    assert_eq!(info.entry, 0x4000_0000);
+    assert_eq!(info.segments.len(), 1);
+    assert_eq!(info.segments[0].memsz, 0x100);
+}
+
+#[test]
+fn elf_rejects_overflow_and_huge_memsz() {
+    let b = make_elf(
+        0x4000_0000,
+        56,
+        64,
+        &[(1, 0x1000, 0xFFFF_FFFF_FFFF_F000, 0x10, 0x2000)],
+        0x1100,
+    );
+    assert!(elfload::parse_elf(&b).is_err(), "overflowing vaddr must be rejected");
+    let b = make_elf(
+        0x4000_0000,
+        56,
+        64,
+        &[(1, 0x1000, 0x4000_0000, 0x10, u64::MAX)],
+        0x1100,
+    );
+    assert!(elfload::parse_elf(&b).is_err(), "huge memsz must be rejected");
+    let b = make_elf(0x4000_0000, 56, 64, &[(1, 0x1000, 0x5FFF_F000, 0x10, 0x2000)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "segment past USER_END must be rejected");
+}
+
+#[test]
+fn elf_rejects_truncated_and_bad_fields() {
+    assert!(elfload::parse_elf(&[0x7f, b'E']).is_err());
+    let b = make_elf(0x4000_0000, 56, 0xFFF0, &[(1, 0, 0x4000_0000, 0, 0x100)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "truncated phdrs");
+    let b = make_elf(0x4000_0000, 32, 64, &[(1, 0x1000, 0x4000_0000, 0x10, 0x100)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "phentsize < 56");
+    let b = make_elf(0x1000, 56, 64, &[(1, 0x1000, 0x4000_0000, 0x10, 0x100)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "entry outside user range");
+    let b = make_elf(0x4000_0000, 56, 64, &[(1, 0x1000, 0x4000_0000, 0x200, 0x100)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "filesz > memsz");
+    let b = make_elf(0x4000_0000, 56, 64, &[(1, 0x9000, 0x4000_0000, 0x100, 0x100)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "segment past EOF");
+    let b = make_elf(0x4000_0000, 56, 64, &[(1, u64::MAX - 8, 0x4000_0000, 0x100, 0x100)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "offset overflow");
+    let mut big = make_elf(0x4000_0000, 56, 64, &[(1, 0x1000, 0x4000_0000, 0x10, 0x100)], 0x1100);
+    big.resize(elfload::MAX_ELF_SIZE + 1, 0);
+    assert!(elfload::parse_elf(&big).is_err(), "> 4 MiB file");
+    let b = make_elf(0x4000_0000, 56, 64, &[(0, 0, 0, 0, 0)], 0x1100);
+    assert!(elfload::parse_elf(&b).is_err(), "no PT_LOAD");
 }

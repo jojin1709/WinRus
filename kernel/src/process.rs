@@ -1025,32 +1025,11 @@ fn lookup_phys(cr3: u64, va: u64) -> Option<u64> {
     }
 }
 
-fn rd_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-fn rd_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-fn rd_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
-    ])
-}
-
 fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
-    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
-        return Err("not an ELF file");
-    }
-    if bytes[4] != 2 || bytes[5] != 1 {
-        return Err("only 64-bit little-endian ELF supported");
-    }
-    if rd_u16(bytes, 18) != 62 {
-        return Err("not an x86_64 ELF");
-    }
-    let entry = rd_u64(bytes, 24);
-    let phoff = rd_u64(bytes, 32) as usize;
-    let phentsize = rd_u16(bytes, 54) as usize;
-    let phnum = rd_u16(bytes, 56) as usize;
+    // Full validation up front (checked arithmetic, entry/range/size
+    // rules) in the pure parser shared with host unit tests.
+    let info = crate::elfload::parse_elf(bytes)?;
+    let entry = info.entry;
     let slot = (0..MAX_PROCS)
         .find(|&i| proc_slot(i).is_none())
         .ok_or("process table full (4)")?;
@@ -1064,78 +1043,100 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
     // kernel's PDPT frame, then clear the user slot (PDPT[1] =
     // VA 0x40000000..0x80000000, unused by the kernel itself).
     let new_cr3 = alloc_zeroed_frame().ok_or("out of frames (pml4)")?;
-    unsafe {
+    // Clone failure before the new PDPT is installed: only the PML4
+    // frame itself needs freeing (free_user_tables would wrongly
+    // walk the shared kernel PDPT at this stage).
+    let clone_ok = unsafe {
         let cur = Cr3::read().0.start_address().as_u64();
         let dst = phys_to_virt(new_cr3) as *mut u64;
         let src = phys_to_virt(cur) as *const u64;
         core::ptr::copy_nonoverlapping(src, dst, 512);
         let e0 = *src;
         if e0 & 1 != 0 {
-            let new_pdpt = match alloc_zeroed_frame() {
-                Some(f) => f,
-                None => return Err("out of frames (pdpt clone)"),
-            };
-            core::ptr::copy_nonoverlapping(
-                phys_to_virt(e0 & 0x000F_FFFF_FFFF_F000) as *const u64,
-                phys_to_virt(new_pdpt) as *mut u64,
-                512,
-            );
-            // Ring-3 access requires USER (and here WRITABLE) at
-            // every level; the kernel's own PML4[0] entry lacks USER.
-            *dst = new_pdpt | (e0 & 0xFFF) | 0x6;
-            *(phys_to_virt(new_pdpt) as *mut u64).add(1) = 0;
+            match alloc_zeroed_frame() {
+                Some(new_pdpt) => {
+                    core::ptr::copy_nonoverlapping(
+                        phys_to_virt(e0 & 0x000F_FFFF_FFFF_F000) as *const u64,
+                        phys_to_virt(new_pdpt) as *mut u64,
+                        512,
+                    );
+                    // Ring-3 access requires USER (and here WRITABLE) at
+                    // every level; the kernel's own PML4[0] entry lacks USER.
+                    *dst = new_pdpt | (e0 & 0xFFF) | 0x6;
+                    *(phys_to_virt(new_pdpt) as *mut u64).add(1) = 0;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            true
         }
+    };
+    if !clone_ok {
+        crate::memory::free_frame(PhysFrame::containing_address(PhysAddr::new(new_cr3)));
+        return Err("out of frames (pdpt clone)");
     }
     let mut ranges: Vec<(u64, u64)> = Vec::new();
-    let mut any_load = false;
-    for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if ph + 56 > bytes.len() {
-            return Err("truncated program headers");
-        }
-        let p_type = rd_u32(bytes, ph);
-        if p_type != 1 {
-            continue; // PT_LOAD only
-        }
-        let p_offset = rd_u64(bytes, ph + 8) as usize;
-        let p_vaddr = rd_u64(bytes, ph + 16);
-        let p_filesz = rd_u64(bytes, ph + 32);
-        let p_memsz = rd_u64(bytes, ph + 40);
-        if p_memsz == 0 || p_vaddr < USER_BASE || p_vaddr + p_memsz > USER_END {
-            return Err("segment outside user range");
-        }
-        if p_offset + p_filesz as usize > bytes.len() {
-            return Err("truncated segment");
-        }
-        any_load = true;
-        let start_page = p_vaddr & !0xFFF;
-        let end_page = (p_vaddr + p_memsz + 0xFFF) & !0xFFF;
-        let mut va = start_page;
-        while va < end_page {
-            let frame = alloc_zeroed_frame().ok_or("out of frames (segment)")?;
-            map_page(new_cr3, va, frame)?;
-            va += 4096;
-        }
-        ranges.push((start_page, end_page));
-        for j in 0..p_filesz {
-            let dest_va = p_vaddr + j;
-            let page = dest_va & !0xFFF;
-            let phys = lookup_phys(new_cr3, page).ok_or("segment mapping lost")?;
-            unsafe {
-                *phys_to_virt(phys + (dest_va - page)) = bytes[p_offset + j as usize];
+    // Load all segments + stack; on ANY error, free the whole new
+    // address space (frames, tables, cloned PDPT, PML4) so a failed
+    // spawn leaks nothing. Segment fields were validated by
+    // elfload::parse_elf with checked arithmetic.
+    let load_result: Result<(), &'static str> = (|| {
+        for seg in &info.segments {
+            let start_page = seg.vaddr & !0xFFF;
+            let seg_end = seg
+                .vaddr
+                .checked_add(seg.memsz)
+                .ok_or("segment address overflow")?;
+            let end_page = seg_end
+                .checked_add(0xFFF)
+                .ok_or("segment address overflow")?
+                & !0xFFF;
+            let mut va = start_page;
+            while va < end_page {
+                let frame = alloc_zeroed_frame().ok_or("out of frames (segment)")?;
+                map_page(new_cr3, va, frame)?;
+                va += 4096;
+            }
+            ranges.push((start_page, end_page));
+            // Copy file bytes page-by-page (never byte-at-a-time).
+            let mut done: u64 = 0;
+            while done < seg.filesz {
+                let dest_va = seg.vaddr + done;
+                let page = dest_va & !0xFFF;
+                let phys = lookup_phys(new_cr3, page).ok_or("segment mapping lost")?;
+                let in_page = dest_va - page;
+                let chunk = (4096 - in_page).min(seg.filesz - done);
+                let src_off = seg
+                    .offset
+                    .checked_add(done)
+                    .ok_or("segment offset overflow")? as usize;
+                if src_off.checked_add(chunk as usize).map_or(true, |e| e > bytes.len()) {
+                    return Err("truncated segment");
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(src_off),
+                        phys_to_virt(phys + in_page) as *mut u8,
+                        chunk as usize,
+                    );
+                }
+                done += chunk;
             }
         }
+        // User stack.
+        let stack_lo = STACK_TOP - STACK_PAGES * 4096;
+        for i in 0..STACK_PAGES {
+            let frame = alloc_zeroed_frame().ok_or("out of frames (stack)")?;
+            map_page(new_cr3, stack_lo + i * 4096, frame)?;
+        }
+        ranges.push((stack_lo, STACK_TOP));
+        Ok(())
+    })();
+    if let Err(e) = load_result {
+        free_user_tables(new_cr3);
+        return Err(e);
     }
-    if !any_load {
-        return Err("ELF has no loadable segments");
-    }
-    // User stack.
-    let stack_lo = STACK_TOP - STACK_PAGES * 4096;
-    for i in 0..STACK_PAGES {
-        let frame = alloc_zeroed_frame().ok_or("out of frames (stack)")?;
-        map_page(new_cr3, stack_lo + i * 4096, frame)?;
-    }
-    ranges.push((stack_lo, STACK_TOP));
     // Kernel stack for this process (fault/syscall entry via TSS).
     // Owned by the Process and freed on reap (was Box::leak'ed).
     let kstack: alloc::boxed::Box<[u8]> = alloc::vec![0u8; 64 * 1024].into_boxed_slice();
