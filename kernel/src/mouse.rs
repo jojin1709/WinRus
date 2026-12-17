@@ -9,21 +9,27 @@ static mut PACKET: [u8; 3] = [0; 3];
 static mut PACKET_LEN: usize = 0;
 static mut BUTTONS: u8 = 0;
 
+/// Called from the IRQ12 handler via on_byte: translate the raw
+/// packet and queue it for the main loop. No WM/display work here.
 fn handle_packet(b0: u8, b1: u8, b2: u8) {
     let dx = b1 as i8 as i32;
     // PS/2 reports positive Y as "up"; the framebuffer grows downwards.
     let dy = -(b2 as i8 as i32);
     let buttons = b0 & 0x07;
+    crate::wm::push_mouse_packet(dx, dy, buttons);
+}
 
+/// Main-loop dispatch of one queued packet: WM handling + logging.
+pub fn dispatch_packet(dx: i32, dy: i32, buttons: u8) {
     let prev = unsafe { *core::ptr::addr_of!(BUTTONS) };
     unsafe { *core::ptr::addr_of_mut!(BUTTONS) = buttons };
 
     let (x, y) = crate::wm::on_mouse_packet(dx, dy, buttons);
-    if dx != 0 || dy != 0 {
+    if crate::serial::VERBOSE && (dx != 0 || dy != 0) {
         serial_println!("MOUSE dx={dx} dy={dy} buttons=0b{buttons:03b} cursor=({x},{y})");
     }
 
-    if buttons != prev {
+    if crate::serial::VERBOSE && buttons != prev {
         let names: [(u8, &str, &'static str, &'static str); 3] = [
             (0x01, "LEFT", "LEFT CLICK PRESS", "LEFT CLICK RELEASE"),
             (0x02, "RIGHT", "RIGHT CLICK PRESS", "RIGHT CLICK RELEASE"),

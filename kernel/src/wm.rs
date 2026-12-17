@@ -171,6 +171,7 @@ pub enum WinKind {
     ImageViewer,
     Minesweeper,
     UserApp,
+    Browser,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -185,13 +186,14 @@ enum MenuAction {
     OpenCalculator,
     OpenPaint,
     OpenMinesweeper,
+    OpenBrowser,
     Separator,
     Restart,
     Shutdown,
 }
 
 /// Left column ("Pinned"): launch entries, filtered by the search box.
-const PINNED_ITEMS: [(&str, MenuAction); 10] = [
+const PINNED_ITEMS: [(&str, MenuAction); 11] = [
     ("Text Window", MenuAction::OpenText),
     ("Terminal", MenuAction::OpenTerminal),
     ("Files", MenuAction::OpenExplorer),
@@ -202,6 +204,7 @@ const PINNED_ITEMS: [(&str, MenuAction); 10] = [
     ("Calculator", MenuAction::OpenCalculator),
     ("Paint", MenuAction::OpenPaint),
     ("Minesweeper", MenuAction::OpenMinesweeper),
+    ("Browser", MenuAction::OpenBrowser),
 ];
 
 /// Right column: places first, then system actions (always visible).
@@ -251,6 +254,7 @@ fn action_kind(action: MenuAction) -> Option<WinKind> {
         MenuAction::OpenCalculator => Some(WinKind::Calculator),
         MenuAction::OpenPaint => Some(WinKind::Paint),
         MenuAction::OpenMinesweeper => Some(WinKind::Minesweeper),
+        MenuAction::OpenBrowser => Some(WinKind::Browser),
         _ => None,
     }
 }
@@ -285,6 +289,7 @@ impl Window {
             WinKind::ImageViewer => ("Image Viewer", 240, 110, 640, 440),
             WinKind::Minesweeper => ("Minesweeper", 330, 140, 380, 420),
             WinKind::UserApp => ("User App", 300, 140, 560, 360),
+            WinKind::Browser => ("Browser", 140, 80, 760, 520),
         };
         Window {
             id,
@@ -449,10 +454,31 @@ pub struct WindowManager {
     login_field: u8,
     login_msg: String,
     login_reset_armed: bool,
-    cp_field: Option<usize>,
+    cp_field: Option<usize>, // 0=user, 1=new password, 2=current password
     cp_user_buf: String,
     cp_pass_buf: String,
+    cp_cur_buf: String,
     cp_msg: String,
+    // Stage 16.5 item 8: growing login backoff.
+    login_failures: u32,
+    login_blocked_until: u32, // unix seconds
+    // Browser state (Stage 16): single window, plain HTTP only.
+    browser_url: String,
+    browser_lines: Vec<String>,
+    browser_links: Vec<(String, String)>,
+    browser_scroll: usize,
+    browser_status: String,
+    browser_addr_focus: bool,
+    browser_addr_sel: bool,
+    // Deferred work for the main loop (never block in IRQ context):
+    // terminal commands queued on Enter, browser loads queued on
+    // Go/link click. Drained by service_pending().
+    term_pending: Vec<String>,
+    browser_pending: Option<String>,
+    in_service_pending: bool,
+    // Output of reaped user processes, kept for their windows after
+    // the process slot/page tables/stack have been freed (Stage 16.5).
+    exited_outputs: Vec<(u32, Vec<String>)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -571,7 +597,25 @@ impl WindowManager {
             cp_field: None,
             cp_user_buf: String::new(),
             cp_pass_buf: String::new(),
+            cp_cur_buf: String::new(),
+            login_failures: 0,
+            login_blocked_until: 0,
             cp_msg: String::new(),
+            browser_url: String::new(),
+            browser_lines: alloc::vec![
+                String::from("Type a URL in the address bar and press Enter."),
+                String::from("Plain HTTP only - HTTPS is not supported yet."),
+                String::from("Click the address bar to edit; click a link below a page to follow it."),
+            ],
+            browser_links: Vec::new(),
+            browser_scroll: 0,
+            browser_status: String::from("Ready (plain HTTP only, no HTTPS yet)"),
+            browser_addr_focus: true,
+            browser_addr_sel: false,
+            term_pending: Vec::new(),
+            browser_pending: None,
+            in_service_pending: false,
+            exited_outputs: Vec::new(),
         };
         // Load the persisted wallpaper theme (Stage 11): written by
         // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
@@ -1165,13 +1209,30 @@ fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
             } else {
                 d.draw_text((pr.0 + 12).max(0) as usize, (pr.1 + 7).max(0) as usize, &masked, PAPER, 2);
             }
-            let br = cp_acct_btn_rect(win);
+            if has_acct {
+                // Stage 16.5 item 8: current password required to
+                // change it (field 2).
+                d.draw_text(mx.max(0) as usize, (cy + 196).max(0) as usize, "Current password", DIM, 1);
+                let cr = cp_acct_cur_rect(win);
+                d.fill_rounded_rect(cr.0.max(0) as usize, cr.1.max(0) as usize, cr.2 as usize, cr.3 as usize, 7, if wm.cp_field == Some(2) { (30, 44, 74) } else { (12, 16, 26) });
+                if wm.cp_field == Some(2) {
+                    d.outline_rect(cr.0.max(0) as usize, cr.1.max(0) as usize, cr.2 as usize, cr.3 as usize, ACCENT, 1);
+                }
+                let cur_masked: String = "*".repeat(wm.cp_cur_buf.chars().count());
+                if cur_masked.is_empty() {
+                    d.draw_text((cr.0 + 12).max(0) as usize, (cr.1 + 8).max(0) as usize, "current password", DIM, 1);
+                } else {
+                    d.draw_text((cr.0 + 12).max(0) as usize, (cr.1 + 7).max(0) as usize, &cur_masked, PAPER, 2);
+                }
+            }
+            let br = cp_acct_btn_rect(win, has_acct);
             d.fill_rounded_rect(br.0.max(0) as usize, br.1.max(0) as usize, br.2 as usize, br.3 as usize, 8, ACCENT);
             let blabel = if has_acct { "Change password" } else { "Create account" };
             let btw = (blabel.len() * 13) as i32;
             d.draw_text((br.0 + (br.2 - btw) / 2).max(0) as usize, (br.1 + 9).max(0) as usize, blabel, (24, 18, 6), 2);
             if !wm.cp_msg.is_empty() {
-                d.draw_text(mx.max(0) as usize, (cy + 252).max(0) as usize, &wm.cp_msg, DIM, 1);
+                let my = if has_acct { cy + 316 } else { cy + 252 };
+                d.draw_text(mx.max(0) as usize, my.max(0) as usize, &wm.cp_msg, DIM, 1);
             }
         }
     }
@@ -1185,9 +1246,14 @@ fn cp_acct_pass_rect(win: &Window) -> (i32, i32, i32, i32) {
     let (cx, cy, _, _) = win.client_rect();
     (cx + 156, cy + 156, 320, 32)
 }
-fn cp_acct_btn_rect(win: &Window) -> (i32, i32, i32, i32) {
+fn cp_acct_cur_rect(win: &Window) -> (i32, i32, i32, i32) {
     let (cx, cy, _, _) = win.client_rect();
-    (cx + 156, cy + 204, 220, 36)
+    (cx + 156, cy + 212, 320, 32)
+}
+fn cp_acct_btn_rect(win: &Window, has_acct: bool) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    let y = if has_acct { cy + 260 } else { cy + 204 };
+    (cx + 156, y, 220, 36)
 }
 
 fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
@@ -1204,7 +1270,7 @@ fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
             return;
         }
         let salt = make_salt();
-        let hash = crate::sha256::kdf(&salt, wm.cp_pass_buf.as_bytes(), LOGIN_ROUNDS);
+        let hash = crate::sha256::pbkdf2_hmac_sha256(wm.cp_pass_buf.as_bytes(), &salt, LOGIN_ROUNDS);
         match save_account(&user, &salt, &hash) {
             Ok(()) => {
                 wm.login_account = user.clone();
@@ -1226,10 +1292,21 @@ fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
             compose(d, wm);
             return;
         };
-        let hash = crate::sha256::kdf(&acct.salt, wm.cp_pass_buf.as_bytes(), LOGIN_ROUNDS);
-        match save_account(&acct.user, &acct.salt, &hash) {
+        // Stage 16.5 item 8: changing the password requires the
+        // CURRENT password (verified before anything is saved).
+        if !acct_password_ok(&acct, wm.cp_cur_buf.as_bytes()) {
+            wm.cp_msg = String::from("Current password incorrect");
+            wm.cp_cur_buf.clear();
+            serial_println!("WM account change denied (bad current password)");
+            compose(d, wm);
+            return;
+        }
+        let salt = make_salt();
+        let hash = crate::sha256::pbkdf2_hmac_sha256(wm.cp_pass_buf.as_bytes(), &salt, LOGIN_ROUNDS);
+        match save_account(&acct.user, &salt, &hash) {
             Ok(()) => {
                 wm.cp_pass_buf.clear();
+                wm.cp_cur_buf.clear();
                 wm.cp_field = None;
                 wm.cp_msg = String::from("Password changed");
                 serial_println!("WM account password changed");
@@ -1263,7 +1340,12 @@ fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
             compose(d, wm);
             return;
         }
-        if in_rect(x, y, cp_acct_btn_rect(&win)) {
+        if !wm.login_account.is_empty() && in_rect(x, y, cp_acct_cur_rect(&win)) {
+            wm.cp_field = Some(2);
+            compose(d, wm);
+            return;
+        }
+        if in_rect(x, y, cp_acct_btn_rect(&win, !wm.login_account.is_empty())) {
             cp_account_submit(d, wm);
             return;
         }
@@ -2109,7 +2191,12 @@ fn mine_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
 
 // ---------------------------------------------- login screen (Stage 12)
 
-const LOGIN_ROUNDS: usize = 1000;
+// Stage 16.5 item 8: PBKDF2-HMAC-SHA256 with >= 10000 rounds for
+// new/changed passwords. Legacy user.cfg files (no rounds= line)
+// were hashed with the old iterated SHA-256 KDF at 1000 rounds and
+// are still verified that way (load_account marks them legacy).
+const LOGIN_ROUNDS: usize = 10000;
+const LEGACY_ROUNDS: usize = 1000;
 
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::new();
@@ -2138,6 +2225,23 @@ struct Account {
     user: String,
     salt: Vec<u8>,
     hash: [u8; 32],
+    rounds: usize,
+    pbkdf2: bool, // false = legacy pre-16.5 iterated-SHA256 KDF
+}
+
+/// Constant-time password verification against a loaded account
+/// (PBKDF2 for current files, legacy KDF for old ones).
+fn acct_password_ok(acct: &Account, password: &[u8]) -> bool {
+    let digest = if acct.pbkdf2 {
+        crate::sha256::pbkdf2_hmac_sha256(password, &acct.salt, acct.rounds)
+    } else {
+        crate::sha256::kdf(&acct.salt, password, acct.rounds)
+    };
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= digest[i] ^ acct.hash[i];
+    }
+    diff == 0
 }
 
 fn load_account() -> Option<Account> {
@@ -2148,6 +2252,7 @@ fn load_account() -> Option<Account> {
     let mut user = String::new();
     let mut salt: Vec<u8> = Vec::new();
     let mut hash: Option<Vec<u8>> = None;
+    let mut rounds: Option<usize> = None;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("user=") {
             user = String::from(v.trim());
@@ -2155,6 +2260,8 @@ fn load_account() -> Option<Account> {
             salt = hex_decode(v.trim())?;
         } else if let Some(v) = line.strip_prefix("hash=") {
             hash = hex_decode(v.trim());
+        } else if let Some(v) = line.strip_prefix("rounds=") {
+            rounds = v.trim().parse().ok();
         }
     }
     let hv = hash?;
@@ -2163,7 +2270,12 @@ fn load_account() -> Option<Account> {
     }
     let mut h = [0u8; 32];
     h.copy_from_slice(&hv);
-    Some(Account { user, salt, hash: h })
+    // No rounds= line: legacy iterated-SHA256 file (1000 rounds).
+    let (rounds, pbkdf2) = match rounds {
+        Some(r) if r > 0 => (r, true),
+        _ => (LEGACY_ROUNDS, false),
+    };
+    Some(Account { user, salt, hash: h, rounds, pbkdf2 })
 }
 
 fn save_account(user: &str, salt: &[u8], hash: &[u8; 32]) -> Result<(), &'static str> {
@@ -2175,25 +2287,42 @@ fn save_account(user: &str, salt: &[u8], hash: &[u8; 32]) -> Result<(), &'static
         Some(i) => i,
         None => crate::fs::create(cfg, "user.cfg", false)?,
     };
-    let content = alloc::format!("user={user}\nsalt={}\nhash={}\n", hex_encode(salt), hex_encode(hash));
+    let content = alloc::format!(
+        "user={user}\nsalt={}\nhash={}\nrounds={LOGIN_ROUNDS}\n",
+        hex_encode(salt),
+        hex_encode(hash)
+    );
     crate::fs::write_file(file, content.as_bytes())
 }
 
 fn make_salt() -> Vec<u8> {
+    // Stage 16.5 item 8: salt entropy from TSC mixed with RTC
+    // date/time (the previous RTC-only xorshift was predictable
+    // within a second's resolution).
+    let tsc: u64;
+    unsafe {
+        let lo: u64;
+        let hi: u64;
+        core::arch::asm!("rdtsc", out("rax") lo, out("rdx") hi, options(nomem, nostack));
+        tsc = (hi << 32) | lo;
+    }
     let dt = rtc::read();
-    let mut state = (dt.sec as u32)
-        .wrapping_add((dt.min as u32) << 8)
-        .wrapping_add((dt.hour as u32) << 16)
-        .wrapping_add((dt.day as u32) << 24)
-        .wrapping_add((dt.month as u32) << 4)
-        .wrapping_add((dt.year as u32).wrapping_mul(7919))
-        .wrapping_add(0x2545F491);
+    let rtc_mix = ((rtc::unix_seconds() as u64) << 32)
+        ^ ((dt.year as u64) << 40)
+        ^ ((dt.month as u64) << 44)
+        ^ ((dt.day as u64) << 48)
+        ^ ((dt.hour as u64) << 52)
+        ^ ((dt.min as u64) << 56)
+        ^ (dt.sec as u64);
+    let mut state = tsc ^ rtc_mix.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
     let mut out: Vec<u8> = Vec::new();
     while out.len() < 16 {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        out.extend_from_slice(&state.to_le_bytes());
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        out.extend_from_slice(&v.to_le_bytes());
     }
     out.truncate(16);
     out
@@ -2257,6 +2386,17 @@ fn draw_login(d: &mut Display, wm: &WindowManager) {
 }
 
 fn attempt_login(d: &mut Display, wm: &mut WindowManager) {
+    // Stage 16.5 item 8: growing delay after wrong attempts.
+    // Failures #1,#2,#3... block for 5s,10s,20s,40s, then 60s cap.
+    let now = rtc::unix_seconds();
+    if now < wm.login_blocked_until {
+        let wait = wm.login_blocked_until - now;
+        wm.login_pass_buf.clear();
+        wm.login_msg = alloc::format!("Too many wrong attempts - wait {wait}s");
+        serial_println!("WM login blocked ({wait}s remaining)");
+        compose(d, wm);
+        return;
+    }
     let Some(acct) = load_account() else {
         // No account on disk: nothing to verify against.
         wm.login_active = false;
@@ -2264,21 +2404,25 @@ fn attempt_login(d: &mut Display, wm: &mut WindowManager) {
         compose(d, wm);
         return;
     };
-    let digest = crate::sha256::kdf(&acct.salt, wm.login_pass_buf.as_bytes(), LOGIN_ROUNDS);
     let user_ok = wm.login_user_buf == acct.user;
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= digest[i] ^ acct.hash[i];
-    }
-    if user_ok && diff == 0 {
+    let pass_ok = acct_password_ok(&acct, wm.login_pass_buf.as_bytes());
+    if user_ok && pass_ok {
         wm.login_active = false;
         wm.login_pass_buf.clear();
         wm.login_msg.clear();
+        wm.login_failures = 0;
+        wm.login_blocked_until = 0;
         serial_println!("WM login success '{}'", acct.user);
     } else {
         wm.login_pass_buf.clear();
-        wm.login_msg = String::from("Incorrect user name or password");
-        serial_println!("WM login failed");
+        wm.login_failures += 1;
+        let shift = (wm.login_failures - 1).min(3);
+        let delay = (5u32 << shift).min(60);
+        wm.login_blocked_until = now + delay;
+        wm.login_msg = alloc::format!(
+            "Incorrect user name or password (wait {delay}s)"
+        );
+        serial_println!("WM login failed (attempt {}, delay {delay}s)", wm.login_failures);
     }
     compose(d, wm);
 }
@@ -2550,6 +2694,329 @@ pub fn on_alt_release() {
     });
 }
 
+// ------------------------------------------------------------ Browser
+// Plain-HTTP text browser (Stage 16): stripped text + clickable
+// numbered links. No TLS - https:// URLs are refused with a clear
+// message (never a dead button: Go/Enter report the failure).
+
+const BROWSER_BODY_Y: i32 = 64; // body text starts this far below client top
+const BROWSER_LINE_H: i32 = 19;
+
+fn resolve_url(base: &str, href: &str) -> String {
+    if href.starts_with("http://") || href.starts_with("https://") {
+        return href.to_string();
+    }
+    let after = base.strip_prefix("http://").unwrap_or(base);
+    let authority = after.split('/').next().unwrap_or("");
+    if let Some(rest) = href.strip_prefix('/') {
+        return alloc::format!("http://{authority}/{rest}");
+    }
+    match base.rfind('/') {
+        Some(i) => alloc::format!("{}{href}", &base[..=i]),
+        None => alloc::format!("http://{authority}/{href}"),
+    }
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(stripped) = tail.strip_prefix("&amp;") {
+            out.push('&');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&lt;") {
+            out.push('<');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&gt;") {
+            out.push('>');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&quot;") {
+            out.push('"');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&#39;") {
+            out.push('\'');
+            rest = stripped;
+        } else if let Some(stripped) = tail.strip_prefix("&nbsp;") {
+            out.push(' ');
+            rest = stripped;
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn html_to_lines(html: &str, base_url: &str) -> (Vec<String>, Vec<(String, String)>) {
+    // Links first: <a href="...">text</a> (simple scan, case-sensitive
+    // on lowercase tag names as served by typical test servers).
+    let mut links: Vec<(String, String)> = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut search = 0usize;
+    while let Some(rel) = lower[search..].find("<a") {
+        let lt = search + rel;
+        let Some(gt_rel) = lower[lt..].find('>') else { break };
+        let gt = lt + gt_rel;
+        let tag = &lower[lt..gt];
+        if let Some(hrel) = tag.find("href") {
+            let after = &html[lt..gt][hrel + 4..];
+            let after = after.trim_start_matches([' ', '=']);
+            let (href, _consumed) = if let Some(stripped) = after.strip_prefix('"') {
+                match stripped.find('"') {
+                    Some(e) => (&stripped[..e], e + 1),
+                    None => ("", 0),
+                }
+            } else if let Some(stripped) = after.strip_prefix('\'') {
+                match stripped.find('\'') {
+                    Some(e) => (&stripped[..e], e + 1),
+                    None => ("", 0),
+                }
+            } else {
+                (after.split_whitespace().next().unwrap_or(""), 0)
+            };
+            if !href.is_empty() {
+                // Link text: up to the next '<'.
+                let text_start = gt + 1;
+                let text_end = html[text_start..].find('<').map(|p| text_start + p).unwrap_or(html.len());
+                let raw_text = &html[text_start..text_end];
+                let label = decode_entities(raw_text).split_whitespace().collect::<Vec<_>>().join(" ");
+                let label = if label.is_empty() { href.to_string() } else { label };
+                links.push((label, resolve_url(base_url, href)));
+            }
+        }
+        search = gt + 1;
+    }
+    // Text: strip tags, block tags become line breaks, and the
+    // contents of <style>/<script> are skipped entirely.
+    let mut text = String::with_capacity(html.len());
+    let bytes = html.as_bytes();
+    let lower = html.to_ascii_lowercase();
+    let mut i = 0usize;
+    let mut skip_tag: Option<&str> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < bytes.len() && bytes[j] != b'>' {
+                j += 1;
+            }
+            let tag_inner = &lower[name_start..j.min(lower.len())];
+            let closing = tag_inner.starts_with('/');
+            let tag_name = tag_inner.trim_start_matches('/').split_whitespace().next().unwrap_or("");
+            if closing {
+                if skip_tag == Some(tag_name) {
+                    skip_tag = None;
+                }
+            } else if tag_name == "style" || tag_name == "script" {
+                skip_tag = Some(if tag_name == "style" { "style" } else { "script" });
+            }
+            if skip_tag.is_none()
+                && matches!(tag_name, "p" | "div" | "br" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "li" | "tr" | "blockquote" | "title")
+            {
+                text.push('\n');
+            }
+            i = if j < bytes.len() { j + 1 } else { bytes.len() };
+        } else if skip_tag.is_some() {
+            i += 1;
+        } else {
+            // Copy one UTF-8 char.
+            let ch_len = utf8_len(bytes[i]);
+            let end = (i + ch_len).min(bytes.len());
+            text.push_str(&html[i..end]);
+            i = end;
+        }
+    }
+    let text = decode_entities(&text);
+    // Split + collapse whitespace + word-wrap to ~84 columns.
+    let mut lines: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let collapsed = raw_line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            continue;
+        }
+        let mut cur = String::new();
+        for word in collapsed.split(' ') {
+            if cur.is_empty() {
+                cur = word.to_string();
+            } else if cur.chars().count() + 1 + word.chars().count() <= 84 {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                lines.push(core::mem::take(&mut cur));
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::from("(empty page)"));
+    }
+    (lines, links)
+}
+
+fn utf8_len(first: u8) -> usize {
+    if first < 0x80 {
+        1
+    } else if first >> 5 == 0b110 {
+        2
+    } else if first >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Queue a browser load for the main loop (never block in IRQ).
+fn queue_browser_load(wm: &mut WindowManager, url: String) {
+    wm.browser_status = alloc::format!("Loading {url} ...");
+    wm.browser_pending = Some(url);
+}
+
+fn browser_load(wm: &mut WindowManager, raw: &str) {
+    let mut url = raw.trim().to_string();
+    if url.is_empty() {
+        return;
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        url = alloc::format!("http://{url}");
+    }
+    if url.starts_with("https://") {
+        wm.browser_status = String::from("HTTPS is not supported yet (plain HTTP only)");
+        wm.browser_lines = alloc::vec![
+            alloc::format!("Cannot open {url}:"),
+            String::from("WinRus has no TLS support yet - try an http:// address instead."),
+        ];
+        wm.browser_links.clear();
+        wm.browser_scroll = 0;
+        serial_println!("BROWSER: https unsupported {url}");
+        return;
+    }
+    wm.browser_status = alloc::format!("Loading {url} ...");
+    let mut cur = url;
+    for _ in 0..5 {
+        match crate::net::http_get(&cur) {
+            Ok(resp) => {
+                if (300..400).contains(&(resp.status as i32)) {
+                    if let Some(loc) = resp.location.clone() {
+                        cur = resolve_url(&cur, &loc);
+                        continue;
+                    }
+                }
+                let (lines, links) = html_to_lines(&String::from_utf8_lossy(&resp.body), &cur);
+                let nlines = lines.len();
+                let nlinks = links.len();
+                wm.browser_lines = lines;
+                wm.browser_links = links;
+                wm.browser_scroll = 0;
+                wm.browser_url = cur.clone();
+                wm.browser_status = alloc::format!("{} - {} bytes (plain HTTP)", resp.status, resp.body.len());
+                serial_println!("BROWSER: loaded {cur} status={} lines={nlines} links={nlinks}", resp.status);
+                return;
+            }
+            Err(e) => {
+                wm.browser_lines = alloc::vec![
+                    alloc::format!("Failed to load {cur}"),
+                    alloc::format!("{e}"),
+                ];
+                wm.browser_links.clear();
+                wm.browser_scroll = 0;
+                wm.browser_status = String::from("Load failed");
+                serial_println!("BROWSER: failed {cur} ({e})");
+                return;
+            }
+        }
+    }
+    wm.browser_status = String::from("Too many redirects");
+    wm.browser_lines = alloc::vec![String::from("Too many redirects (gave up after 5).")];
+    wm.browser_links.clear();
+    wm.browser_scroll = 0;
+}
+
+fn draw_browser_content(d: &mut Display, wm: &mut WindowManager, win: &Window) {
+    let (cx, cy, cw, ch) = win.client_rect();
+    d.fill_rect(cx as usize, cy as usize, cw as usize, ch as usize, (242, 245, 250));
+    let ink_dim = (90, 100, 120);
+    // Address bar + Go button.
+    let bar_w = (cw - 104).max(40) as usize;
+    let border = if wm.browser_addr_focus { BORDER_ACTIVE } else { (170, 178, 190) };
+    d.fill_rounded_rect((cx + 7) as usize, (cy + 7) as usize, bar_w + 2, 30, 6, border);
+    d.fill_rounded_rect((cx + 8) as usize, (cy + 8) as usize, bar_w, 28, 6, WHITE);
+    let mut shown = wm.browser_url.clone();
+    if shown.is_empty() {
+        d.draw_text((cx + 16) as usize, (cy + 14) as usize, "http://example.com", ink_dim, 1);
+    } else {
+        if wm.browser_addr_focus {
+            shown.push('_');
+        }
+        d.draw_text((cx + 16) as usize, (cy + 14) as usize, &shown, (20, 24, 32), 1);
+    }
+    let go_x = cx + cw - 88;
+    d.fill_rounded_rect(go_x as usize, (cy + 8) as usize, 80, 28, 6, ACCENT);
+    d.draw_text((go_x + 28) as usize, (cy + 13) as usize, "Go", PAPER, 2);
+    d.draw_text((cx + 10) as usize, (cy + 42) as usize, &wm.browser_status, ink_dim, 1);
+    // Body rows: text lines, then an optional Links section.
+    let body_top = cy + BROWSER_BODY_Y;
+    let max_rows = (((cy + ch) - body_top) / BROWSER_LINE_H).max(0) as usize;
+    let total_rows = wm.browser_lines.len() + if wm.browser_links.is_empty() { 0 } else { 1 + wm.browser_links.len() };
+    let scroll = wm.browser_scroll.min(total_rows.saturating_sub(1));
+    for i in 0..max_rows {
+        let row = scroll + i;
+        if row >= total_rows {
+            break;
+        }
+        let y = body_top + (i as i32) * BROWSER_LINE_H;
+        if row < wm.browser_lines.len() {
+            d.draw_text((cx + 10) as usize, y as usize, &wm.browser_lines[row], (20, 24, 32), 1);
+        } else if row == wm.browser_lines.len() {
+            d.draw_text((cx + 10) as usize, y as usize, "Links:", (30, 90, 200), 1);
+        } else {
+            let li = row - wm.browser_lines.len() - 1;
+            if li < wm.browser_links.len() {
+                let label = alloc::format!("[{}] {}", li + 1, wm.browser_links[li].0);
+                d.draw_text((cx + 10) as usize, y as usize, &label, (30, 90, 200), 1);
+            }
+        }
+    }
+}
+
+fn browser_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Browser).cloned() else { return };
+    let (cx, cy, cw, _ch) = win.client_rect();
+    let go_x = cx + cw - 88;
+    if x >= go_x && x < go_x + 80 && y >= cy + 8 && y < cy + 36 {
+        let url = wm.browser_url.clone();
+        queue_browser_load(wm, url);
+        compose(d, wm);
+        return;
+    }
+    if y >= cy + 8 && y < cy + 36 && x < go_x {
+        wm.browser_addr_focus = true;
+        wm.browser_addr_sel = true;
+        compose(d, wm);
+        return;
+    }
+    wm.browser_addr_focus = false;
+    wm.browser_addr_sel = false;
+    let body_top = cy + BROWSER_BODY_Y;
+    if y >= body_top && !wm.browser_links.is_empty() {
+        let row = wm.browser_scroll + ((y - body_top) / BROWSER_LINE_H) as usize;
+        if row > wm.browser_lines.len() {
+            let li = row - wm.browser_lines.len() - 1;
+            if li < wm.browser_links.len() {
+                let url = wm.browser_links[li].1.clone();
+                wm.browser_url = url.clone();
+                queue_browser_load(wm, url);
+            }
+        }
+    }
+    compose(d, wm);
+}
+
 fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
     match kind {
         WinKind::Text => {
@@ -2588,6 +3055,15 @@ fn draw_kind_icon(d: &mut Display, kind: WinKind, x: i32, y: i32) {
             d.fill_rect(x as usize, y as usize, 12, 12, (24, 28, 38));
             d.outline_rect(x as usize, y as usize, 12, 12, (120, 255, 190), 1);
             d.draw_text((x + 2) as usize, (y + 2) as usize, ">_", (120, 255, 190), 1);
+        }
+        WinKind::Browser => {
+            // Globe: disc with equator + meridian lines.
+            d.disc(x + 6, y + 6, 6, PAPER);
+            d.disc(x + 6, y + 6, 5, (16, 22, 34));
+            d.line(x, y + 6, x + 12, y + 6, PAPER);
+            d.line(x + 6, y + 1, x + 6, y + 11, PAPER);
+            d.line(x + 3, y + 3, x + 9, y + 9, PAPER);
+            d.line(x + 9, y + 3, x + 3, y + 9, PAPER);
         }
         WinKind::ControlPanel => {
             // Sliders: three tracks with knobs.
@@ -2951,6 +3427,7 @@ fn draw_window(d: &mut Display, wm: &mut WindowManager, win: &Window) {
         WinKind::ImageViewer => draw_image_viewer(d, wm, win),
         WinKind::Minesweeper => draw_minesweeper(d, wm, win),
         WinKind::UserApp => draw_user_app(d, wm, win),
+        WinKind::Browser => draw_browser_content(d, wm, win),
     }
 }
 
@@ -3052,6 +3529,7 @@ fn close_window(wm: &mut WindowManager, id: u32) {
         // Closing a user-app window terminates its process (Stage 14).
         if wm.windows[pos].kind == WinKind::UserApp {
             crate::process::terminate_by_window(id);
+            wm.exited_outputs.retain(|(wid, _)| *wid != id);
         }
         wm.windows.remove(pos);
         serial_println!("WM close id={id}");
@@ -3121,6 +3599,9 @@ fn do_menu_action(d: &mut Display, wm: &mut WindowManager, action: MenuAction) {
         MenuAction::OpenPaint => {
             ensure_paint_canvas(wm);
             open_or_focus(wm, WinKind::Paint);
+        }
+        MenuAction::OpenBrowser => {
+            open_or_focus(wm, WinKind::Browser);
         }
         MenuAction::OpenMinesweeper => {
             ensure_minesweeper(wm);
@@ -3414,6 +3895,10 @@ fn handle_press(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
         if win.kind == WinKind::Calculator {
             calc_client_click(d, wm, x, y);
+            return;
+        }
+        if win.kind == WinKind::Browser {
+            browser_client_click(d, wm, x, y);
             return;
         }
         if win.kind == WinKind::Paint {
@@ -3843,6 +4328,99 @@ fn focused_kind(wm: &WindowManager) -> Option<WinKind> {
         .and_then(|id| wm.windows.iter().find(|w| w.id == id).map(|w| w.kind))
 }
 
+// ------------------------------------------------------- input rings
+// IRQ handlers (keyboard IRQ1, mouse IRQ12) only read the device and
+// push events here; ALL window-manager/display work happens in the
+// main loop (drain_input), never inside an interrupt handler. This
+// removes the freeze class where seconds of compose/font work ran
+// with interrupts off inside IRQ1/IRQ12. Single producer (IRQ) /
+// single consumer (main loop); indices are monotonic so the full
+// check is a wrapping subtraction. Overflow drops newest + counts.
+
+const KBD_RING_SIZE: usize = 256;
+const MOUSE_RING_SIZE: usize = 512;
+static mut KBD_RING: [u8; KBD_RING_SIZE] = [0; KBD_RING_SIZE];
+static mut KBD_HEAD: usize = 0;
+static mut KBD_TAIL: usize = 0;
+static mut MOUSE_RING: [(i32, i32, u8); MOUSE_RING_SIZE] = [(0, 0, 0); MOUSE_RING_SIZE];
+static mut MOUSE_HEAD: usize = 0;
+static mut MOUSE_TAIL: usize = 0;
+static mut INPUT_DROPS: u64 = 0;
+static mut INPUT_DROPS_LOGGED: u64 = 0;
+
+pub fn push_scancode(byte: u8) {
+    unsafe {
+        let head = *core::ptr::addr_of!(KBD_HEAD);
+        let tail = *core::ptr::addr_of!(KBD_TAIL);
+        if head.wrapping_sub(tail) >= KBD_RING_SIZE {
+            *core::ptr::addr_of_mut!(INPUT_DROPS) += 1;
+            return;
+        }
+        (*core::ptr::addr_of_mut!(KBD_RING))[head % KBD_RING_SIZE] = byte;
+        *core::ptr::addr_of_mut!(KBD_HEAD) = head + 1;
+    }
+}
+
+pub fn push_mouse_packet(dx: i32, dy: i32, buttons: u8) {
+    unsafe {
+        let head = *core::ptr::addr_of!(MOUSE_HEAD);
+        let tail = *core::ptr::addr_of!(MOUSE_TAIL);
+        if head.wrapping_sub(tail) >= MOUSE_RING_SIZE {
+            *core::ptr::addr_of_mut!(INPUT_DROPS) += 1;
+            return;
+        }
+        (*core::ptr::addr_of_mut!(MOUSE_RING))[head % MOUSE_RING_SIZE] = (dx, dy, buttons);
+        *core::ptr::addr_of_mut!(MOUSE_HEAD) = head + 1;
+    }
+}
+
+/// Drain queued input events in main-loop context (called from
+/// service_main_duties). Keyboard decoding, WM and display work all
+/// happen here, with interrupts enabled.
+pub fn drain_input() {
+    unsafe {
+        let drops = *core::ptr::addr_of!(INPUT_DROPS);
+        if drops != *core::ptr::addr_of!(INPUT_DROPS_LOGGED) {
+            *core::ptr::addr_of_mut!(INPUT_DROPS_LOGGED) = drops;
+            serial_println!("INPUT: {drops} events dropped (ring full)");
+        }
+    }
+    loop {
+        let byte = unsafe {
+            let tail = *core::ptr::addr_of!(KBD_TAIL);
+            let head = *core::ptr::addr_of!(KBD_HEAD);
+            if tail == head {
+                None
+            } else {
+                let b = (*core::ptr::addr_of!(KBD_RING))[tail % KBD_RING_SIZE];
+                *core::ptr::addr_of_mut!(KBD_TAIL) = tail + 1;
+                Some(b)
+            }
+        };
+        match byte {
+            Some(b) => crate::keyboard::on_scancode(b),
+            None => break,
+        }
+    }
+    loop {
+        let pkt = unsafe {
+            let tail = *core::ptr::addr_of!(MOUSE_TAIL);
+            let head = *core::ptr::addr_of!(MOUSE_HEAD);
+            if tail == head {
+                None
+            } else {
+                let p = (*core::ptr::addr_of!(MOUSE_RING))[tail % MOUSE_RING_SIZE];
+                *core::ptr::addr_of_mut!(MOUSE_TAIL) = tail + 1;
+                Some(p)
+            }
+        };
+        match pkt {
+            Some((dx, dy, buttons)) => crate::mouse::dispatch_packet(dx, dy, buttons),
+            None => break,
+        }
+    }
+}
+
 pub fn on_key_char(ch: char, ctrl: bool) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
@@ -3888,6 +4466,9 @@ pub fn on_key_char(ch: char, ctrl: bool) {
                 }
                 if f == 1 && wm.cp_pass_buf.chars().count() < 32 {
                     wm.cp_pass_buf.push(ch);
+                }
+                if f == 2 && wm.cp_cur_buf.chars().count() < 32 {
+                    wm.cp_cur_buf.push(ch);
                 }
                 compose(d, wm);
                 return;
@@ -3940,6 +4521,25 @@ pub fn on_key_char(ch: char, ctrl: bool) {
                 d.show_cursor(was);
                 d.present();
             }
+            Some(WinKind::Browser) => {
+                if wm.browser_addr_focus {
+                    if wm.browser_addr_sel {
+                        wm.browser_url.clear();
+                        wm.browser_addr_sel = false;
+                    }
+                    if wm.browser_url.chars().count() < 512 {
+                        wm.browser_url.push(ch);
+                    }
+                } else {
+                    match ch {
+                        'j' => wm.browser_scroll = wm.browser_scroll.saturating_add(1),
+                        'k' => wm.browser_scroll = wm.browser_scroll.saturating_sub(1),
+                        ' ' => wm.browser_scroll = wm.browser_scroll.saturating_add(10),
+                        _ => {}
+                    }
+                }
+                compose(d, wm);
+            }
             Some(WinKind::Text) | None => {
                 if wm.text_window().is_none() {
                     serial_println!("KEY dropped: no text window open");
@@ -3976,6 +4576,8 @@ pub fn on_key_backspace() {
             if let Some(f) = wm.cp_field {
                 if f == 0 {
                     wm.cp_user_buf.pop();
+                } else if f == 2 {
+                    wm.cp_cur_buf.pop();
                 } else {
                     wm.cp_pass_buf.pop();
                 }
@@ -4018,6 +4620,17 @@ pub fn on_key_backspace() {
                 term_backspace(d, wm);
                 d.show_cursor(was);
                 d.present();
+            }
+            Some(WinKind::Browser) => {
+                if wm.browser_addr_focus {
+                    if wm.browser_addr_sel {
+                        wm.browser_url.clear();
+                        wm.browser_addr_sel = false;
+                    } else {
+                        wm.browser_url.pop();
+                    }
+                    compose(d, wm);
+                }
             }
             Some(WinKind::Text) | None => {
                 let Some(win) = ensure_text_focused(d, wm) else {
@@ -4071,6 +4684,12 @@ pub fn on_key_enter() {
         }
         if focused_kind(wm) == Some(WinKind::Calculator) {
             calc_press(wm, b'=');
+            compose(d, wm);
+            return;
+        }
+        if focused_kind(wm) == Some(WinKind::Browser) && wm.browser_addr_focus {
+            let url = wm.browser_url.clone();
+            queue_browser_load(wm, url);
             compose(d, wm);
             return;
         }
@@ -4666,9 +5285,23 @@ pub fn user_window_dirty() {
     });
 }
 
-fn draw_user_app(d: &mut Display, _wm: &WindowManager, win: &Window) {
+/// Cache a reaped process's output so its window keeps showing the
+/// final lines (and exit status in the title) after the process
+/// slot, page tables and stacks have been freed (Stage 16.5).
+pub fn cache_user_app_output(window_id: u32, lines: &[String]) {
+    let wm = unsafe { wm_mut() };
+    wm.exited_outputs.retain(|(wid, _)| *wid != window_id);
+    wm.exited_outputs.push((window_id, lines.to_vec()));
+}
+
+fn draw_user_app(d: &mut Display, wm: &WindowManager, win: &Window) {
     let (cx, cy, cw, ch) = win.client_rect();
-    match crate::process::output_for_window(win.id) {
+    match crate::process::output_for_window(win.id).or_else(|| {
+        wm.exited_outputs
+            .iter()
+            .find(|(wid, _)| *wid == win.id)
+            .map(|(_, lines)| (lines.clone(), true))
+    }) {
         None => {
             d.draw_text((cx + 12).max(0) as usize, (cy + 12).max(0) as usize, "(no process)", DIM, 1);
         }
@@ -5155,7 +5788,57 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
     let arg = parts.next().unwrap_or("").trim();
     match name {
         "" => Vec::new(),
-        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk echo clear reboot shutdown".into()],
+        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk ip ping get fill echo clear reboot shutdown".into()],
+        "ip" => {
+            if !crate::net::present() {
+                alloc::vec!["ip: no network interface".into()]
+            } else if crate::net::ensure_ip() {
+                let mac = crate::e1000::mac();
+                let (ip, mask, gw, dns) = crate::net::addrs();
+                let (rx, tx) = crate::net::counters();
+                alloc::vec![
+                    alloc::format!("ip {} mask {}", crate::net::fmt_ip(ip), crate::net::fmt_ip(mask)),
+                    alloc::format!("gateway {} dns {}", crate::net::fmt_ip(gw), crate::net::fmt_ip(dns)),
+                    alloc::format!("mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]),
+                    alloc::format!("frames: rx {rx}, tx {tx}"),
+                ]
+            } else {
+                let (rx, tx) = crate::net::counters();
+                serial_println!("NET: ip has no lease (rx={rx} tx={tx} RDH={})", crate::e1000::rx_rdh());
+                alloc::vec![alloc::format!("ip: DHCP failed (rx {rx}, tx {tx})")]
+            }
+        }
+        "ping" => {
+            if arg.is_empty() {
+                alloc::vec!["usage: ping <ip-or-hostname>".into()]
+            } else if !crate::net::present() {
+                alloc::vec!["ping: no network interface".into()]
+            } else {
+                match crate::net::ping(arg) {
+                    Some(ms) => alloc::vec![alloc::format!("Reply from {arg}: time={ms}ms")],
+                    None => alloc::vec![alloc::format!("ping: no reply from {arg}")],
+                }
+            }
+        }
+        "get" => {
+            if arg.is_empty() {
+                alloc::vec!["usage: get http://host/path".into()]
+            } else if !crate::net::present() {
+                alloc::vec!["get: no network interface".into()]
+            } else {
+                match crate::net::http_get(arg) {
+                    Ok(resp) => {
+                        let text = String::from_utf8_lossy(&resp.body).into_owned();
+                        let mut lines: Vec<String> = alloc::vec![alloc::format!("HTTP {}", resp.status)];
+                        for l in text.lines().take(40) {
+                            lines.push(l.to_string());
+                        }
+                        lines
+                    }
+                    Err(e) => alloc::vec![alloc::format!("get: {e}")],
+                }
+            }
+        }
         "fsck" => {
             let (p, f, e) = crate::fs::run_fsck();
             if p == u32::MAX {
@@ -5267,9 +5950,9 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
         },
         "run" => {
             if arg.is_empty() {
-                alloc::vec!["usage: run <hello|echo|/path/to/elf>".into()]
+                alloc::vec!["usage: run <hello|echo|iotest|/path/to/elf>".into()]
             } else {
-                let r = if arg == "hello" || arg == "echo" {
+                let r = if arg == "hello" || arg == "echo" || arg == "iotest" {
                     crate::process::spawn_embedded(arg)
                 } else {
                     crate::process::spawn_from_file(arg)
@@ -5308,11 +5991,17 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             }
         }
         "echo" => alloc::vec![arg.to_string()],
+        // Debug hook: exercises the Stage 16.5 panic crash screen.
+        "panic" => panic!("deliberate panic from terminal (crash-screen test)"),
         "clear" | "reboot" | "shutdown" => Vec::new(), // handled by caller
         other => alloc::vec![alloc::format!("unknown command: {other} (try 'help')")],
     }
 }
 
+/// Enter pressed in the Terminal (IRQ context): echo handling and
+/// instant commands (clear/reboot/shutdown) run now; everything else
+/// is queued for the main loop (service_pending), so network/file
+/// waits never block inside the keyboard IRQ.
 fn term_execute_enter(d: &mut Display, wm: &mut WindowManager) {
     let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
     let was = d.hide_cursor();
@@ -5340,17 +6029,51 @@ fn term_execute_enter(d: &mut Display, wm: &mut WindowManager) {
         d.show_cursor(was);
         d.present();
         do_shutdown();
-    } else {
-        let outs = exec_command(wm, &trimmed);
-        for line in &outs {
-            serial_println!("TERM-OUT {}", line);
-            term_print_line(wm, line);
-        }
+    } else if !trimmed.is_empty() {
+        wm.term_pending.push(trimmed);
     }
     term_prompt(wm);
     draw_term_grid(d, wm, &win);
     d.show_cursor(was);
     d.present();
+}
+
+/// Run one queued terminal command (main-loop context).
+fn term_exec_queued(d: &mut Display, wm: &mut WindowManager, trimmed: &str) {
+    let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal).cloned() else { return };
+    let was = d.hide_cursor();
+    let outs = exec_command(wm, trimmed);
+    for line in &outs {
+        serial_println!("TERM-OUT {}", line);
+        term_print_line(wm, line);
+    }
+    term_prompt(wm);
+    draw_term_grid(d, wm, &win);
+    d.show_cursor(was);
+    d.present();
+}
+
+/// Drain deferred terminal commands and browser loads. Called from
+/// the main loop (directly and via network waits); the reentrancy
+/// guard keeps nested calls (from a pump inside an exec) from
+/// draining recursively - the outer drain picks the work up.
+pub fn service_pending() {
+    crate::display::with_display(|d| {
+        let wm = unsafe { wm_mut() };
+        if wm.in_service_pending {
+            return;
+        }
+        wm.in_service_pending = true;
+        while !wm.term_pending.is_empty() {
+            let cmd = wm.term_pending.remove(0);
+            term_exec_queued(d, wm, &cmd);
+        }
+        if let Some(url) = wm.browser_pending.take() {
+            browser_load(wm, &url);
+            compose(d, wm);
+        }
+        wm.in_service_pending = false;
+    });
 }
 
 // ------------------------------------------------------------ explorer logic
@@ -5729,31 +6452,48 @@ pub fn tick_second() {
         let was = d.hide_cursor();
         wm.tick_count = wm.tick_count.wrapping_add(1);
         wm.caret_visible = !wm.caret_visible;
-        if let Some(win) = wm.text_window() {
-            if !win.minimized {
-                draw_caret_cell(d, wm, &win);
+        // Caret/prompt redraws only when that window is topmost;
+        // otherwise the blink would paint over windows above it
+        // (e.g. Terminal prompt showing through the Browser).
+        let topmost_kind = wm.windows.iter().rev().find(|w| !w.minimized).map(|w| w.kind);
+        if topmost_kind == Some(WinKind::Text) {
+            if let Some(win) = wm.text_window() {
+                if !win.minimized {
+                    draw_caret_cell(d, wm, &win);
+                }
             }
         }
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal && !w.minimized).cloned() {
-            redraw_term_cmdline(d, wm, &win);
+        if topmost_kind == Some(WinKind::Terminal) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Terminal && !w.minimized).cloned() {
+                redraw_term_cmdline(d, wm, &win);
+            }
         }
         draw_taskbar_clock(d, wm);
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {
-            let (cx, cy, cw, ch) = win.client_rect();
-            d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
-            draw_clock_content(d, &win);
-        }
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel && !w.minimized).cloned() {
-            if wm.cp_section == 0 {
+        // Periodic full-window redraws obey the same occlusion rule:
+        // only the topmost window redraws itself on the tick; buried
+        // windows repaint on focus via compose().
+        if topmost_kind == Some(WinKind::Clock) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::Clock && !w.minimized).cloned() {
                 let (cx, cy, cw, ch) = win.client_rect();
                 d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
-                draw_control_panel(d, wm, &win);
+                draw_clock_content(d, &win);
             }
         }
-        if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::TaskManager && !w.minimized).cloned() {
-            let (cx, cy, cw, ch) = win.client_rect();
-            d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
-            draw_task_manager(d, wm, &win);
+        if topmost_kind == Some(WinKind::ControlPanel) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel && !w.minimized).cloned() {
+                if wm.cp_section == 0 {
+                    let (cx, cy, cw, ch) = win.client_rect();
+                    d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+                    draw_control_panel(d, wm, &win);
+                }
+            }
+        }
+        if topmost_kind == Some(WinKind::TaskManager) {
+            if let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::TaskManager && !w.minimized).cloned() {
+                let (cx, cy, cw, ch) = win.client_rect();
+                d.fill_rect(cx.max(0) as usize, cy.max(0) as usize, cw.max(0) as usize, ch.max(0) as usize, CLIENT_BG);
+                draw_task_manager(d, wm, &win);
+            }
         }
         d.present();
         d.show_cursor(was);

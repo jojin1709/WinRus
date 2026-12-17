@@ -1078,9 +1078,10 @@ impl Display {
 
 pub fn init(front: &'static mut [u8], info: FrameBufferInfo) {
     let (w, h, byte_len) = (info.width, info.height, info.byte_len);
-    crate::serial::with_disabled(|| unsafe {
+    // Boot is single-threaded with interrupts still off; no lock needed.
+    unsafe {
         *addr_of_mut!(DISPLAY) = Some(Display::new(front, info));
-    });
+    }
     serial_println!("display: {w}x{h} double-buffered (back buffer {byte_len} bytes in heap)");
     // Glyphs rasterize lazily on first use and are cached after that
     // (see `glyph`). A full prewarm here made emulated boots take
@@ -1089,7 +1090,14 @@ pub fn init(front: &'static mut [u8], info: FrameBufferInfo) {
 }
 
 pub fn with_display<R>(f: impl FnOnce(&mut Display) -> R) -> Option<R> {
-    crate::serial::with_disabled(|| unsafe { (*addr_of_mut!(DISPLAY)).as_mut().map(f) })
+    // No interrupt disabling: since the input rings refactor, ALL
+    // display work runs in main-loop context (IRQ handlers only
+    // queue input). The previous with_disabled wrapper shut off
+    // timer/keyboard/mouse interrupts for entire composes (tens to
+    // hundreds of ms, seconds under load) and caused the stalls the
+    // watchdog/heartbeat exposed. Fault handlers call display
+    // helpers directly with interrupts already off by the gate.
+    unsafe { (*addr_of_mut!(DISPLAY)).as_mut().map(f) }
 }
 
 /// Exception/panic banner: opaque dark strip + red text, then present.
@@ -1099,6 +1107,30 @@ pub fn banner(msg: &str) {
         let w = (msg.len() * 16 + 32).min(d.width.saturating_sub(24));
         d.fill_rect(12, 12, w, 36, (26, 6, 8));
         d.draw_text(22, 22, msg, RED, 2);
+        d.present();
+    });
+}
+
+/// Stage 16.5 item 6: full-screen kernel crash display in the same
+/// style as `banner` (near-black red background, red title, light
+/// body text). Shows the panic message, RIP/RSP/CR2/CR3, a register
+/// snapshot, and the most recent serial lines. Best-effort: does
+/// nothing if the display was never initialized.
+pub fn crash_screen(lines: &[alloc::string::String]) {
+    let _ = with_display(|d| {
+        let (w, h) = (d.width, d.height);
+        d.fill_rect(0, 0, w, h, (14, 5, 7));
+        d.fill_rect(0, 0, w, 64, (26, 6, 8));
+        d.draw_text(24, 18, "WinRus kernel panic", RED, 2);
+        let mut y = 84usize;
+        for line in lines {
+            if y + 16 > h.saturating_sub(12) {
+                break;
+            }
+            let color = if line.starts_with("PANIC") || line.starts_with("RIP") { RED } else { WHITE };
+            d.draw_text(24, y, line, color, 1);
+            y += 20;
+        }
         d.present();
     });
 }

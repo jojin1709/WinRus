@@ -302,16 +302,78 @@ seconds (ctime/mtime per entry, shown by Terminal `ls`).
 
 ## Stage 16 — Networking and a simple text web browser
 
-- [ ] NIC driver for a QEMU-emulated NIC (e.g. e1000 or virtio-net):
+Status: implemented and tested on branch `stage16-networking`.
+Proof: `cargo run -- test16` ALL PASS (e1000 link+MAC, DHCP lease
+10.0.2.15, ping 10.0.2.2, HTTP GET 200 from a host-local server,
+Browser renders it and follows its link to page 2, DNS resolves
+example.com and the Browser loads it via slirp NAT) plus
+`cargo test` host unit tests for the packet module (10 tests over
+golden pcap packets, incl. malformed/truncated rejection).
+Debugging notes (see the winrus-kernel-debugging skill): e1000
+TX requires TCTL.EN (bit1) — with it clear nothing transmits;
+DHCP REQUEST must use msgtype 3 (5 is ACK) with ciaddr 0 in
+SELECTING; TCP source port is at segment offset 0. Packet
+building/parsing lives in the pure, hardware-free
+`kernel/src/netproto.rs`, shared between kernel and host tests.
+Known limits: plain HTTP only (no TLS, stated in the UI), TCP is
+a simple client (one connection, SYN retries only), no IPv6,
+QEMU user-net only.
+
+- [x] NIC driver for a QEMU-emulated NIC (e1000):
       link up, MAC configuration, frame send/receive.
-- [ ] Minimal network stack: ARP, IPv4, ICMP echo, UDP, TCP client.
-- [ ] DHCP client to obtain an address in QEMU's user-mode network.
-- [ ] Text web browser app: fetch `http://` pages (no TLS initially,
-      say so plainly), render stripped text with links, follow links
-      with keyboard/mouse.
-- [ ] Ping/echo diagnostics in the Terminal.
-- [ ] Regression + proof (browser renders a page served locally/QEMU
-      user-net host).
+- [x] Minimal network stack: ARP, IPv4, ICMP echo, UDP, TCP client.
+- [x] DHCP client to obtain an address in QEMU's user-mode network.
+- [x] Text web browser app: fetch `http://` pages (no TLS, stated
+      plainly in the UI), render stripped text with links, follow
+      links with the mouse (keyboard: j/k/space scroll).
+- [x] Ping/echo diagnostics in the Terminal (`ping`, `ip`, `get`).
+- [x] Regression + proof (browser renders a page served locally;
+      `cargo test` packet unit tests over golden captures).
+
+## Quality pass: hardening after Stage 16
+
+Status: implemented and tested on branch `stage16-5-hardening`
+(Stage 16.5), one commit per item (`16.5.1`…`16.5.8`).
+Defensive hardening of the process/ELF/syscall/filesystem/paging/
+login surface, with `cargo run -- test165` as the new proof mode
+(7 spawns reaped in one boot; `iotest` app proves syscall rules)
+and host unit tests for the ELF parser and PBKDF2 (15 tests).
+Notes: SMEP/SMAP are enabled only when CPUID reports them (this
+QEMU CPU model reports neither, so both stay off and the boot log
+says so; NXE is on). User pages sharing a page across ELF segments
+merge permissions (tiny apps put text+data on page 0). Legacy
+pre-16.5 password files (no `rounds=` line) still verify via the
+old iterated-SHA-256 KDF at 1000 rounds.
+
+- [x] Reap exited processes: free the slot, the user page-table
+      subtree (PDPT[1] walk) and frames, and the kernel stack;
+      keep the final output/status visible in the window.
+- [x] Checked ELF loading: checked arithmetic everywhere,
+      filesz <= memsz, entry in the user range, phentsize >= 56,
+      4 MiB cap, per-page copies (`kernel/src/elfload.rs`), and
+      full rollback of frames/CR3 on any error.
+- [x] Filesystem guards: entry-index checks on every public
+      function, 16 MiB max file size, crash-safe `write_file`
+      (new extents → extent table → directory → free old), and a
+      re-entrancy guard on `with_fs`.
+- [x] Syscall rules: per-fd read offsets, `open` fails for missing
+      files/directories, and user programs are denied
+      `/.config/*` (lexical + canonical path checks).
+- [x] Interrupts enabled during syscall dispatch (disk/redraw no
+      longer stall the heartbeat or input), with scheduler state
+      touched only after interrupts are disabled again.
+- [x] Full panic crash screen in the original banner style:
+      message, RIP/RSP/CR2/CR3, register snapshot, and the last
+      serial lines (ring buffer in `serial.rs`).
+- [x] Paging hardening: EFER.NXE when supported, NX on user
+      data/stack pages, read-only code pages (per-segment ELF
+      flags), SMEP/SMAP only when CPUID supports them (STAC/CLAC
+      around user-pointer accesses when SMAP is on); boot log
+      states exactly what was enabled.
+- [x] Login hardening: PBKDF2-HMAC-SHA256 at 10000 rounds, salt
+      from TSC mixed with RTC, growing backoff after wrong
+      attempts (5s/10s/20s/40s/60s), and password changes require
+      the current password.
 
 ## Stage 17 — Sound
 

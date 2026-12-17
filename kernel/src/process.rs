@@ -31,6 +31,7 @@ use crate::{serial_println, PHYS_MEMORY_OFFSET};
 
 static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 static ECHO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo.elf"));
+static IOTEST_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/iotest.elf"));
 
 pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_END: u64 = 0x6000_0000;
@@ -84,8 +85,11 @@ pub struct Process {
     exit_code: i64,
     crashed: bool,
     kernel_stack_top: u64,
+    // Owned kernel stack (freed when the slot is reaped; was leaked).
+    kstack: alloc::boxed::Box<[u8]>,
     ranges: Vec<(u64, u64)>,
-    fds: [Option<String>; 4],
+    // (path, per-fd read offset) - Stage 16.5 item 4.
+    fds: [Option<(String, usize)>; 4],
     out_lines: Vec<String>,
     window_id: u32,
     timeslice: u32,
@@ -341,6 +345,7 @@ timer_stub:
     push r13
     push r14
     push r15
+    mov rdi, rsp
     call pit_kernel_tick
     pop r15
     pop r14
@@ -483,10 +488,90 @@ fn enter_and_run(idx: usize) {
     core::hint::black_box(());
 }
 
+const FRAME_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+fn free_frame_phys(phys: u64) {
+    if phys != 0 {
+        crate::memory::free_frame(PhysFrame::containing_address(PhysAddr::new(phys)));
+    }
+}
+
+/// Free a dead process's private page-table subtree: leaf frames,
+/// PT frames, the PD frame, the cloned PDPT frame and the PML4
+/// frame. Only PDPT[1] (VA 0x40000000..0x80000000, the user range)
+/// is walked - every other entry in the cloned tables points at
+/// shared kernel tables that must NOT be freed.
+fn free_user_tables(cr3: u64) {
+    unsafe {
+        let pml4 = phys_to_virt(cr3) as *const u64;
+        let e0 = *pml4;
+        if e0 & 1 != 0 {
+            let pdpt_phys = e0 & FRAME_MASK;
+            let pdpt = phys_to_virt(pdpt_phys) as *const u64;
+            let e1 = *pdpt.add(1);
+            if e1 & 1 != 0 {
+                let pd_phys = e1 & FRAME_MASK;
+                let pd = phys_to_virt(pd_phys) as *const u64;
+                for di in 0..512 {
+                    let de = *pd.add(di);
+                    if de & 1 == 0 {
+                        continue;
+                    }
+                    if de & 0x80 != 0 {
+                        // 2 MiB huge page (never created by map_page,
+                        // but free defensively if present).
+                        free_frame_phys(de & FRAME_MASK);
+                        continue;
+                    }
+                    let pt_phys = de & FRAME_MASK;
+                    let pt = phys_to_virt(pt_phys) as *const u64;
+                    for ti in 0..512 {
+                        let le = *pt.add(ti);
+                        if le & 1 != 0 {
+                            free_frame_phys(le & FRAME_MASK);
+                        }
+                    }
+                    free_frame_phys(pt_phys);
+                }
+                free_frame_phys(pd_phys);
+            }
+            free_frame_phys(pdpt_phys);
+        }
+        free_frame_phys(cr3);
+    }
+}
+
+/// Free every Exited process slot: cache its output for its window,
+/// free user frames/page tables (via the PDPT[1] walk) and drop the
+/// Process (freeing its kernel stack, name, ranges and output vec).
+/// Without this, boots died after 4 spawns (MAX_PROCS slots leaked).
+fn reap_exited() {
+    let cur = current_idx();
+    for i in 0..MAX_PROCS {
+        if cur == i as i32 {
+            continue;
+        }
+        let exited = matches!(proc_slot(i).map(|p| p.state), Some(ProcState::Exited));
+        if !exited {
+            continue;
+        }
+        let proc = unsafe { (*addr_of_mut!(PROCS))[i].take() };
+        if let Some(p) = proc {
+            crate::wm::cache_user_app_output(p.window_id, &p.out_lines);
+            let pid = p.pid;
+            let name = p.name.clone();
+            free_user_tables(p.ctx.cr3);
+            serial_println!("USER REAPED pid={pid} '{name}' (slot, frames, tables, kstack freed)");
+            // p drops here: kstack Box, name, ranges, out_lines freed.
+        }
+    }
+}
+
 /// Called from the kernel main loop: run user processes while any
 /// are runnable. Returns when all have exited (or every 50 syscalls,
 /// so the main loop keeps servicing the clock/input-driven redraws).
 pub fn maybe_run_user() {
+    reap_exited();
     if current_idx() >= 0 {
         return;
     }
@@ -522,11 +607,61 @@ pub fn init_pit() {
     serial_println!("PIT0 init: 100 Hz scheduler tick (IRQ0)");
 }
 
+/// Incremented by the kernel main loop (and by network waits while
+/// they service events). The timer IRQ compares it against its last
+/// seen value: if it stops changing for 5 s of ticks, the main loop
+/// is stalled even though the guest is still taking interrupts.
+static mut MAIN_PROGRESS: u64 = 0;
+static mut HB_LAST_PROGRESS: u64 = 0;
+static mut HB_LAST_TICK: u64 = 0;
+static mut HB_WARNED: bool = false;
+
+pub fn main_progress_inc() {
+    unsafe {
+        *addr_of_mut!(MAIN_PROGRESS) = MAIN_PROGRESS.wrapping_add(1);
+    }
+}
+
+/// Called on every PIT tick (100 Hz) from both timer paths.
+/// Prints "HB n" once per second, independent of the main loop, and
+/// reports a main-loop stall once per episode with the interrupted
+/// code's RIP/RSP. This distinguishes "guest stalled" (HB keeps
+/// coming, WATCHDOG fires) from "guest slow/dead" (no HB at all).
+fn heartbeat_tick(rip_rsp: Option<(u64, u64)>) {
+    let now = unsafe { *addr_of_mut!(PIT_TICKS) };
+    if now % 100 == 0 {
+        crate::serial_println!("HB {}", now / 100);
+    }
+    if now % 1000 == 0 {
+        crate::serial_println!("MAXOFF {} cycles", crate::serial::take_max_disabled_cycles());
+    }
+    let prog = unsafe { *addr_of_mut!(MAIN_PROGRESS) };
+    unsafe {
+        if prog != *addr_of_mut!(HB_LAST_PROGRESS) {
+            *addr_of_mut!(HB_LAST_PROGRESS) = prog;
+            *addr_of_mut!(HB_LAST_TICK) = now;
+            *addr_of_mut!(HB_WARNED) = false;
+        } else if !*addr_of_mut!(HB_WARNED) && now.wrapping_sub(*addr_of_mut!(HB_LAST_TICK)) >= 500 {
+            *addr_of_mut!(HB_WARNED) = true;
+            let (rip, rsp) = rip_rsp.unwrap_or((0, 0));
+            crate::serial_println!(
+                "WATCHDOG: main loop stalled RIP=0x{rip:x} RSP=0x{rsp:x} (no progress for {} ticks)",
+                now.wrapping_sub(*addr_of_mut!(HB_LAST_TICK))
+            );
+        }
+    }
+}
+
 #[no_mangle]
-pub extern "C" fn pit_kernel_tick() {
+pub extern "C" fn pit_kernel_tick(frame: *const u64) {
     crate::interrupts::pic::end_of_interrupt(0);
     unsafe {
         *addr_of_mut!(PIT_TICKS) = PIT_TICKS.wrapping_add(1);
+        // frame points at the saved r15 slot (pre-call rsp): qwords
+        // 15 = interrupted RIP, 18 = interrupted RSP (see timer_stub).
+        let rip = if frame.is_null() { 0 } else { *frame.add(15) };
+        let rsp = if frame.is_null() { 0 } else { *frame.add(18) };
+        heartbeat_tick(Some((rip, rsp)));
     }
 }
 
@@ -535,6 +670,8 @@ pub extern "C" fn scheduler_on_timer(cur: *mut UserContext) -> *mut UserContext 
     crate::interrupts::pic::end_of_interrupt(0);
     unsafe {
         *addr_of_mut!(PIT_TICKS) = PIT_TICKS.wrapping_add(1);
+        let (rip, rsp) = if cur.is_null() { (0, 0) } else { ((*cur).rip, (*cur).rsp) };
+        heartbeat_tick(Some((rip, rsp)));
     }
     let idx = current_idx();
     if idx < 0 {
@@ -676,6 +813,76 @@ pub extern "C" fn scheduler_resume_inner() {
 
 // --------------------------------------------------------------- syscalls
 
+/// True when SMAP was enabled at boot (CPUID-gated). STAC/CLAC are
+/// only valid with SMAP on, so user-access wrapping checks this.
+pub static mut SMAP_ENABLED: bool = false;
+
+/// Stage 16.5 item 7: enable NXE (and NX on user data/stack pages),
+/// SMEP and SMAP - each only when CPUID reports support - and log
+/// exactly what was turned on. Kernel pages keep NX=0 (executable);
+/// user pages get per-segment permissions in the ELF loader.
+pub fn paging_hardening_init() {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    use x86_64::registers::control::{Cr4, Cr4Flags};
+    use x86_64::registers::model_specific::{Efer, EferFlags};
+
+    let mut nxe = "unsupported";
+    let max_ext = unsafe { __cpuid(0x8000_0000).eax };
+    if max_ext >= 0x8000_0001 {
+        let ext1 = unsafe { __cpuid(0x8000_0001) };
+        if ext1.edx & (1 << 20) != 0 {
+            unsafe {
+                Efer::update(|f| *f |= EferFlags::NO_EXECUTE_ENABLE);
+            }
+            nxe = "on";
+        }
+    }
+
+    let mut smep = "unsupported";
+    let mut smap = "unsupported";
+    let basic = unsafe { __cpuid(0) };
+    if basic.eax >= 7 {
+        let leaf7 = unsafe { __cpuid_count(7, 0) };
+        let mut bits = Cr4Flags::empty();
+        if leaf7.ebx & (1 << 7) != 0 {
+            bits |= Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION;
+            smep = "on";
+        }
+        if leaf7.ebx & (1 << 8) != 0 {
+            bits |= Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION;
+            smap = "on";
+            unsafe {
+                *addr_of_mut!(SMAP_ENABLED) = true;
+            }
+        }
+        if !bits.is_empty() {
+            unsafe {
+                Cr4::update(|f| *f |= bits);
+            }
+        }
+    }
+    serial_println!("paging hardening: NXE={nxe} SMEP={smep} SMAP={smap} (CPUID-gated)");
+}
+
+/// Run `f` with supervisor user-page access allowed (STAC/CLAC)
+/// when SMAP is on; a no-op otherwise. Required for the syscall
+/// paths that dereference user pointers under the user CR3.
+fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
+    let on = unsafe { *addr_of_mut!(SMAP_ENABLED) };
+    if on {
+        unsafe {
+            core::arch::asm!("stac", options(nomem, nostack));
+        }
+    }
+    let r = f();
+    if on {
+        unsafe {
+            core::arch::asm!("clac", options(nomem, nostack));
+        }
+    }
+    r
+}
+
 fn valid_range(p: &Process, ptr: u64, len: u64) -> bool {
     if len > 1_048_576 {
         return false;
@@ -705,6 +912,17 @@ fn proc_append_text(p: &mut Process, text: &str) {
 }
 
 fn dispatch_syscall(idx: usize) -> Flow {
+    // Stage 16.5 item 5: the int 0x80 gate cleared IF, so syscalls
+    // used to run disk I/O and window redraws with interrupts off
+    // (heartbeat/watchdog/input all stalled for the duration).
+    // Re-enable interrupts for the body of the syscall: we are in
+    // kernel context with IN_USER=0, so the timer IRQ takes the
+    // pit_kernel_tick path (EOI + counters + heartbeat only, no
+    // preemption, no scheduler/PROCS access), and IRQ1/IRQ12 only
+    // push scancodes/mouse packets to rings. Scheduler state below
+    // (proc_mut etc.) is only touched here and in scheduler_resume,
+    // which runs after we cli again at the end.
+    x86_64::instructions::interrupts::enable();
     // regs order: rax rbx rcx rdx rsi rdi rbp r8..r15
     let (nr, a1, a2, a3, pid, win) = {
         let p = proc_ref(idx);
@@ -732,10 +950,10 @@ fn dispatch_syscall(idx: usize) -> Flow {
         1 => {
             // write(fd=1, ptr, len)
             if a1 == 1 && valid_range(proc_ref(idx), a2, a3) {
-                let text = unsafe {
+                let text = with_user_access(|| unsafe {
                     let s = core::slice::from_raw_parts(a2 as *const u8, a3 as usize);
                     String::from_utf8_lossy(s).into_owned()
-                };
+                });
                 let shown: String = text.trim_end_matches('\n').chars().take(110).collect();
                 serial_println!("USER-OUT pid={pid} {shown}");
                 proc_append_text(proc_mut(idx), &text);
@@ -746,40 +964,75 @@ fn dispatch_syscall(idx: usize) -> Flow {
             }
         }
         2 => {
-            // open(path_ptr, len) -> fd
+            // open(path_ptr, len) -> fd, or -1 (missing/dir/denied).
+            // Stage 16.5: open validates existence now, and user
+            // programs may not open anything under /.config/*.
             if valid_range(proc_ref(idx), a1, a2) {
-                let path = unsafe {
+                let path = with_user_access(|| unsafe {
                     let s = core::slice::from_raw_parts(a1 as *const u8, a2 as usize);
                     String::from_utf8_lossy(s).into_owned()
-                };
-                let p = proc_mut(idx);
-                for (fd, slot) in p.fds.iter_mut().enumerate() {
-                    if slot.is_none() {
-                        *slot = Some(path);
-                        ret = fd as i64;
-                        break;
+                });
+                let lexical_deny = path == "/.config"
+                    || path.starts_with("/.config/")
+                    || path == ".config"
+                    || path.starts_with(".config/");
+                if lexical_deny {
+                    serial_println!("USER DENIED-OPEN pid={pid} '{path}' (/.config)");
+                } else if let Some(fidx) = crate::fs::resolve(&path, 0) {
+                    let canon = crate::fs::path_of(fidx);
+                    if canon == "/.config" || canon.starts_with("/.config/") {
+                        serial_println!("USER DENIED-OPEN pid={pid} '{canon}' (/.config)");
+                    } else if crate::fs::is_dir(fidx) {
+                        serial_println!("USER OPEN-DIR pid={pid} '{path}'");
+                    } else {
+                        let p = proc_mut(idx);
+                        for (fd, slot) in p.fds.iter_mut().enumerate() {
+                            if slot.is_none() {
+                                *slot = Some((path.clone(), 0));
+                                ret = fd as i64;
+                                break;
+                            }
+                        }
                     }
+                } else {
+                    serial_println!("USER OPEN-FAIL pid={pid} '{path}' (missing)");
                 }
             }
         }
         3 => {
-            // read(fd, buf, cap) -> n
+            // read(fd, buf, cap) -> n, honoring the per-fd offset:
+            // successive reads continue where the last one stopped;
+            // 0 at EOF, -1 on bad fd/denied/missing.
             let fd = a1 as usize;
-            let path = proc_ref(idx).fds.get(fd).cloned().flatten();
-            if let Some(path) = path {
+            let cur = proc_ref(idx).fds.get(fd).cloned().flatten();
+            if let Some((path, offset)) = cur {
                 if valid_range(proc_ref(idx), a2, a3) {
                     if let Some(fidx) = crate::fs::resolve(&path, 0) {
-                        let mut buf: Vec<u8> = Vec::new();
-                        if crate::fs::read_file(fidx, &mut buf).is_ok() {
-                            let n = (buf.len() as u64).min(a3);
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(
-                                    buf.as_ptr(),
-                                    a2 as *mut u8,
-                                    n as usize,
-                                );
+                        let canon = crate::fs::path_of(fidx);
+                        if canon == "/.config" || canon.starts_with("/.config/") {
+                            serial_println!("USER DENIED-READ pid={pid} '{canon}' (/.config)");
+                        } else if !crate::fs::is_dir(fidx) {
+                            let mut buf: Vec<u8> = Vec::new();
+                            if crate::fs::read_file(fidx, &mut buf).is_ok() {
+                                let avail = buf.len().saturating_sub(offset);
+                                let n = (avail as u64).min(a3) as usize;
+                                if n > 0 {
+                                    with_user_access(|| unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            buf.as_ptr().add(offset),
+                                            a2 as *mut u8,
+                                            n,
+                                        );
+                                    });
+                                    let p = proc_mut(idx);
+                                    if let Some(slot) = p.fds.get_mut(fd) {
+                                        if let Some((_, off)) = slot {
+                                            *off += n;
+                                        }
+                                    }
+                                }
+                                ret = n as i64;
                             }
-                            ret = n as i64;
                         }
                     }
                 }
@@ -810,6 +1063,8 @@ fn dispatch_syscall(idx: usize) -> Flow {
             serial_println!("USER BAD-SYSCALL pid={pid} nr={nr}");
         }
     }
+    // Back to interrupt-disabled scheduler bookkeeping.
+    x86_64::instructions::interrupts::disable();
     proc_mut(idx).ctx.regs[0] = ret as u64;
     let _ = a3;
     flow
@@ -828,8 +1083,21 @@ fn alloc_zeroed_frame() -> Option<u64> {
     }
     Some(phys)
 }
-const PAGE_FLAGS_TABLE: u64 = 0x7; // present | writable | user
-fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
+const PAGE_FLAGS_TABLE: u64 = 0x7; // present | writable | user (intermediate entries)
+const PAGE_NX: u64 = 1 << 63;
+
+/// Map one user page with explicit permissions (Stage 16.5 item 7):
+/// data pages get NX, code pages lose W. When several ELF segments
+/// share a page (tiny apps put text+data on page 0), permissions
+/// merge: W is OR-ed in by any writable segment, and NX is cleared
+/// if any segment is executable.
+fn map_page_ex(
+    cr3: u64,
+    va: u64,
+    phys: u64,
+    writable: bool,
+    executable: bool,
+) -> Result<(), &'static str> {
     let pml4_i = ((va >> 39) & 0x1FF) as usize;
     let pdpt_i = ((va >> 30) & 0x1FF) as usize;
     let pd_i = ((va >> 21) & 0x1FF) as usize;
@@ -858,11 +1126,32 @@ fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
         // keep the existing frame for an already-mapped page
         // instead of replacing it with a fresh zeroed one.
         let leaf = pt.add(pt_i);
+        let mut flags: u64 = 0x5; // present | user
+        if writable {
+            flags |= 0x2;
+        }
+        if !executable {
+            flags |= PAGE_NX;
+        }
         if *leaf & 1 == 0 {
-            *leaf = phys | PAGE_FLAGS_TABLE;
+            *leaf = phys | flags;
+        } else {
+            // Merge with the existing mapping for this page.
+            let mut merged = *leaf | 0x5;
+            if writable {
+                merged |= 0x2;
+            }
+            if executable {
+                merged &= !PAGE_NX;
+            }
+            *leaf = merged;
         }
     }
     Ok(())
+}
+
+fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
+    map_page_ex(cr3, va, phys, true, true)
 }
 fn lookup_phys(cr3: u64, va: u64) -> Option<u64> {
     let pml4_i = ((va >> 39) & 0x1FF) as usize;
@@ -890,32 +1179,11 @@ fn lookup_phys(cr3: u64, va: u64) -> Option<u64> {
     }
 }
 
-fn rd_u16(b: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([b[off], b[off + 1]])
-}
-fn rd_u32(b: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-fn rd_u64(b: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
-    ])
-}
-
 fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
-    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" {
-        return Err("not an ELF file");
-    }
-    if bytes[4] != 2 || bytes[5] != 1 {
-        return Err("only 64-bit little-endian ELF supported");
-    }
-    if rd_u16(bytes, 18) != 62 {
-        return Err("not an x86_64 ELF");
-    }
-    let entry = rd_u64(bytes, 24);
-    let phoff = rd_u64(bytes, 32) as usize;
-    let phentsize = rd_u16(bytes, 54) as usize;
-    let phnum = rd_u16(bytes, 56) as usize;
+    // Full validation up front (checked arithmetic, entry/range/size
+    // rules) in the pure parser shared with host unit tests.
+    let info = crate::elfload::parse_elf(bytes)?;
+    let entry = info.entry;
     let slot = (0..MAX_PROCS)
         .find(|&i| proc_slot(i).is_none())
         .ok_or("process table full (4)")?;
@@ -929,82 +1197,108 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
     // kernel's PDPT frame, then clear the user slot (PDPT[1] =
     // VA 0x40000000..0x80000000, unused by the kernel itself).
     let new_cr3 = alloc_zeroed_frame().ok_or("out of frames (pml4)")?;
-    unsafe {
+    // Clone failure before the new PDPT is installed: only the PML4
+    // frame itself needs freeing (free_user_tables would wrongly
+    // walk the shared kernel PDPT at this stage).
+    let clone_ok = unsafe {
         let cur = Cr3::read().0.start_address().as_u64();
         let dst = phys_to_virt(new_cr3) as *mut u64;
         let src = phys_to_virt(cur) as *const u64;
         core::ptr::copy_nonoverlapping(src, dst, 512);
         let e0 = *src;
         if e0 & 1 != 0 {
-            let new_pdpt = match alloc_zeroed_frame() {
-                Some(f) => f,
-                None => return Err("out of frames (pdpt clone)"),
-            };
-            core::ptr::copy_nonoverlapping(
-                phys_to_virt(e0 & 0x000F_FFFF_FFFF_F000) as *const u64,
-                phys_to_virt(new_pdpt) as *mut u64,
-                512,
-            );
-            // Ring-3 access requires USER (and here WRITABLE) at
-            // every level; the kernel's own PML4[0] entry lacks USER.
-            *dst = new_pdpt | (e0 & 0xFFF) | 0x6;
-            *(phys_to_virt(new_pdpt) as *mut u64).add(1) = 0;
+            match alloc_zeroed_frame() {
+                Some(new_pdpt) => {
+                    core::ptr::copy_nonoverlapping(
+                        phys_to_virt(e0 & 0x000F_FFFF_FFFF_F000) as *const u64,
+                        phys_to_virt(new_pdpt) as *mut u64,
+                        512,
+                    );
+                    // Ring-3 access requires USER (and here WRITABLE) at
+                    // every level; the kernel's own PML4[0] entry lacks USER.
+                    *dst = new_pdpt | (e0 & 0xFFF) | 0x6;
+                    *(phys_to_virt(new_pdpt) as *mut u64).add(1) = 0;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            true
         }
+    };
+    if !clone_ok {
+        crate::memory::free_frame(PhysFrame::containing_address(PhysAddr::new(new_cr3)));
+        return Err("out of frames (pdpt clone)");
     }
     let mut ranges: Vec<(u64, u64)> = Vec::new();
-    let mut any_load = false;
-    for i in 0..phnum {
-        let ph = phoff + i * phentsize;
-        if ph + 56 > bytes.len() {
-            return Err("truncated program headers");
-        }
-        let p_type = rd_u32(bytes, ph);
-        if p_type != 1 {
-            continue; // PT_LOAD only
-        }
-        let p_offset = rd_u64(bytes, ph + 8) as usize;
-        let p_vaddr = rd_u64(bytes, ph + 16);
-        let p_filesz = rd_u64(bytes, ph + 32);
-        let p_memsz = rd_u64(bytes, ph + 40);
-        if p_memsz == 0 || p_vaddr < USER_BASE || p_vaddr + p_memsz > USER_END {
-            return Err("segment outside user range");
-        }
-        if p_offset + p_filesz as usize > bytes.len() {
-            return Err("truncated segment");
-        }
-        any_load = true;
-        let start_page = p_vaddr & !0xFFF;
-        let end_page = (p_vaddr + p_memsz + 0xFFF) & !0xFFF;
-        let mut va = start_page;
-        while va < end_page {
-            let frame = alloc_zeroed_frame().ok_or("out of frames (segment)")?;
-            map_page(new_cr3, va, frame)?;
-            va += 4096;
-        }
-        ranges.push((start_page, end_page));
-        for j in 0..p_filesz {
-            let dest_va = p_vaddr + j;
-            let page = dest_va & !0xFFF;
-            let phys = lookup_phys(new_cr3, page).ok_or("segment mapping lost")?;
-            unsafe {
-                *phys_to_virt(phys + (dest_va - page)) = bytes[p_offset + j as usize];
+    // Load all segments + stack; on ANY error, free the whole new
+    // address space (frames, tables, cloned PDPT, PML4) so a failed
+    // spawn leaks nothing. Segment fields were validated by
+    // elfload::parse_elf with checked arithmetic.
+    let load_result: Result<(), &'static str> = (|| {
+        for seg in &info.segments {
+            let start_page = seg.vaddr & !0xFFF;
+            let seg_end = seg
+                .vaddr
+                .checked_add(seg.memsz)
+                .ok_or("segment address overflow")?;
+            let end_page = seg_end
+                .checked_add(0xFFF)
+                .ok_or("segment address overflow")?
+                & !0xFFF;
+            let seg_w = seg.flags & 2 != 0; // PF_W
+            let seg_x = seg.flags & 1 != 0; // PF_X
+            let mut va = start_page;
+            while va < end_page {
+                let frame = alloc_zeroed_frame().ok_or("out of frames (segment)")?;
+                map_page_ex(new_cr3, va, frame, seg_w, seg_x)?;
+                va += 4096;
+            }
+            ranges.push((start_page, end_page));
+            // Copy file bytes page-by-page (never byte-at-a-time).
+            let mut done: u64 = 0;
+            while done < seg.filesz {
+                let dest_va = seg.vaddr + done;
+                let page = dest_va & !0xFFF;
+                let phys = lookup_phys(new_cr3, page).ok_or("segment mapping lost")?;
+                let in_page = dest_va - page;
+                let chunk = (4096 - in_page).min(seg.filesz - done);
+                let src_off = seg
+                    .offset
+                    .checked_add(done)
+                    .ok_or("segment offset overflow")? as usize;
+                if src_off.checked_add(chunk as usize).map_or(true, |e| e > bytes.len()) {
+                    return Err("truncated segment");
+                }
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(src_off),
+                        phys_to_virt(phys + in_page) as *mut u8,
+                        chunk as usize,
+                    );
+                }
+                done += chunk;
             }
         }
+        // User stack.
+        let stack_lo = STACK_TOP - STACK_PAGES * 4096;
+        for i in 0..STACK_PAGES {
+            let frame = alloc_zeroed_frame().ok_or("out of frames (stack)")?;
+            // User stack: writable, never executable (NX).
+            map_page_ex(new_cr3, stack_lo + i * 4096, frame, true, false)?;
+        }
+        ranges.push((stack_lo, STACK_TOP));
+        Ok(())
+    })();
+    if let Err(e) = load_result {
+        free_user_tables(new_cr3);
+        return Err(e);
     }
-    if !any_load {
-        return Err("ELF has no loadable segments");
-    }
-    // User stack.
-    let stack_lo = STACK_TOP - STACK_PAGES * 4096;
-    for i in 0..STACK_PAGES {
-        let frame = alloc_zeroed_frame().ok_or("out of frames (stack)")?;
-        map_page(new_cr3, stack_lo + i * 4096, frame)?;
-    }
-    ranges.push((stack_lo, STACK_TOP));
     // Kernel stack for this process (fault/syscall entry via TSS).
-    let kstack = alloc::boxed::Box::leak(alloc::vec![0u8; 64 * 1024].into_boxed_slice());
+    // Owned by the Process and freed on reap (was Box::leak'ed).
+    let kstack: alloc::boxed::Box<[u8]> = alloc::vec![0u8; 64 * 1024].into_boxed_slice();
     let kstack_top = {
-        let base = kstack.as_mut_ptr() as u64 + kstack.len() as u64;
+        let base = kstack.as_ptr() as u64 + kstack.len() as u64;
         base & !0xF
     };
     let pid = unsafe {
@@ -1029,6 +1323,7 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
         exit_code: 0,
         crashed: false,
         kernel_stack_top: kstack_top,
+        kstack,
         ranges,
         fds: [None, None, None, None],
         out_lines: Vec::new(),
@@ -1058,7 +1353,7 @@ pub fn ensure_apps_installed() {
             Err(_) => return,
         },
     };
-    for (name, bytes) in [("hello.elf", HELLO_ELF), ("echo.elf", ECHO_ELF)] {
+    for (name, bytes) in [("hello.elf", HELLO_ELF), ("echo.elf", ECHO_ELF), ("iotest.elf", IOTEST_ELF)] {
         if crate::fs::find_child(apps, name).is_none() {
             if let Ok(idx) = crate::fs::create(apps, name, false) {
                 let _ = crate::fs::write_file(idx, bytes);
@@ -1095,6 +1390,7 @@ pub fn spawn_embedded(name: &str) -> Result<u32, &'static str> {
     match name {
         "hello" => spawn_elf(HELLO_ELF, "hello"),
         "echo" => spawn_elf(ECHO_ELF, "echo"),
+        "iotest" => spawn_elf(IOTEST_ELF, "iotest"),
         _ => Err("unknown embedded program (try hello/echo)"),
     }
 }
