@@ -77,6 +77,47 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// HMAC-SHA-256 (RFC 2104) with a 32-byte output.
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        block[..32].copy_from_slice(&hashed);
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(64 + msg.len());
+    for b in block.iter() {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256(&inner);
+    let mut outer: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(64 + 32);
+    for b in block.iter() {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+/// PBKDF2-HMAC-SHA256 (RFC 8018), single 32-byte block (dkLen=32):
+/// U1 = PRF(pw, salt || INT32_BE(1)); Uc = PRF(pw, Uc-1);
+/// result = U1 ^ U2 ^ ... ^ Uc. `rounds` must be >= 1.
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], rounds: usize) -> [u8; 32] {
+    let mut first: alloc::vec::Vec<u8> = alloc::vec::Vec::with_capacity(salt.len() + 4);
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first);
+    let mut out = u;
+    for _ in 1..rounds.max(1) {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            out[i] ^= u[i];
+        }
+    }
+    out
+}
+
 /// Salted iterated hash for passwords: SHA-256(salt || password)
 /// repeated `rounds` times (each round hashes the previous digest
 /// concatenated with the password again). Returns the 32-byte digest.

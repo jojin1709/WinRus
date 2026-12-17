@@ -11,6 +11,9 @@ mod netproto;
 #[path = "../kernel/src/elfload.rs"]
 mod elfload;
 
+#[path = "../kernel/src/sha256.rs"]
+mod sha256mod;
+
 use crate::golden_packets as g;
 use netproto::*;
 
@@ -424,4 +427,41 @@ fn elf_rejects_truncated_and_bad_fields() {
     assert!(elfload::parse_elf(&big).is_err(), "> 4 MiB file");
     let b = make_elf(0x4000_0000, 56, 64, &[(0, 0, 0, 0, 0)], 0x1100);
     assert!(elfload::parse_elf(&b).is_err(), "no PT_LOAD");
+}
+
+// ---- Stage 16.5 item 8: PBKDF2-HMAC-SHA256 known vectors ----
+
+fn hex32(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[test]
+fn hmac_sha256_rfc4231_case1() {
+    let key = [0x0bu8; 20];
+    assert_eq!(
+        hex32(&sha256mod::hmac_sha256(&key, b"Hi There")),
+        "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    );
+}
+
+#[test]
+fn pbkdf2_hmac_sha256_vectors() {
+    // Widely published PBKDF2-HMAC-SHA256 vectors ("password"/"salt", dkLen=32).
+    assert_eq!(
+        hex32(&sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 1)),
+        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+    );
+    assert_eq!(
+        hex32(&sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 2)),
+        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+    );
+    assert_eq!(
+        hex32(&sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 4096)),
+        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
+    );
+    // rounds=0 behaves as 1 (no panic, no infinite loop).
+    assert_eq!(
+        sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 0),
+        sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 1)
+    );
 }

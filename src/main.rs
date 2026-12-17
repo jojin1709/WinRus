@@ -598,6 +598,19 @@ fn move_to(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32
     sleep(Duration::from_millis(250));
 }
 
+/// Force the guest cursor into the (0,0) corner with raw deltas
+/// (guest clamps), then let move_to's tracking resync from there.
+/// Recovers from tracked-position drift after dropped packets
+/// during long tests under host load.
+fn resync_cursor(stdin: &mut std::process::ChildStdin, log_path: &Path) {
+    for _ in 0..24 {
+        let _ = writeln!(stdin, "mouse_move -127 -127");
+        let _ = stdin.flush();
+        sleep(Duration::from_millis(40));
+    }
+    move_to(stdin, log_path, 0, 0);
+}
+
 fn click_at(stdin: &mut std::process::ChildStdin, log_path: &Path, x: i32, y: i32) {
     move_to(stdin, log_path, x, y);
     let _ = writeln!(stdin, "mouse_button 1");
@@ -1823,6 +1836,25 @@ fn main() {
         type_text(&mut stdin, &slog, "secret1");
         click_at(&mut stdin, &slog, 486, 362); // Create account button
         all &= check_step("account created", wait_log_contains(&slog, "WM account created 'alice'"));
+        // Stage 16.5 item 8: password change requires the CURRENT
+        // password. New layout with an account present: current
+        // field center (536,368), button center (486,418).
+        click_at(&mut stdin, &slog, 536, 312); // new password field
+        type_text(&mut stdin, &slog, "secret2");
+        click_at(&mut stdin, &slog, 536, 368); // current password field
+        type_text(&mut stdin, &slog, "wrongcur");
+        click_at(&mut stdin, &slog, 486, 418); // Change password button
+        all &= check_step(
+            "change denied with wrong current password",
+            wait_log_contains(&slog, "change denied (bad current password)"),
+        );
+        click_at(&mut stdin, &slog, 536, 368); // current password field
+        type_text(&mut stdin, &slog, "secret1");
+        click_at(&mut stdin, &slog, 486, 418); // Change password button
+        all &= check_step(
+            "change accepted with correct current password",
+            wait_log_contains(&slog, "WM account password changed"),
+        );
         // Reboot into the login screen; wrong password rejected,
         // correct password signed in.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
@@ -1834,9 +1866,35 @@ fn main() {
         type_text(&mut stdin, &slog, "wrongpw");
         send_line(&mut stdin, "sendkey ret", 800);
         all &= check_step("wrong password rejected", wait_log_contains(&slog, "WM login failed"));
-        type_text(&mut stdin, &slog, "secret1");
-        send_line(&mut stdin, "sendkey ret", 800);
-        all &= check_step("correct password signs in", wait_log_contains(&slog, "WM login success 'alice'"));
+        // Backoff: an immediate retry is blocked for ~1s after the
+        // first failure. (Guest RTC tracks wall clock, so check
+        // with a bare Enter right away rather than typing first.)
+        // The right password now is secret2 (changed above), which
+        // also proves the password change persisted across reboot.
+        send_line(&mut stdin, "sendkey ret", 300);
+        all &= check_step("immediate retry blocked (backoff)", wait_log_contains(&slog, "WM login blocked"));
+        sleep(Duration::from_millis(5600)); // outlast the 5s first backoff
+        // Typing can drop characters under heavy host load (each
+        // failure grows the backoff), so retry a bounded number of
+        // times, outlasting the current delay between attempts.
+        let mut signed_in = false;
+        for attempt in 0..3 {
+            // Slow typing: at 90ms pacing under heavy host load the
+            // guest drops PS/2 bytes (login redraws per keystroke).
+            for ch in "secret2".chars() {
+                let _ = writeln!(stdin, "sendkey {ch}");
+                let _ = stdin.flush();
+                sleep(Duration::from_millis(300));
+            }
+            send_line(&mut stdin, "sendkey ret", 800);
+            if wait_log_contains(&slog, "WM login success 'alice'") {
+                signed_in = true;
+                break;
+            }
+            let _ = attempt;
+            sleep(Duration::from_millis(11_000)); // outlast a 10s backoff
+        }
+        all &= check_step("correct password signs in", signed_in);
         all &= check_step(
             "proof screendumps taken",
             ppm_ca.exists() && ppm_pa.exists() && ppm_vi.exists() && ppm_mi.exists() && ppm_lo.exists(),

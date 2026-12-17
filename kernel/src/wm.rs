@@ -454,10 +454,14 @@ pub struct WindowManager {
     login_field: u8,
     login_msg: String,
     login_reset_armed: bool,
-    cp_field: Option<usize>,
+    cp_field: Option<usize>, // 0=user, 1=new password, 2=current password
     cp_user_buf: String,
     cp_pass_buf: String,
+    cp_cur_buf: String,
     cp_msg: String,
+    // Stage 16.5 item 8: growing login backoff.
+    login_failures: u32,
+    login_blocked_until: u32, // unix seconds
     // Browser state (Stage 16): single window, plain HTTP only.
     browser_url: String,
     browser_lines: Vec<String>,
@@ -593,6 +597,9 @@ impl WindowManager {
             cp_field: None,
             cp_user_buf: String::new(),
             cp_pass_buf: String::new(),
+            cp_cur_buf: String::new(),
+            login_failures: 0,
+            login_blocked_until: 0,
             cp_msg: String::new(),
             browser_url: String::new(),
             browser_lines: alloc::vec![
@@ -1202,13 +1209,30 @@ fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
             } else {
                 d.draw_text((pr.0 + 12).max(0) as usize, (pr.1 + 7).max(0) as usize, &masked, PAPER, 2);
             }
-            let br = cp_acct_btn_rect(win);
+            if has_acct {
+                // Stage 16.5 item 8: current password required to
+                // change it (field 2).
+                d.draw_text(mx.max(0) as usize, (cy + 196).max(0) as usize, "Current password", DIM, 1);
+                let cr = cp_acct_cur_rect(win);
+                d.fill_rounded_rect(cr.0.max(0) as usize, cr.1.max(0) as usize, cr.2 as usize, cr.3 as usize, 7, if wm.cp_field == Some(2) { (30, 44, 74) } else { (12, 16, 26) });
+                if wm.cp_field == Some(2) {
+                    d.outline_rect(cr.0.max(0) as usize, cr.1.max(0) as usize, cr.2 as usize, cr.3 as usize, ACCENT, 1);
+                }
+                let cur_masked: String = "*".repeat(wm.cp_cur_buf.chars().count());
+                if cur_masked.is_empty() {
+                    d.draw_text((cr.0 + 12).max(0) as usize, (cr.1 + 8).max(0) as usize, "current password", DIM, 1);
+                } else {
+                    d.draw_text((cr.0 + 12).max(0) as usize, (cr.1 + 7).max(0) as usize, &cur_masked, PAPER, 2);
+                }
+            }
+            let br = cp_acct_btn_rect(win, has_acct);
             d.fill_rounded_rect(br.0.max(0) as usize, br.1.max(0) as usize, br.2 as usize, br.3 as usize, 8, ACCENT);
             let blabel = if has_acct { "Change password" } else { "Create account" };
             let btw = (blabel.len() * 13) as i32;
             d.draw_text((br.0 + (br.2 - btw) / 2).max(0) as usize, (br.1 + 9).max(0) as usize, blabel, (24, 18, 6), 2);
             if !wm.cp_msg.is_empty() {
-                d.draw_text(mx.max(0) as usize, (cy + 252).max(0) as usize, &wm.cp_msg, DIM, 1);
+                let my = if has_acct { cy + 316 } else { cy + 252 };
+                d.draw_text(mx.max(0) as usize, my.max(0) as usize, &wm.cp_msg, DIM, 1);
             }
         }
     }
@@ -1222,9 +1246,14 @@ fn cp_acct_pass_rect(win: &Window) -> (i32, i32, i32, i32) {
     let (cx, cy, _, _) = win.client_rect();
     (cx + 156, cy + 156, 320, 32)
 }
-fn cp_acct_btn_rect(win: &Window) -> (i32, i32, i32, i32) {
+fn cp_acct_cur_rect(win: &Window) -> (i32, i32, i32, i32) {
     let (cx, cy, _, _) = win.client_rect();
-    (cx + 156, cy + 204, 220, 36)
+    (cx + 156, cy + 212, 320, 32)
+}
+fn cp_acct_btn_rect(win: &Window, has_acct: bool) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    let y = if has_acct { cy + 260 } else { cy + 204 };
+    (cx + 156, y, 220, 36)
 }
 
 fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
@@ -1241,7 +1270,7 @@ fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
             return;
         }
         let salt = make_salt();
-        let hash = crate::sha256::kdf(&salt, wm.cp_pass_buf.as_bytes(), LOGIN_ROUNDS);
+        let hash = crate::sha256::pbkdf2_hmac_sha256(wm.cp_pass_buf.as_bytes(), &salt, LOGIN_ROUNDS);
         match save_account(&user, &salt, &hash) {
             Ok(()) => {
                 wm.login_account = user.clone();
@@ -1263,10 +1292,21 @@ fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
             compose(d, wm);
             return;
         };
-        let hash = crate::sha256::kdf(&acct.salt, wm.cp_pass_buf.as_bytes(), LOGIN_ROUNDS);
-        match save_account(&acct.user, &acct.salt, &hash) {
+        // Stage 16.5 item 8: changing the password requires the
+        // CURRENT password (verified before anything is saved).
+        if !acct_password_ok(&acct, wm.cp_cur_buf.as_bytes()) {
+            wm.cp_msg = String::from("Current password incorrect");
+            wm.cp_cur_buf.clear();
+            serial_println!("WM account change denied (bad current password)");
+            compose(d, wm);
+            return;
+        }
+        let salt = make_salt();
+        let hash = crate::sha256::pbkdf2_hmac_sha256(wm.cp_pass_buf.as_bytes(), &salt, LOGIN_ROUNDS);
+        match save_account(&acct.user, &salt, &hash) {
             Ok(()) => {
                 wm.cp_pass_buf.clear();
+                wm.cp_cur_buf.clear();
                 wm.cp_field = None;
                 wm.cp_msg = String::from("Password changed");
                 serial_println!("WM account password changed");
@@ -1300,7 +1340,12 @@ fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
             compose(d, wm);
             return;
         }
-        if in_rect(x, y, cp_acct_btn_rect(&win)) {
+        if !wm.login_account.is_empty() && in_rect(x, y, cp_acct_cur_rect(&win)) {
+            wm.cp_field = Some(2);
+            compose(d, wm);
+            return;
+        }
+        if in_rect(x, y, cp_acct_btn_rect(&win, !wm.login_account.is_empty())) {
             cp_account_submit(d, wm);
             return;
         }
@@ -2146,7 +2191,12 @@ fn mine_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
 
 // ---------------------------------------------- login screen (Stage 12)
 
-const LOGIN_ROUNDS: usize = 1000;
+// Stage 16.5 item 8: PBKDF2-HMAC-SHA256 with >= 10000 rounds for
+// new/changed passwords. Legacy user.cfg files (no rounds= line)
+// were hashed with the old iterated SHA-256 KDF at 1000 rounds and
+// are still verified that way (load_account marks them legacy).
+const LOGIN_ROUNDS: usize = 10000;
+const LEGACY_ROUNDS: usize = 1000;
 
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::new();
@@ -2175,6 +2225,23 @@ struct Account {
     user: String,
     salt: Vec<u8>,
     hash: [u8; 32],
+    rounds: usize,
+    pbkdf2: bool, // false = legacy pre-16.5 iterated-SHA256 KDF
+}
+
+/// Constant-time password verification against a loaded account
+/// (PBKDF2 for current files, legacy KDF for old ones).
+fn acct_password_ok(acct: &Account, password: &[u8]) -> bool {
+    let digest = if acct.pbkdf2 {
+        crate::sha256::pbkdf2_hmac_sha256(password, &acct.salt, acct.rounds)
+    } else {
+        crate::sha256::kdf(&acct.salt, password, acct.rounds)
+    };
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= digest[i] ^ acct.hash[i];
+    }
+    diff == 0
 }
 
 fn load_account() -> Option<Account> {
@@ -2185,6 +2252,7 @@ fn load_account() -> Option<Account> {
     let mut user = String::new();
     let mut salt: Vec<u8> = Vec::new();
     let mut hash: Option<Vec<u8>> = None;
+    let mut rounds: Option<usize> = None;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("user=") {
             user = String::from(v.trim());
@@ -2192,6 +2260,8 @@ fn load_account() -> Option<Account> {
             salt = hex_decode(v.trim())?;
         } else if let Some(v) = line.strip_prefix("hash=") {
             hash = hex_decode(v.trim());
+        } else if let Some(v) = line.strip_prefix("rounds=") {
+            rounds = v.trim().parse().ok();
         }
     }
     let hv = hash?;
@@ -2200,7 +2270,12 @@ fn load_account() -> Option<Account> {
     }
     let mut h = [0u8; 32];
     h.copy_from_slice(&hv);
-    Some(Account { user, salt, hash: h })
+    // No rounds= line: legacy iterated-SHA256 file (1000 rounds).
+    let (rounds, pbkdf2) = match rounds {
+        Some(r) if r > 0 => (r, true),
+        _ => (LEGACY_ROUNDS, false),
+    };
+    Some(Account { user, salt, hash: h, rounds, pbkdf2 })
 }
 
 fn save_account(user: &str, salt: &[u8], hash: &[u8; 32]) -> Result<(), &'static str> {
@@ -2212,25 +2287,42 @@ fn save_account(user: &str, salt: &[u8], hash: &[u8; 32]) -> Result<(), &'static
         Some(i) => i,
         None => crate::fs::create(cfg, "user.cfg", false)?,
     };
-    let content = alloc::format!("user={user}\nsalt={}\nhash={}\n", hex_encode(salt), hex_encode(hash));
+    let content = alloc::format!(
+        "user={user}\nsalt={}\nhash={}\nrounds={LOGIN_ROUNDS}\n",
+        hex_encode(salt),
+        hex_encode(hash)
+    );
     crate::fs::write_file(file, content.as_bytes())
 }
 
 fn make_salt() -> Vec<u8> {
+    // Stage 16.5 item 8: salt entropy from TSC mixed with RTC
+    // date/time (the previous RTC-only xorshift was predictable
+    // within a second's resolution).
+    let tsc: u64;
+    unsafe {
+        let lo: u64;
+        let hi: u64;
+        core::arch::asm!("rdtsc", out("rax") lo, out("rdx") hi, options(nomem, nostack));
+        tsc = (hi << 32) | lo;
+    }
     let dt = rtc::read();
-    let mut state = (dt.sec as u32)
-        .wrapping_add((dt.min as u32) << 8)
-        .wrapping_add((dt.hour as u32) << 16)
-        .wrapping_add((dt.day as u32) << 24)
-        .wrapping_add((dt.month as u32) << 4)
-        .wrapping_add((dt.year as u32).wrapping_mul(7919))
-        .wrapping_add(0x2545F491);
+    let rtc_mix = ((rtc::unix_seconds() as u64) << 32)
+        ^ ((dt.year as u64) << 40)
+        ^ ((dt.month as u64) << 44)
+        ^ ((dt.day as u64) << 48)
+        ^ ((dt.hour as u64) << 52)
+        ^ ((dt.min as u64) << 56)
+        ^ (dt.sec as u64);
+    let mut state = tsc ^ rtc_mix.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
     let mut out: Vec<u8> = Vec::new();
     while out.len() < 16 {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        out.extend_from_slice(&state.to_le_bytes());
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        out.extend_from_slice(&v.to_le_bytes());
     }
     out.truncate(16);
     out
@@ -2294,6 +2386,17 @@ fn draw_login(d: &mut Display, wm: &WindowManager) {
 }
 
 fn attempt_login(d: &mut Display, wm: &mut WindowManager) {
+    // Stage 16.5 item 8: growing delay after wrong attempts.
+    // Failures #1,#2,#3... block for 5s,10s,20s,40s, then 60s cap.
+    let now = rtc::unix_seconds();
+    if now < wm.login_blocked_until {
+        let wait = wm.login_blocked_until - now;
+        wm.login_pass_buf.clear();
+        wm.login_msg = alloc::format!("Too many wrong attempts - wait {wait}s");
+        serial_println!("WM login blocked ({wait}s remaining)");
+        compose(d, wm);
+        return;
+    }
     let Some(acct) = load_account() else {
         // No account on disk: nothing to verify against.
         wm.login_active = false;
@@ -2301,21 +2404,25 @@ fn attempt_login(d: &mut Display, wm: &mut WindowManager) {
         compose(d, wm);
         return;
     };
-    let digest = crate::sha256::kdf(&acct.salt, wm.login_pass_buf.as_bytes(), LOGIN_ROUNDS);
     let user_ok = wm.login_user_buf == acct.user;
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= digest[i] ^ acct.hash[i];
-    }
-    if user_ok && diff == 0 {
+    let pass_ok = acct_password_ok(&acct, wm.login_pass_buf.as_bytes());
+    if user_ok && pass_ok {
         wm.login_active = false;
         wm.login_pass_buf.clear();
         wm.login_msg.clear();
+        wm.login_failures = 0;
+        wm.login_blocked_until = 0;
         serial_println!("WM login success '{}'", acct.user);
     } else {
         wm.login_pass_buf.clear();
-        wm.login_msg = String::from("Incorrect user name or password");
-        serial_println!("WM login failed");
+        wm.login_failures += 1;
+        let shift = (wm.login_failures - 1).min(3);
+        let delay = (5u32 << shift).min(60);
+        wm.login_blocked_until = now + delay;
+        wm.login_msg = alloc::format!(
+            "Incorrect user name or password (wait {delay}s)"
+        );
+        serial_println!("WM login failed (attempt {}, delay {delay}s)", wm.login_failures);
     }
     compose(d, wm);
 }
@@ -4360,6 +4467,9 @@ pub fn on_key_char(ch: char, ctrl: bool) {
                 if f == 1 && wm.cp_pass_buf.chars().count() < 32 {
                     wm.cp_pass_buf.push(ch);
                 }
+                if f == 2 && wm.cp_cur_buf.chars().count() < 32 {
+                    wm.cp_cur_buf.push(ch);
+                }
                 compose(d, wm);
                 return;
             }
@@ -4466,6 +4576,8 @@ pub fn on_key_backspace() {
             if let Some(f) = wm.cp_field {
                 if f == 0 {
                     wm.cp_user_buf.pop();
+                } else if f == 2 {
+                    wm.cp_cur_buf.pop();
                 } else {
                     wm.cp_pass_buf.pop();
                 }
