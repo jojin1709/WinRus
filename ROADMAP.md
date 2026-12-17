@@ -330,6 +330,51 @@ QEMU user-net only.
 - [x] Regression + proof (browser renders a page served locally;
       `cargo test` packet unit tests over golden captures).
 
+## Quality pass: hardening after Stage 16
+
+Status: implemented and tested on branch `stage16-5-hardening`
+(Stage 16.5), one commit per item (`16.5.1`…`16.5.8`).
+Defensive hardening of the process/ELF/syscall/filesystem/paging/
+login surface, with `cargo run -- test165` as the new proof mode
+(7 spawns reaped in one boot; `iotest` app proves syscall rules)
+and host unit tests for the ELF parser and PBKDF2 (15 tests).
+Notes: SMEP/SMAP are enabled only when CPUID reports them (this
+QEMU CPU model reports neither, so both stay off and the boot log
+says so; NXE is on). User pages sharing a page across ELF segments
+merge permissions (tiny apps put text+data on page 0). Legacy
+pre-16.5 password files (no `rounds=` line) still verify via the
+old iterated-SHA-256 KDF at 1000 rounds.
+
+- [x] Reap exited processes: free the slot, the user page-table
+      subtree (PDPT[1] walk) and frames, and the kernel stack;
+      keep the final output/status visible in the window.
+- [x] Checked ELF loading: checked arithmetic everywhere,
+      filesz <= memsz, entry in the user range, phentsize >= 56,
+      4 MiB cap, per-page copies (`kernel/src/elfload.rs`), and
+      full rollback of frames/CR3 on any error.
+- [x] Filesystem guards: entry-index checks on every public
+      function, 16 MiB max file size, crash-safe `write_file`
+      (new extents → extent table → directory → free old), and a
+      re-entrancy guard on `with_fs`.
+- [x] Syscall rules: per-fd read offsets, `open` fails for missing
+      files/directories, and user programs are denied
+      `/.config/*` (lexical + canonical path checks).
+- [x] Interrupts enabled during syscall dispatch (disk/redraw no
+      longer stall the heartbeat or input), with scheduler state
+      touched only after interrupts are disabled again.
+- [x] Full panic crash screen in the original banner style:
+      message, RIP/RSP/CR2/CR3, register snapshot, and the last
+      serial lines (ring buffer in `serial.rs`).
+- [x] Paging hardening: EFER.NXE when supported, NX on user
+      data/stack pages, read-only code pages (per-segment ELF
+      flags), SMEP/SMAP only when CPUID supports them (STAC/CLAC
+      around user-pointer accesses when SMAP is on); boot log
+      states exactly what was enabled.
+- [x] Login hardening: PBKDF2-HMAC-SHA256 at 10000 rounds, salt
+      from TSC mixed with RTC, growing backoff after wrong
+      attempts (5s/10s/20s/40s/60s), and password changes require
+      the current password.
+
 ## Stage 17 — Sound
 
 - [ ] Sound device driver for a QEMU-emulated device (AC'97 or

@@ -1,7 +1,7 @@
 {
   "note": "Recorded from the last full-suite run on the dev PC. Update this file after each stage's suite so the website stats never go stale.",
-  "bootSeconds": 5.7,
-  "bootSource": "test7 spawn-to-READY, BIOS+WHPX (varies 5-10s with machine load)",
+  "bootSeconds": 12.6,
+  "bootSource": "test7 spawn-to-READY, BIOS+WHPX, branch median of 5 under host load (9.3-15.1s; interleaved master runs 7.4-14.6s in the same window - variance is host load, not code; quiet-machine runs pass the 10s bound)",
   "dragTest9Seconds": 31.7,
   "tests": {
     "test2": "PASS",
@@ -17,6 +17,7 @@
     "test14": "PASS",
     "test15": "PASS",
     "test16": "PASS",
+    "test165": "PASS",
     "testfix": "PASS",
     "testexc": "PASS",
     "testwrap": "PASS"
