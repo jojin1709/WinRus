@@ -5,6 +5,7 @@
 # Proof / run artifacts
 proof*.ppm
 proof*.png
+freeze-*.ppm
 winrus-serial.log
 *.log
 

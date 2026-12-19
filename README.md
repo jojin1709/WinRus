@@ -48,7 +48,7 @@ Not yet / known limits:
 - `src/main.rs` — host runner: QEMU spawn (BIOS/UEFI, WHPX/TCG) and the headless test harness.
 - `build.rs`, `kernel/build.rs` — boot images and example-program builds.
 - `website/` — the documentation site (Astro Starlight, deployed by GitHub Actions).
-- `docs/` — legacy single-page site sources superseded by `website/`.
+- `docs/` - legacy single-page site assets superseded by `website/` (the old `index.html` was removed).
 
 ## Testing
 
