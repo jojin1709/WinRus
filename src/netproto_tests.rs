@@ -14,6 +14,9 @@ mod elfload;
 #[path = "../kernel/src/sha256.rs"]
 mod sha256mod;
 
+#[path = "../kernel/src/sysargs.rs"]
+mod sysargs;
+
 use crate::golden_packets as g;
 use netproto::*;
 
@@ -464,4 +467,63 @@ fn pbkdf2_hmac_sha256_vectors() {
         sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 0),
         sha256mod::pbkdf2_hmac_sha256(b"password", b"salt", 1)
     );
+}
+
+// ---- Stage 17: syscall argument validation ----
+
+#[test]
+fn sysargs_range_checks() {
+    let ranges = [(0x4000_0000u64, 0x4000_2000u64), (0x5000_0000, 0x5000_4000)];
+    // inside, exact edges
+    assert!(sysargs::range_ok(&ranges, 0x4000_0000, 16, sysargs::MAX_IO));
+    assert!(sysargs::range_ok(&ranges, 0x4000_1FF0, 16, sysargs::MAX_IO));
+    // crossing a range end, gap, before, after
+    assert!(!sysargs::range_ok(&ranges, 0x4000_1FF0, 0x20, sysargs::MAX_IO));
+    assert!(!sysargs::range_ok(&ranges, 0x4000_3000, 16, sysargs::MAX_IO));
+    assert!(!sysargs::range_ok(&ranges, 0x3FFF_FFF0, 0x20, sysargs::MAX_IO));
+    assert!(!sysargs::range_ok(&ranges, 0x5000_3FF0, 0x20, sysargs::MAX_IO));
+    // overflow must be rejected, not wrapped
+    assert!(!sysargs::range_ok(&ranges, u64::MAX - 8, 16, sysargs::MAX_IO));
+    // cap enforced independently of the ranges
+    assert!(!sysargs::range_ok(&ranges, 0x4000_0000, sysargs::MAX_IO + 1, sysargs::MAX_IO));
+    // empty range list / zero length at a valid address
+    assert!(!sysargs::range_ok(&[], 0x4000_0000, 1, sysargs::MAX_IO));
+    assert!(sysargs::range_ok(&ranges, 0x4000_0000, 0, sysargs::MAX_IO));
+}
+
+#[test]
+fn sysargs_path_rules() {
+    assert!(sysargs::path_ok(b"/apps/hello.elf"));
+    assert!(sysargs::path_ok(b"/"));
+    assert!(!sysargs::path_ok(b""));
+    assert!(!sysargs::path_ok(b"relative/path"));
+    assert!(!sysargs::path_ok(b"/a/../b")); // traversal
+    assert!(!sysargs::path_ok(b"/a\0b")); // embedded NUL
+    let long = vec![b'/'; sysargs::MAX_STR as usize + 1];
+    assert!(!sysargs::path_ok(&long));
+    // exactly MAX_STR bytes is allowed, one more is not
+    let mut max_len: Vec<u8> = vec![b'/'];
+    max_len.extend(std::iter::repeat(b'a').take(sysargs::MAX_STR as usize - 1));
+    assert!(sysargs::path_ok(&max_len));
+}
+
+#[test]
+fn sysargs_surface_and_mmap() {
+    assert!(sysargs::surface_dims_ok(1, 1));
+    assert!(sysargs::surface_dims_ok(512, 512));
+    assert!(!sysargs::surface_dims_ok(0, 10));
+    assert!(!sysargs::surface_dims_ok(513, 10));
+    assert!(!sysargs::surface_dims_ok(512, 513));
+    assert!(!sysargs::surface_dims_ok(1000, 1000));
+    assert_eq!(sysargs::blit_len(10, 10), Some(400));
+    // zero width = empty no-op copy (0 bytes), huge dims rejected.
+    assert_eq!(sysargs::blit_len(0, 10), Some(0));
+    assert_eq!(sysargs::blit_len(u32::MAX, u32::MAX), None);
+    assert_eq!(sysargs::mmap_len_ok(0, 0), None);
+    assert_eq!(sysargs::mmap_len_ok(1, 0), Some(0x1000));
+    assert_eq!(sysargs::mmap_len_ok(0x1000, 0), Some(0x1000));
+    assert_eq!(sysargs::mmap_len_ok(sysargs::MAX_MMAP + 1, 0), None);
+    // total cap
+    assert_eq!(sysargs::mmap_len_ok(0x1000, sysargs::MAX_HEAP - 0x1000), Some(0x1000));
+    assert_eq!(sysargs::mmap_len_ok(0x1000, sysargs::MAX_HEAP), None);
 }
