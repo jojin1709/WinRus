@@ -32,6 +32,10 @@ use crate::{serial_println, PHYS_MEMORY_OFFSET};
 static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 static ECHO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/echo.elf"));
 static IOTEST_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/iotest.elf"));
+static APITEST_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apitest.elf"));
+static CLOCK_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clock.elf"));
+static SNAKE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/snake.elf"));
+static VIEWER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.elf"));
 
 pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_END: u64 = 0x6000_0000;
@@ -774,6 +778,17 @@ pub extern "C" fn scheduler_resume_inner() {
                 serial_println!(
                     "USER CRASH pid={pid} '{name}' cr2={cr2:#x} rip={rip:#x} err={err:#x}"
                 );
+                // Diagnostics go to the SERIAL log only (never into the
+                // user program's window): its own saved registers - no
+                // kernel memory or kernel addresses are dumped.
+                {
+                    let p = proc_ref(cur as usize);
+                    serial_println!(
+                        "USER CRASH regs rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x}",
+                        p.ctx.regs[0], p.ctx.regs[1], p.ctx.regs[2], p.ctx.regs[3],
+                        p.ctx.regs[4], p.ctx.regs[5], p.ctx.regs[6], p.ctx.rsp
+                    );
+                }
                 exit_log_push(pid, -1);
                 crate::wm::user_app_exited(win, -1, true);
             }
@@ -1193,7 +1208,8 @@ fn dispatch_syscall(idx: usize) -> Flow {
                         }
                         Some(_) => {
                             let p = proc_mut(idx);
-                            for (fd, slot) in p.fds.iter_mut().enumerate() {
+                            // fd 1 is reserved for stdout: files never take it.
+                            for (fd, slot) in p.fds.iter_mut().enumerate().filter(|(fd, _)| *fd != 1) {
                                 if slot.is_none() {
                                     *slot = Some(Fd { path: path.clone(), offset: 0, write: write_mode });
                                     ret = fd as i64;
@@ -1485,6 +1501,20 @@ fn map_page_ex(
 fn map_page(cr3: u64, va: u64, phys: u64) -> Result<(), &'static str> {
     map_page_ex(cr3, va, phys, true, true)
 }
+/// Write one u64 into a user address space (via the physmap), used
+/// for PIE relocation processing before the program runs.
+fn write_user_u64(cr3: u64, va: u64, v: u64) -> bool {
+    match lookup_phys(cr3, va & !0xFFF) {
+        Some(phys) => {
+            unsafe {
+                core::ptr::write_volatile(phys_to_virt(phys + (va & 0xFFF)) as *mut u64, v);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
 fn lookup_phys(cr3: u64, va: u64) -> Option<u64> {
     let pml4_i = ((va >> 39) & 0x1FF) as usize;
     let pdpt_i = ((va >> 30) & 0x1FF) as usize;
@@ -1626,6 +1656,31 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
         free_user_tables(new_cr3);
         return Err(e);
     }
+    // Apply PIE RELATIVE relocations (Stage 17): the user programs are
+    // linked position-independent, so GOT slots (e.g. core::str::
+    // from_utf8) contain R_X86_64_RELATIVE entries that must be written
+    // before the program runs - otherwise an indirect call jumps to 0.
+    // The pure parser validates every entry (target inside our own
+    // writable segments, checked arithmetic, capped count, RELATIVE
+    // only) and returns the writes to perform.
+    match crate::elfload::plan_relocations(bytes, &info) {
+        Ok(plan) => {
+            let mut applied = 0u32;
+            for (target, value) in plan {
+                if write_user_u64(new_cr3, target, value) {
+                    applied += 1;
+                }
+            }
+            if applied > 0 {
+                serial_println!("ELF relocations: {applied} applied");
+            }
+        }
+        Err(e) => {
+            serial_println!("ELF relocations rejected: {e:?}");
+            free_user_tables(new_cr3);
+            return Err("bad dynamic relocations");
+        }
+    }
     // Kernel stack for this process (fault/syscall entry via TSS).
     // Owned by the Process and freed on reap (was Box::leak'ed).
     let kstack: alloc::boxed::Box<[u8]> = alloc::vec![0u8; 64 * 1024].into_boxed_slice();
@@ -1674,12 +1729,34 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
     Ok(pid)
 }
 
-/// Stage 14: install the embedded example apps as real files under
-/// /apps on the WinRusFS disk (once; existing files are kept). After
-/// this they launch from disk like any other ELF (and survive
-/// reboots), e.g. Terminal `run /apps/hello.elf`.
-pub fn ensure_apps_installed() {
-    if !crate::fs::is_mounted() {
+// Apps with a disk copy under /apps (the classic examples, launched from
+// Explorer / by path). The Stage 17 samples (apitest, clock, snake,
+// viewer) are embedded-only and started by name - copying them too made
+// the one-time install slow enough to stall tests on a fresh disk.
+const EMBEDDED_APPS: [(&str, &[u8]); 3] = [
+    ("hello.elf", HELLO_ELF),
+    ("echo.elf", ECHO_ELF),
+    ("iotest.elf", IOTEST_ELF),
+];
+
+static mut APPS_INSTALL_ACTIVE: bool = false;
+static mut APPS_INSTALL_NEXT: usize = 0;
+
+/// Ask for the /apps install. The actual disk writes happen in the
+/// main loop, one app per pass: a 720 KiB PIO write takes seconds
+/// under host load, and the spawn that triggered the install must
+/// not wait for it (it used to stall every test that ran an embedded
+/// app on a fresh disk).
+pub fn request_apps_install() {
+    unsafe {
+        *addr_of_mut!(APPS_INSTALL_ACTIVE) = true;
+    }
+}
+
+/// Main-loop: install at most ONE missing embedded app per call.
+pub fn service_apps_install() {
+    let active = unsafe { *addr_of_mut!(APPS_INSTALL_ACTIVE) };
+    if !active || !crate::fs::is_mounted() {
         return;
     }
     let apps = match crate::fs::find_child(0, "apps") {
@@ -1689,13 +1766,30 @@ pub fn ensure_apps_installed() {
             Err(_) => return,
         },
     };
-    for (name, bytes) in [("hello.elf", HELLO_ELF), ("echo.elf", ECHO_ELF), ("iotest.elf", IOTEST_ELF)] {
-        if crate::fs::find_child(apps, name).is_none() {
-            if let Ok(idx) = crate::fs::create(apps, name, false) {
-                let _ = crate::fs::write_file(idx, bytes);
+    unsafe {
+        while *addr_of_mut!(APPS_INSTALL_NEXT) < EMBEDDED_APPS.len() {
+            let n = *addr_of_mut!(APPS_INSTALL_NEXT);
+            *addr_of_mut!(APPS_INSTALL_NEXT) = n + 1;
+            let (name, bytes) = EMBEDDED_APPS[n];
+            if crate::fs::find_child(apps, name).is_none() {
+                if let Ok(idx) = crate::fs::create(apps, name, false) {
+                    let _ = crate::fs::write_file(idx, bytes);
+                }
+                return; // one file per main-loop pass
             }
         }
+        *addr_of_mut!(APPS_INSTALL_ACTIVE) = false;
+        serial_println!("APPS: all embedded apps installed under /apps");
     }
+}
+
+/// Stage 14: install the embedded example apps as real files under
+/// /apps on the WinRusFS disk (once; existing files are kept). Kept
+/// for callers that want it done synchronously; normal boots use
+/// request_apps_install + service_apps_install instead.
+pub fn ensure_apps_installed() {
+    request_apps_install();
+    service_apps_install();
 }
 
 /// Terminate the process hosting window `window_id` (window closed
@@ -1722,12 +1816,17 @@ pub fn terminate_by_window(window_id: u32) -> bool {
 
 pub fn spawn_embedded(name: &str) -> Result<u32, &'static str> {
     // First embedded run also installs /apps/*.elf onto the disk
-    // (lazy: boot alone never mutates the owner's disk).
-    ensure_apps_installed();
+    // (lazy: boot alone never mutates the owner's disk; the writes are
+    // done by the main loop so this spawn never waits for them).
+    request_apps_install();
     match name {
         "hello" => spawn_elf(HELLO_ELF, "hello"),
         "echo" => spawn_elf(ECHO_ELF, "echo"),
         "iotest" => spawn_elf(IOTEST_ELF, "iotest"),
+        "apitest" => spawn_elf(APITEST_ELF, "apitest"),
+        "clock" => spawn_elf(CLOCK_ELF, "clock"),
+        "snake" => spawn_elf(SNAKE_ELF, "snake"),
+        "viewer" => spawn_elf(VIEWER_ELF, "viewer"),
         _ => Err("unknown embedded program (try hello/echo)"),
     }
 }

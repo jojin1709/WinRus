@@ -527,3 +527,129 @@ fn sysargs_surface_and_mmap() {
     assert_eq!(sysargs::mmap_len_ok(0x1000, sysargs::MAX_HEAP - 0x1000), Some(0x1000));
     assert_eq!(sysargs::mmap_len_ok(0x1000, sysargs::MAX_HEAP), None);
 }
+
+// ---- Stage 17: relocation planning (malformed PT_DYNAMIC) ----
+
+/// ELF64 with two PT_LOAD segments - RX at 0x40000000 (file 0x1000) and
+/// RW at 0x40001000 (file 0x2000) - plus PT_DYNAMIC at 0x40001100
+/// (file 0x2100) and a RELA table at 0x40001200 (file 0x2200).
+fn make_dyn_elf(rela_va: u64, relasz: u64, relaent: u64, relocs: &[(u64, u64, u64)], dt_rel: bool) -> Vec<u8> {
+    let mut b = vec![0u8; 0x2400];
+    b[0..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2;
+    b[5] = 1;
+    b[6] = 1;
+    b[18..20].copy_from_slice(&62u16.to_le_bytes());
+    b[24..32].copy_from_slice(&0x40000000u64.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[52..54].copy_from_slice(&56u16.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&3u16.to_le_bytes()); // 3 phdrs
+    let mut phdr = |i: usize, p_type: u32, flags: u32, off: u64, va: u64, filesz: u64, memsz: u64| {
+        let ph = 64 + i * 56;
+        b[ph..ph + 4].copy_from_slice(&p_type.to_le_bytes());
+        b[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
+        b[ph + 8..ph + 16].copy_from_slice(&off.to_le_bytes());
+        b[ph + 16..ph + 24].copy_from_slice(&va.to_le_bytes());
+        b[ph + 32..ph + 40].copy_from_slice(&filesz.to_le_bytes());
+        b[ph + 40..ph + 48].copy_from_slice(&memsz.to_le_bytes());
+    };
+    phdr(0, 1, 5, 0x1000, 0x40000000, 0x100, 0x100); // RX
+    phdr(1, 1, 6, 0x2000, 0x40001000, 0x400, 0x1000); // RW (file part 0x400)
+    phdr(2, 2, 6, 0x2100, 0x40001100, 0x200, 0x200); // PT_DYNAMIC
+    // dynamic entries at file 0x2100
+    let mut dyn_entries: Vec<(u64, u64)> = vec![(7, rela_va), (8, relasz), (9, relaent)];
+    if dt_rel {
+        dyn_entries.push((17, 0x40001200)); // DT_REL
+    }
+    dyn_entries.push((0, 0));
+    let mut o = 0x2100usize;
+    for (t, v) in dyn_entries {
+        b[o..o + 8].copy_from_slice(&t.to_le_bytes());
+        b[o + 8..o + 16].copy_from_slice(&v.to_le_bytes());
+        o += 16;
+    }
+    // RELA entries at file 0x2200
+    let mut o = 0x2200usize;
+    for (off, info, addend) in relocs {
+        b[o..o + 8].copy_from_slice(&off.to_le_bytes());
+        b[o + 8..o + 16].copy_from_slice(&info.to_le_bytes());
+        b[o + 16..o + 24].copy_from_slice(&addend.to_le_bytes());
+        o += 24;
+    }
+    b
+}
+
+#[test]
+fn reloc_valid_plan() {
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(0x40001010, 8, 0x40000050)], false);
+    let info = elfload::parse_elf(&b).expect("parses");
+    let plan = elfload::plan_relocations(&b, &info).expect("valid plan");
+    assert_eq!(plan, vec![(0x40001010u64, 0x40000050u64)]);
+    // no dynamic table at all -> empty plan
+    let plain = make_elf(0x4000_0000, 56, 64, &[(1, 0x1000, 0x4000_0000, 0x100, 0x100)], 0x1100);
+    let info = elfload::parse_elf(&plain).expect("parses");
+    assert!(elfload::plan_relocations(&plain, &info).unwrap().is_empty());
+}
+
+#[test]
+fn reloc_rejects_bad_targets_and_addends() {
+    // Target in the RX (non-writable) segment.
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(0x40000010, 8, 0x40000050)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::TargetOutside));
+    // Target outside every segment.
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(0x41000000, 8, 0x40000050)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::TargetOutside));
+    // Target overflows u64.
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(u64::MAX - 4, 8, 0x40000050)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::TargetOutside));
+    // Addend overflowing / pointing outside the image.
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(0x40001010, 8, u64::MAX - 8)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::AddendOverflow));
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(0x40001010, 8, 0xFFFF_8000_0000_0000)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::AddendOverflow));
+}
+
+#[test]
+fn reloc_rejects_bad_tables_and_types() {
+    // RELA table VA outside the image.
+    let b = make_dyn_elf(0x70000000, 24, 24, &[], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::BadTable));
+    // Size not a multiple of the entry size.
+    let b = make_dyn_elf(0x40001200, 25, 24, &[(0x40001010, 8, 0x40000050)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::BadTable));
+    // Wrong entry size.
+    let b = make_dyn_elf(0x40001200, 24, 16, &[(0x40001010, 8, 0x40000050)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::BadTable));
+    // Huge count.
+    let b = make_dyn_elf(0x40001200, 24 * (elfload::MAX_RELOCS as u64 + 1), 24, &[], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::TooMany));
+    // Unsupported relocation type (R_X86_64_GLOB_DAT = 6).
+    let b = make_dyn_elf(0x40001200, 24, 24, &[(0x40001010, 6, 0)], false);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::UnsupportedType(6)));
+    // DT_REL table (no addend) is unsupported.
+    let b = make_dyn_elf(0x40001200, 0, 24, &[], true);
+    let info = elfload::parse_elf(&b).unwrap();
+    assert_eq!(elfload::plan_relocations(&b, &info), Err(elfload::RelocError::UnsupportedType(17)));
+    // Truncated table: the file ends where the RELA entry starts.
+    // Either layer must reject it (the segment check may fire first).
+    let mut b = make_dyn_elf(0x40001200, 24, 24, &[(0x40001010, 8, 0x40000050)], false);
+    b.truncate(0x2200);
+    match elfload::parse_elf(&b) {
+        Err(_) => {}
+        Ok(info) => assert_eq!(
+            elfload::plan_relocations(&b, &info),
+            Err(elfload::RelocError::BadTable)
+        ),
+    }
+}

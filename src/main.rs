@@ -887,7 +887,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") | Some("test165") | Some("testiop") | Some("stress") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") | Some("test165") | Some("testiop") | Some("test17") | Some("stress") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -2630,15 +2630,58 @@ fn main() {
         click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
         all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
         // hello waits for a sibling before exiting (spawn_count), so
-        // spawn all seven first (pid 5+ can only spawn if earlier
-        // slots were reaped), then wait for exits+reaps to drain.
-        for k in 1..=7usize {
+        // spawn all seven (pid 5+ can only spawn if earlier slots were
+        // reaped), then wait for exits+reaps to drain.
+        //
+        // Prime first: on a clean disk the very first embedded run
+        // installs every app ELF to disk (megabytes over IDE PIO -
+        // 90 s+ under host load), and its spawn only appears after
+        // that. Wait for it once, up front, instead of blowing #1's
+        // budget.
+        type_text(&mut stdin, &slog, "run hello");
+        send_line(&mut stdin, "sendkey ret", 700);
+        let mut primed = false;
+        for _ in 0..450 {
+            let t = std::fs::read_to_string(&slog).unwrap_or_default();
+            if t.contains("USER SPAWN") {
+                primed = true;
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step("hello #1 spawned", primed);
+        for k in 2..=7usize {
             // Each spawn focuses its UserApp window; refocus the
             // Terminal before typing: alternate Start-menu (fixed
             // positions) and its taskbar button (index k-1 after
             // k-1 spawns, since each spawn raises its window last).
             let mut spawned = false;
             for _attempt in 0..3 {
+                // A previous attempt's command may still land late:
+                // count it instead of typing another run (which would
+                // spawn an extra process and could fill the table).
+                if std::fs::read_to_string(&slog)
+                    .map(|t| t.matches("USER SPAWN").count())
+                    .unwrap_or(0)
+                    >= k
+                {
+                    spawned = true;
+                    break;
+                }
+                // Free slot first (MAX_PROCS=4), before EVERY attempt:
+                // under host load four spun-up hellos may all still be
+                // alive, and a typed run then hits "process table full".
+                // Counts come from the serial log itself (spawns minus
+                // reaps); bounded, and no assertion is changed.
+                for _ in 0..150 {
+                    let t = std::fs::read_to_string(&slog).unwrap_or_default();
+                    let live = t.matches("USER SPAWN").count() as i64
+                        - t.matches("USER REAPED").count() as i64;
+                    if live < 4 {
+                        break;
+                    }
+                    sleep(Duration::from_millis(200));
+                }
                 if k > 1 || _attempt > 0 {
                     if _attempt == 1 {
                         let tx = 132 + ((k.saturating_sub(2)) as i32) * 176 + 84;
@@ -2650,7 +2693,9 @@ fn main() {
                 }
                 type_text(&mut stdin, &slog, "run hello");
                 send_line(&mut stdin, "sendkey ret", 700);
-                for _ in 0..40 {
+                // Long budget: the first run also installs all app ELFs
+                // to disk (megabytes over PIO, seconds under load).
+                for _ in 0..150 {
                     let n = std::fs::read_to_string(&slog)
                         .map(|t| t.matches("USER SPAWN").count())
                         .unwrap_or(0);
@@ -2776,6 +2821,149 @@ fn main() {
         drop(stdin);
         let _ = child.wait();
         println!("testiop summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // ---------------------------------------------------------- test17 mode
+    if mode.as_deref() == Some("test17") {
+        // Stage 17 App SDK proof: apitest exercises every syscall,
+        // then the sample apps (clock, viewer, snake) run for real.
+        // Requires a clean disk (delete winrus-disk.img first).
+        let ppm = cwd.join("proof17.ppm");
+        let ppm_arg = ppm.display().to_string().replace('\\', "/");
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        println!("test17: App SDK (syscalls + sample apps) -> {qemu}");
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 120));
+        let (_sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
+        // Focus the Terminal (a UserApp window may own focus) and run.
+        let term_cmd = |stdin: &mut std::process::ChildStdin, cmd: &str| {
+            click_at(stdin, &slog, 64, sh - 20); // Start
+            click_at(stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+            type_text(stdin, &slog, cmd);
+            send_line(stdin, "sendkey ret", 700);
+        };
+        let num_after = |text: &str, key: &str| -> Option<i64> {
+            let p = text.find(key)?;
+            let rest = text[p + key.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+            digits.parse().ok()
+        };
+        // --- apitest: every App SDK syscall ---
+        term_cmd(&mut stdin, "run apitest");
+        let mut api = String::new();
+        for _ in 0..600 {
+            let t = std::fs::read_to_string(&slog).unwrap_or_default();
+            if t.contains("APICHK done") {
+                api = t;
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step("apitest ran to completion", api.contains("APICHK done"));
+        for needle in [
+            "key-empty=-1",
+            "mouse-in-screen=1",
+            "fb-blit=0",
+            "fb-present=0",
+            "mkdir=0",
+            "write=9",
+            "seek=0",
+            "readn=9",
+            "APICHK data=hello-sdk",
+            "time>0=1",
+            "slept>=1s=1",
+            "mmap=1",
+            "heap-read=49",
+            "status-unknown=1",
+            "bad-ptr=-1",
+        ] {
+            all &= check_step(&format!("apitest {needle}"), api.contains(needle));
+        }
+        for (key, min) in [("fb-create=", 1i64), ("create=", 0), ("reopen=", 0), ("list=", 1)] {
+            let v = num_after(&api, key).unwrap_or(-999);
+            all &= check_step(&format!("apitest {key} >= {min} (got {v})"), v >= min);
+        }
+        // --- viewer: create a file in the Terminal, then view it ---
+        term_cmd(&mut stdin, "fill vtest.txt 1 V");
+        term_cmd(&mut stdin, "run viewer");
+        let mut viewer = String::new();
+        for _ in 0..100 {
+            let t = std::fs::read_to_string(&slog).unwrap_or_default();
+            if t.contains("VIEWER done") {
+                viewer = t;
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step("viewer ran to completion", viewer.contains("VIEWER done"));
+        let vopen = num_after(&viewer, "VIEWER open=").unwrap_or(-999);
+        all &= check_step(&format!("viewer opened the file (fd {vopen})"), vopen >= 0);
+        all &= check_step("viewer read 300 bytes", viewer.contains("VIEWER read=300"));
+        all &= check_step("viewer shows V data", viewer.contains("data=VVV"));
+        // --- snake: keys steer the framebuffer game ---
+        term_cmd(&mut stdin, "run snake");
+        let mut snake_ok = wait_log_contains(&slog, "SNAKE surface=");
+        let s_id = num_after(&std::fs::read_to_string(&slog).unwrap_or_default(), "SNAKE surface=").unwrap_or(-1);
+        snake_ok &= s_id >= 1;
+        all &= check_step(&format!("snake created a surface (id {s_id})"), snake_ok);
+        send_line(&mut stdin, "sendkey up", 400);
+        send_line(&mut stdin, "sendkey right", 400);
+        let mut keys_ok = false;
+        for _ in 0..50 {
+            let t = std::fs::read_to_string(&slog).unwrap_or_default();
+            if t.contains("SNAKE key=256") && t.contains("SNAKE key=259") {
+                keys_ok = true;
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step("snake received arrow keys (up=256, right=259)", keys_ok);
+        all &= check_step("snake game loop completed", wait_log_contains(&slog, "SNAKE done="));
+        // --- clock: time advances across two lines ---
+        term_cmd(&mut stdin, "run clock");
+        let mut clock_ts: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+        for _ in 0..100 {
+            let t = std::fs::read_to_string(&slog).unwrap_or_default();
+            clock_ts.clear();
+            for line in t.lines().filter(|l| l.contains("CLOCK t=")) {
+                for part in line.split("CLOCK t=").skip(1) {
+                    let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                    if let Ok(v) = digits.parse() {
+                        clock_ts.insert(v);
+                    }
+                }
+            }
+            if clock_ts.len() >= 2 {
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step(
+            &format!("clock ticks ({} distinct seconds)", clock_ts.len()),
+            clock_ts.len() >= 2,
+        );
+        sleep(Duration::from_millis(800));
+        send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
+        all &= check_step("proof screendump taken", ppm.exists());
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let status = child.wait().expect("failed to wait on qemu");
+        println!("qemu status={status} proof17={}", ppm.exists());
+        println!("test17 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 
