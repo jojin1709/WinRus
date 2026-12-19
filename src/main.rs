@@ -2956,6 +2956,46 @@ fn main() {
             &format!("clock ticks ({} distinct seconds)", clock_ts.len()),
             clock_ts.len() >= 2,
         );
+        // Regression: close the clock's window WHILE it is blocked in
+        // sleep(250). It must be terminated (not left Blocked), its slot
+        // freed, and a later spawn must reuse a slot. The window rect
+        // comes from the kernel's "kind=UserApp rect=x,y,WxH" log.
+        let clock_rect = (|| -> Option<(i32, i32, i32, i32)> {
+            let t = std::fs::read_to_string(&slog).ok()?;
+            let p = t.rfind("kind=UserApp rect=")?;
+            let rest = &t[p + "kind=UserApp rect=".len()..];
+            let mut it = rest.split(|c: char| !c.is_ascii_digit());
+            Some((
+                it.next()?.parse().ok()?,
+                it.next()?.parse().ok()?,
+                it.next()?.parse().ok()?,
+                it.next()?.parse().ok()?,
+            ))
+        })();
+        if let Some((wx, wy, ww, _wh)) = clock_rect {
+            click_at(&mut stdin, &slog, wx + ww - 23, wy + 15); // title-bar X
+        }
+        all &= check_step(
+            "closing a sleeping app terminates it",
+            wait_log_contains(&slog, "USER TERMINATED"),
+        );
+        all &= check_step("its slot is freed", wait_log_contains(&slog, "SLOT free"));
+        let uses_before = std::fs::read_to_string(&slog)
+            .map(|t| t.matches("SLOT use").count())
+            .unwrap_or(0);
+        term_cmd(&mut stdin, "run viewer");
+        let mut reused = false;
+        for _ in 0..100 {
+            let n = std::fs::read_to_string(&slog)
+                .map(|t| t.matches("SLOT use").count())
+                .unwrap_or(0);
+            if n > uses_before {
+                reused = true;
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step("a new app reuses the freed slot", reused);
         sleep(Duration::from_millis(800));
         send_line(&mut stdin, &format!("screendump {ppm_arg}"), 900);
         all &= check_step("proof screendump taken", ppm.exists());

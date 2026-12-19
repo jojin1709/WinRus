@@ -76,12 +76,24 @@ impl UserContext {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ProcState {
+pub enum ProcState {
     Ready,
     Running,
     /// Waiting (sleep deadline or other event): not runnable until woken.
     Blocked,
     Exited,
+}
+
+impl core::fmt::Debug for ProcState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let s = match self {
+            ProcState::Ready => "Ready",
+            ProcState::Running => "Running",
+            ProcState::Blocked => "Blocked",
+            ProcState::Exited => "Exited",
+        };
+        f.write_str(s)
+    }
 }
 
 /// One open file descriptor (Stage 17): path, byte offset and mode.
@@ -581,6 +593,7 @@ fn reap_exited() {
             let name = p.name.clone();
             free_user_tables(p.ctx.cr3);
             serial_println!("USER REAPED pid={pid} '{name}' (slot, frames, tables, kstack freed)");
+            serial_println!("SLOT free idx={i} pid={pid} '{name}'");
             // p drops here: kstack Box, name, ranges, out_lines freed.
         }
     }
@@ -1546,9 +1559,22 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
     // rules) in the pure parser shared with host unit tests.
     let info = crate::elfload::parse_elf(bytes)?;
     let entry = info.entry;
-    let slot = (0..MAX_PROCS)
-        .find(|&i| proc_slot(i).is_none())
-        .ok_or("process table full (4)")?;
+    let slot = match (0..MAX_PROCS).find(|&i| proc_slot(i).is_none()) {
+        Some(i) => i,
+        None => {
+            // Dump every occupant so a table-full failure shows who
+            // held the slots and in which state (reaping investigation).
+            for i in 0..MAX_PROCS {
+                if let Some(p) = proc_slot(i) {
+                    serial_println!(
+                        "SLOT full idx={i} pid={} state={:?} win={} keyq={} wake_at={}",
+                        p.pid, p.state, p.window_id, p.keyq.len(), p.wake_at
+                    );
+                }
+            }
+            return Err("process table full (4)");
+        }
+    };
     // New page table: clone EVERY live PML4 entry from the current
     // CR3. (The bootloader maps the kernel image/stack/GDT/IDT/TSS
     // at low canonical VAs around 0x00000100_00000000 — PML4 index
@@ -1726,6 +1752,7 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
         (*addr_of_mut!(PROCS))[slot] = Some(proc);
     }
     serial_println!("USER SPAWN pid={pid} '{display_name}' entry={entry:#x}");
+    serial_println!("SLOT use idx={slot} pid={pid} '{display_name}'");
     Ok(pid)
 }
 

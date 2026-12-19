@@ -5318,7 +5318,10 @@ pub fn open_user_app_window(title: &str) -> u32 {
     };
     wm.windows.push(win);
     wm.focused = Some(id);
-    serial_println!("WM open id={id} kind=UserApp");
+    serial_println!(
+        "WM open id={id} kind=UserApp rect={},{},{}x{}",
+        300 + off, 140 + off, 560, 360
+    );
     id
 }
 
