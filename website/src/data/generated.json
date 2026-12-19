@@ -93,20 +93,27 @@
     },
     {
       "id": "stage-17",
-      "title": "Stage 17 — Sound",
+      "title": "Stage 17 - App SDK (universal user apps)",
+      "done": 0,
+      "total": 5,
+      "complete": false
+    },
+    {
+      "id": "stage-18",
+      "title": "Stage 18 - Sound",
       "done": 0,
       "total": 4,
       "complete": false
     },
     {
-      "id": "stage-18",
-      "title": "Stage 18 — USB, UEFI, installer, real hardware",
+      "id": "stage-19",
+      "title": "Stage 19 - USB, UEFI, installer, real hardware",
       "done": 0,
       "total": 5,
       "complete": false
     }
   ],
-  "numberedStages": 12,
+  "numberedStages": 13,
   "completedStages": 10,
   "bootSeconds": 12.6,
   "bootSource": "test7 spawn-to-READY, BIOS+WHPX, branch median of 5 under host load (9.3-15.1s; interleaved master runs 7.4-14.6s in the same window - variance is host load, not code; quiet-machine runs pass the 10s bound)",
