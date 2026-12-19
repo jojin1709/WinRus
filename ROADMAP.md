@@ -375,7 +375,24 @@ old iterated-SHA-256 KDF at 1000 rounds.
       attempts (5s/10s/20s/40s/60s), and password changes require
       the current password.
 
-## Stage 17 — Sound
+## Stage 17 - App SDK (universal user apps)
+
+Status: not started (branch `stage17-app-sdk`).
+Depends on Stage 13 (Ring-3, `int 0x80` ABI, scheduler), Stage 14
+(apps from disk), Stage 15 (WinRusFS FSv2) and the 16.5 hardening
+(checked ELF loading, process reaping, syscall rules).
+
+- [ ] New syscalls: `read_key`, `read_mouse`, window framebuffer
+      create/blit, file write/seek/list/mkdir, time and sleep,
+      heap (brk or mmap), exit status.
+- [ ] Validate every user pointer and cap every size in the
+      syscall layer; host tests for the argument checks.
+- [ ] Update `user/sdk.rs` and `user/README.md` for the new ABI.
+- [ ] Three sample apps built from the SDK: clock, snake, text
+      viewer.
+- [ ] A test mode proving the new syscalls and the sample apps.
+
+## Stage 18 - Sound
 
 - [ ] Sound device driver for a QEMU-emulated device (AC'97 or
       Intel HD Audio), PCM output via DMA/PIO as the device requires.
@@ -385,7 +402,7 @@ old iterated-SHA-256 KDF at 1000 rounds.
 - [ ] Regression + proof (audible in QEMU; documented as not
       measurable from screendumps — serial/device logs as evidence).
 
-## Stage 18 — USB, UEFI, installer, real hardware
+## Stage 19 - USB, UEFI, installer, real hardware
 
 - [ ] USB host controller support (xHCI preferred) with HID keyboard/
       mouse devices in QEMU (`-device qemu-xhci` + usb-kbd/tablet).
