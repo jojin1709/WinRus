@@ -22,6 +22,7 @@ mod display;
 mod e1000;
 mod elfload;
 mod fs;
+mod sysargs;
 mod gdt;
 mod interrupts;
 mod keyboard;

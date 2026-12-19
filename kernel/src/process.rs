@@ -37,6 +37,7 @@ pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_END: u64 = 0x6000_0000;
 const STACK_TOP: u64 = 0x5000_0000;
 const STACK_PAGES: u64 = 64; // 256 KiB user stack
+const USER_HEAP_BASE: u64 = 0x4400_0000; // mmap bump region (below the stack)
 const MAX_PROCS: usize = 4;
 const SLICE_TICKS: u32 = 10; // 100 ms at 100 Hz
 
@@ -74,7 +75,17 @@ impl UserContext {
 enum ProcState {
     Ready,
     Running,
+    /// Waiting (sleep deadline or other event): not runnable until woken.
+    Blocked,
     Exited,
+}
+
+/// One open file descriptor (Stage 17): path, byte offset and mode.
+#[derive(Clone)]
+pub struct Fd {
+    path: String,
+    offset: usize,
+    write: bool,
 }
 
 pub struct Process {
@@ -88,12 +99,16 @@ pub struct Process {
     // Owned kernel stack (freed when the slot is reaped; was leaked).
     kstack: alloc::boxed::Box<[u8]>,
     ranges: Vec<(u64, u64)>,
-    // (path, per-fd read offset) - Stage 16.5 item 4.
-    fds: [Option<(String, usize)>; 4],
+    fds: [Option<Fd>; 4],
     out_lines: Vec<String>,
     window_id: u32,
     timeslice: u32,
     slices: u32,
+    // Stage 17 additions.
+    keyq: alloc::collections::VecDeque<i64>, // keys typed into its window
+    wake_at: u64,                           // PIT tick deadline for Blocked
+    heap_next: u64,                         // next mmap VA (bump)
+    heap_used: u64,                         // total mmap bytes
 }
 
 static mut PROCS: [Option<Process>; MAX_PROCS] = [None, None, None, None];
@@ -629,6 +644,8 @@ pub fn main_progress_inc() {
 /// coming, WATCHDOG fires) from "guest slow/dead" (no HB at all).
 fn heartbeat_tick(rip_rsp: Option<(u64, u64)>) {
     let now = unsafe { *addr_of_mut!(PIT_TICKS) };
+    // Stage 17: wake sleep()ing processes whose deadline passed.
+    wake_sleepers(now);
     if now % 100 == 0 {
         crate::serial_println!("HB {}", now / 100);
     }
@@ -721,6 +738,9 @@ pub extern "C" fn scheduler_on_timer(cur: *mut UserContext) -> *mut UserContext 
 enum Flow {
     Continue,
     Yield,
+    /// The syscall cannot complete yet (sleep): the process is Blocked
+    /// and the caller must switch away; the timer wake sets rax later.
+    Block,
     Exit,
 }
 
@@ -754,6 +774,7 @@ pub extern "C" fn scheduler_resume_inner() {
                 serial_println!(
                     "USER CRASH pid={pid} '{name}' cr2={cr2:#x} rip={rip:#x} err={err:#x}"
                 );
+                exit_log_push(pid, -1);
                 crate::wm::user_app_exited(win, -1, true);
             }
             set_current(-1);
@@ -788,6 +809,10 @@ pub extern "C" fn scheduler_resume_inner() {
                             p.state = ProcState::Ready;
                         }
                         p.timeslice = 0;
+                    }
+                    Flow::Block => {
+                        // Already marked Blocked by the syscall; switch away.
+                        set_current(-1);
                     }
                     Flow::Exit => {
                         set_current(-1);
@@ -884,14 +909,149 @@ fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
 }
 
 fn valid_range(p: &Process, ptr: u64, len: u64) -> bool {
-    if len > 1_048_576 {
-        return false;
+    crate::sysargs::range_ok(&p.ranges, ptr, len, crate::sysargs::MAX_IO)
+}
+
+/// True when the canonical path is under the protected /.config.
+fn is_config_path(canon: &str) -> bool {
+    canon == "/.config" || canon.starts_with("/.config/")
+}
+
+/// Split "/a/b/c" into (parent path, name) for mkdir.
+fn split_path(path: &str) -> Option<(String, String)> {
+    let trimmed = path.trim_end_matches('/');
+    let pos = trimmed.rfind('/')?;
+    let parent = if pos == 0 { String::from("/") } else { String::from(&trimmed[..pos]) };
+    let name = String::from(&trimmed[pos + 1..]);
+    if name.is_empty() {
+        return None;
     }
-    let end = match ptr.checked_add(len) {
-        Some(e) => e,
-        None => return false,
+    Some((parent, name))
+}
+
+// ------------------------------------------- Stage 17: app syscall helpers
+
+/// Recent exit codes by pid (ring), so apps can query a sibling's
+/// status after its slot was reaped.
+const EXIT_LOG_LEN: usize = 8;
+static mut EXIT_LOG: [(u32, i64); EXIT_LOG_LEN] = [(0, 0); EXIT_LOG_LEN];
+static mut EXIT_LOG_HEAD: usize = 0;
+
+fn exit_log_push(pid: u32, code: i64) {
+    unsafe {
+        let head = *addr_of_mut!(EXIT_LOG_HEAD);
+        (*addr_of_mut!(EXIT_LOG))[head % EXIT_LOG_LEN] = (pid, code);
+        *addr_of_mut!(EXIT_LOG_HEAD) = head + 1;
+    }
+}
+
+fn exit_log_get(pid: u32) -> i64 {
+    unsafe {
+        for (p, c) in (*addr_of_mut!(EXIT_LOG)).iter().rev() {
+            if *p == pid && *p != 0 {
+                return *c;
+            }
+        }
+    }
+    i64::MIN
+}
+
+/// Queue a decoded key for the process owning `window_id` (the focused
+/// UserApp window). Called from WM key handlers in main-loop context.
+pub fn push_key_for_window(window_id: u32, code: i64) {
+    for i in 0..MAX_PROCS {
+        let hit = matches!(proc_slot(i).map(|p| p.window_id), Some(w) if w == window_id);
+        if hit {
+            let p = proc_mut(i);
+            if p.keyq.len() >= 64 {
+                p.keyq.pop_front(); // drop oldest, keep newest
+            }
+            p.keyq.push_back(code);
+            return;
+        }
+    }
+}
+
+/// Wake Blocked processes whose sleep deadline passed (timer IRQ).
+fn wake_sleepers(now: u64) {
+    for i in 0..MAX_PROCS {
+        let due = matches!(
+            proc_slot(i),
+            Some(p) if p.state == ProcState::Blocked && p.wake_at != 0 && p.wake_at <= now
+        );
+        if due {
+            let p = proc_mut(i);
+            p.wake_at = 0;
+            p.state = ProcState::Ready;
+            p.ctx.regs[0] = 0; // sleep() returns 0
+        }
+    }
+}
+
+/// Copy a user string in (range-capped, NUL-free, lossy UTF-8).
+fn user_string(idx: usize, ptr: u64, len: u64) -> Option<String> {
+    if !crate::sysargs::range_ok(&proc_ref(idx).ranges, ptr, len, crate::sysargs::MAX_STR) {
+        return None;
+    }
+    let bytes = with_user_access(|| unsafe {
+        core::slice::from_raw_parts(ptr as *const u8, len as usize).to_vec()
+    });
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Anonymous user heap: allocate + map RW/NX pages at the process's
+/// bump pointer and record the range. Returns the base VA or -1.
+fn user_mmap(idx: usize, size: u64) -> i64 {
+    let (cr3, heap_next, heap_used) = {
+        let p = proc_ref(idx);
+        (p.ctx.cr3, p.heap_next, p.heap_used)
     };
-    p.ranges.iter().any(|&(lo, hi)| ptr >= lo && end <= hi)
+    let Some(rounded) = crate::sysargs::mmap_len_ok(size, heap_used) else {
+        return -1;
+    };
+    let heap_limit = STACK_TOP - STACK_PAGES * 4096;
+    if heap_next.checked_add(rounded).map_or(true, |e| e > heap_limit) {
+        return -1;
+    }
+    let mut va = heap_next;
+    while va < heap_next + rounded {
+        let Some(frame) = alloc_zeroed_frame() else {
+            // Roll back the pages mapped so far.
+            let mut back = heap_next;
+            while back < va {
+                if let Some(phys) = lookup_phys(cr3, back) {
+                    free_frame_phys(phys);
+                }
+                back += 4096;
+            }
+            return -1;
+        };
+        if let Err(_e) = map_page_ex(cr3, va, frame, true, false) {
+            free_frame_phys(frame);
+            let mut back = heap_next;
+            while back < va {
+                if let Some(phys) = lookup_phys(cr3, back) {
+                    free_frame_phys(phys);
+                }
+                back += 4096;
+            }
+            return -1;
+        }
+        va += 4096;
+    }
+    let p = proc_mut(idx);
+    if let Some(last) = p.ranges.last_mut() {
+        if last.1 == heap_next {
+            last.1 = heap_next + rounded;
+        } else {
+            p.ranges.push((heap_next, heap_next + rounded));
+        }
+    } else {
+        p.ranges.push((heap_next, heap_next + rounded));
+    }
+    p.heap_next = heap_next + rounded;
+    p.heap_used += rounded;
+    heap_next as i64
 }
 
 fn proc_append_text(p: &mut Process, text: &str) {
@@ -924,13 +1084,17 @@ fn dispatch_syscall(idx: usize) -> Flow {
     // which runs after we cli again at the end.
     x86_64::instructions::interrupts::enable();
     // regs order: rax rbx rcx rdx rsi rdi rbp r8..r15
-    let (nr, a1, a2, a3, pid, win) = {
+    // 6-argument ABI (Stage 17): rdi rsi rdx rcx r8 r9.
+    let (nr, a1, a2, a3, a4, a5, a6, pid, win) = {
         let p = proc_ref(idx);
         (
             p.ctx.regs[0], // rax = number
             p.ctx.regs[5], // rdi
             p.ctx.regs[4], // rsi
             p.ctx.regs[3], // rdx
+            p.ctx.regs[2], // rcx
+            p.ctx.regs[7], // r8
+            p.ctx.regs[8], // r9
             p.pid,
             p.window_id,
         )
@@ -940,6 +1104,7 @@ fn dispatch_syscall(idx: usize) -> Flow {
     match nr {
         0 => {
             // exit(code)
+            exit_log_push(pid, a1 as i64);
             let p = proc_mut(idx);
             p.state = ProcState::Exited;
             p.exit_code = a1 as i64;
@@ -948,86 +1113,129 @@ fn dispatch_syscall(idx: usize) -> Flow {
             flow = Flow::Exit;
         }
         1 => {
-            // write(fd=1, ptr, len)
-            if a1 == 1 && valid_range(proc_ref(idx), a2, a3) {
-                let text = with_user_access(|| unsafe {
-                    let s = core::slice::from_raw_parts(a2 as *const u8, a3 as usize);
-                    String::from_utf8_lossy(s).into_owned()
-                });
-                let shown: String = text.trim_end_matches('\n').chars().take(110).collect();
-                serial_println!("USER-OUT pid={pid} {shown}");
-                proc_append_text(proc_mut(idx), &text);
-                crate::wm::user_window_dirty();
-                ret = a3 as i64;
+            // write(fd, ptr, len): fd 1 = stdout (window text),
+            // fd > 1 = a file opened for writing at its offset.
+            if valid_range(proc_ref(idx), a2, a3) {
+                if a1 == 1 {
+                    let text = with_user_access(|| unsafe {
+                        let s = core::slice::from_raw_parts(a2 as *const u8, a3 as usize);
+                        String::from_utf8_lossy(s).into_owned()
+                    });
+                    let shown: String = text.trim_end_matches('\n').chars().take(110).collect();
+                    serial_println!("USER-OUT pid={pid} {shown}");
+                    proc_append_text(proc_mut(idx), &text);
+                    crate::wm::user_window_dirty();
+                    ret = a3 as i64;
+                } else {
+                    // File write at the fd offset (read-modify-write;
+                    // the FS caps files at 16 MiB).
+                    let fd = a1 as usize;
+                    let cur = proc_ref(idx).fds.get(fd).cloned().flatten();
+                    if let Some(mut f) = cur.filter(|f| f.write) {
+                        if let Some(fidx) = crate::fs::resolve(&f.path, 0) {
+                            let mut file: Vec<u8> = Vec::new();
+                            if crate::fs::read_file(fidx, &mut file).is_ok() {
+                                let data = with_user_access(|| unsafe {
+                                    core::slice::from_raw_parts(a2 as *const u8, a3 as usize).to_vec()
+                                });
+                                let off = f.offset.min(file.len());
+                                let end = off + data.len();
+                                if file.len() < end {
+                                    file.resize(end, 0);
+                                }
+                                file[off..end].copy_from_slice(&data);
+                                if crate::fs::write_file(fidx, &file).is_ok() {
+                                    f.offset = end;
+                                    proc_mut(idx).fds[fd] = Some(f);
+                                    ret = a3 as i64;
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 serial_println!("USER BADWRITE pid={pid} fd={a1} ptr={a2:#x} len={a3}");
             }
         }
         2 => {
-            // open(path_ptr, len) -> fd, or -1 (missing/dir/denied).
-            // Stage 16.5: open validates existence now, and user
-            // programs may not open anything under /.config/*.
+            // open(path_ptr, len, flags) -> fd, or -1. flags: 0 read
+            // (default), 1 write (must exist), 2 write (create if
+            // missing). User programs may not open /.config/*.
             if valid_range(proc_ref(idx), a1, a2) {
                 let path = with_user_access(|| unsafe {
                     let s = core::slice::from_raw_parts(a1 as *const u8, a2 as usize);
                     String::from_utf8_lossy(s).into_owned()
                 });
+                let write_mode = a3 != 0;
                 let lexical_deny = path == "/.config"
                     || path.starts_with("/.config/")
                     || path == ".config"
                     || path.starts_with(".config/");
                 if lexical_deny {
                     serial_println!("USER DENIED-OPEN pid={pid} '{path}' (/.config)");
-                } else if let Some(fidx) = crate::fs::resolve(&path, 0) {
-                    let canon = crate::fs::path_of(fidx);
-                    if canon == "/.config" || canon.starts_with("/.config/") {
-                        serial_println!("USER DENIED-OPEN pid={pid} '{canon}' (/.config)");
-                    } else if crate::fs::is_dir(fidx) {
-                        serial_println!("USER OPEN-DIR pid={pid} '{path}'");
-                    } else {
-                        let p = proc_mut(idx);
-                        for (fd, slot) in p.fds.iter_mut().enumerate() {
-                            if slot.is_none() {
-                                *slot = Some((path.clone(), 0));
-                                ret = fd as i64;
-                                break;
+                } else {
+                    let mut fidx = crate::fs::resolve(&path, 0);
+                    if fidx.is_none() && a3 == 2 {
+                        if let Some((parent, name)) = split_path(&path) {
+                            if let Some(pi) = crate::fs::resolve(&parent, 0) {
+                                if let Ok(ni) = crate::fs::create(pi, &name, false) {
+                                    fidx = Some(ni);
+                                }
                             }
                         }
                     }
-                } else {
-                    serial_println!("USER OPEN-FAIL pid={pid} '{path}' (missing)");
+                    match fidx {
+                        Some(fi) if is_config_path(&crate::fs::path_of(fi)) => {
+                            serial_println!("USER DENIED-OPEN pid={pid} '{}' (/.config)", crate::fs::path_of(fi));
+                        }
+                        Some(fi) if crate::fs::is_dir(fi) => {
+                            serial_println!("USER OPEN-DIR pid={pid} '{path}'");
+                        }
+                        Some(_) => {
+                            let p = proc_mut(idx);
+                            for (fd, slot) in p.fds.iter_mut().enumerate() {
+                                if slot.is_none() {
+                                    *slot = Some(Fd { path: path.clone(), offset: 0, write: write_mode });
+                                    ret = fd as i64;
+                                    break;
+                                }
+                            }
+                        }
+                        None => {
+                            serial_println!("USER OPEN-FAIL pid={pid} '{path}' (missing)");
+                        }
+                    }
                 }
             }
         }
         3 => {
-            // read(fd, buf, cap) -> n, honoring the per-fd offset:
-            // successive reads continue where the last one stopped;
-            // 0 at EOF, -1 on bad fd/denied/missing.
+            // read(fd, buf, cap) -> n at the fd offset; 0 at EOF,
+            // -1 on bad fd/denied/missing.
             let fd = a1 as usize;
             let cur = proc_ref(idx).fds.get(fd).cloned().flatten();
-            if let Some((path, offset)) = cur {
+            if let Some(f) = cur {
                 if valid_range(proc_ref(idx), a2, a3) {
-                    if let Some(fidx) = crate::fs::resolve(&path, 0) {
+                    if let Some(fidx) = crate::fs::resolve(&f.path, 0) {
                         let canon = crate::fs::path_of(fidx);
-                        if canon == "/.config" || canon.starts_with("/.config/") {
+                        if is_config_path(&canon) {
                             serial_println!("USER DENIED-READ pid={pid} '{canon}' (/.config)");
                         } else if !crate::fs::is_dir(fidx) {
                             let mut buf: Vec<u8> = Vec::new();
                             if crate::fs::read_file(fidx, &mut buf).is_ok() {
-                                let avail = buf.len().saturating_sub(offset);
+                                let avail = buf.len().saturating_sub(f.offset);
                                 let n = (avail as u64).min(a3) as usize;
                                 if n > 0 {
                                     with_user_access(|| unsafe {
                                         core::ptr::copy_nonoverlapping(
-                                            buf.as_ptr().add(offset),
+                                            buf.as_ptr().add(f.offset),
                                             a2 as *mut u8,
                                             n,
                                         );
                                     });
                                     let p = proc_mut(idx);
                                     if let Some(slot) = p.fds.get_mut(fd) {
-                                        if let Some((_, off)) = slot {
-                                            *off += n;
+                                        if let Some(s) = slot {
+                                            s.offset += n;
                                         }
                                     }
                                 }
@@ -1058,6 +1266,130 @@ fn dispatch_syscall(idx: usize) -> Flow {
             // spawn_count(): total processes ever spawned (lets a
             // program wait until a sibling exists, via yield loop).
             ret = (unsafe { *addr_of_mut!(NEXT_PID) } - 1) as i64;
+        }
+        8 => {
+            // read_key() -> next key for this window, or -1.
+            let p = proc_mut(idx);
+            ret = p.keyq.pop_front().unwrap_or(-1);
+        }
+        9 => {
+            // read_mouse() -> x | y<<16 | buttons<<32 (current state).
+            let (mx, my) = crate::mouse::last_pos();
+            let b = crate::mouse::last_buttons() as i64;
+            ret = (mx as i64 & 0xFFFF) | ((my as i64 & 0xFFFF) << 16) | (b << 32);
+        }
+        10 => {
+            // fb_create(w, h) -> surface id, or -1.
+            if let Some(id) = crate::wm::fb_create(win, a1 as u32, a2 as u32) {
+                ret = id as i64;
+            }
+        }
+        11 => {
+            // fb_blit(id, x, y, w, h, src_ptr): 6 args.
+            let (id, bx, by, bw, bh, src) = (a1 as u32, a2 as i32, a3 as i32, a4 as u32, a5 as u32, a6);
+            if let Some(len) = crate::sysargs::blit_len(bw, bh) {
+                if crate::sysargs::range_ok(
+                    &proc_ref(idx).ranges,
+                    src,
+                    len,
+                    crate::sysargs::MAX_SURFACE_BYTES,
+                ) {
+                    let pixels = with_user_access(|| unsafe {
+                        core::slice::from_raw_parts(src as *const u32, (bw as usize) * (bh as usize)).to_vec()
+                    });
+                    if crate::wm::fb_blit(win, id, bx, by, bw, bh, &pixels) {
+                        ret = 0;
+                    }
+                }
+            }
+        }
+        12 => {
+            // fb_present(id): draw the surface into the window.
+            if crate::wm::fb_present(win, a1 as u32) {
+                ret = 0;
+            }
+        }
+        13 => {
+            // seek(fd, offset) -> new offset or -1.
+            let fd = a1 as usize;
+            let p = proc_mut(idx);
+            if let Some(slot) = p.fds.get_mut(fd) {
+                if let Some(f) = slot {
+                    f.offset = a2 as usize;
+                    ret = f.offset as i64;
+                }
+            }
+        }
+        14 => {
+            // list(path, len, buf, cap) -> bytes written ("name\n" per
+            // entry) or -1.
+            let path = user_string(idx, a1, a2);
+            match path {
+                Some(path) if crate::sysargs::path_ok(path.as_bytes()) => {
+                    if valid_range(proc_ref(idx), a3, a4) {
+                        if let Some(di) = crate::fs::resolve(&path, 0) {
+                            if !is_config_path(&crate::fs::path_of(di)) {
+                                let mut text = String::new();
+                                for (_i, name, is_dir, _sz) in crate::fs::list(di) {
+                                    text.push_str(&name);
+                                    if is_dir {
+                                        text.push('/');
+                                    }
+                                    text.push('\n');
+                                }
+                                let bytes = text.as_bytes();
+                                let n = bytes.len().min(a4 as usize);
+                                with_user_access(|| unsafe {
+                                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), a3 as *mut u8, n);
+                                });
+                                ret = n as i64;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        15 => {
+            // mkdir(path, len) -> 0 or -1.
+            let path = user_string(idx, a1, a2);
+            match path {
+                Some(path) if crate::sysargs::path_ok(path.as_bytes()) => {
+                    if let Some((parent, name)) = split_path(&path) {
+                        if let Some(pi) = crate::fs::resolve(&parent, 0) {
+                            if !is_config_path(&crate::fs::path_of(pi))
+                                && crate::fs::create(pi, &name, true).is_ok()
+                            {
+                                ret = 0;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        16 => {
+            // time() -> unix seconds.
+            ret = crate::rtc::unix_seconds() as i64;
+        }
+        17 => {
+            // sleep(ms): block until the PIT deadline (timer wakes us).
+            if a1 == 0 {
+                ret = 0;
+            } else {
+                let p = proc_mut(idx);
+                p.wake_at = unsafe { *addr_of_mut!(PIT_TICKS) } + (a1 / 10).max(1);
+                p.state = ProcState::Blocked;
+                flow = Flow::Block;
+            }
+        }
+        18 => {
+            // mmap(size) -> base VA of zeroed RW/NX pages, or -1.
+            ret = user_mmap(idx, a1);
+        }
+        19 => {
+            // status(pid) -> last exit code, or i64::MIN if unknown.
+            ret = exit_log_get(a1 as u32);
         }
         _ => {
             serial_println!("USER BAD-SYSCALL pid={pid} nr={nr}");
@@ -1330,6 +1662,10 @@ fn spawn_elf(bytes: &[u8], display_name: &str) -> Result<u32, &'static str> {
         window_id,
         timeslice: 0,
         slices: 0,
+        keyq: alloc::collections::VecDeque::new(),
+        wake_at: 0,
+        heap_next: USER_HEAP_BASE,
+        heap_used: 0,
     };
     unsafe {
         (*addr_of_mut!(PROCS))[slot] = Some(proc);
@@ -1377,6 +1713,7 @@ pub fn terminate_by_window(window_id: u32) -> bool {
             p.state = ProcState::Exited;
             p.exit_code = -2;
             serial_println!("USER TERMINATED pid={} '{}' (window closed)", p.pid, p.name);
+            exit_log_push(p.pid, -2);
             return true;
         }
     }
