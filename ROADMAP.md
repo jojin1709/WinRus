@@ -377,20 +377,32 @@ old iterated-SHA-256 KDF at 1000 rounds.
 
 ## Stage 17 - App SDK (universal user apps)
 
-Status: not started (branch `stage17-app-sdk`).
-Depends on Stage 13 (Ring-3, `int 0x80` ABI, scheduler), Stage 14
-(apps from disk), Stage 15 (WinRusFS FSv2) and the 16.5 hardening
-(checked ELF loading, process reaping, syscall rules).
+Status: implemented and tested on branch `stage17-app-sdk`
+(merge pending). Depends on Stage 13 (Ring-3, `int 0x80` ABI,
+scheduler), Stage 14 (apps from disk), Stage 15 (WinRusFS FSv2)
+and the 16.5 hardening (checked ELF loading, process reaping,
+syscall rules).
 
-- [ ] New syscalls: `read_key`, `read_mouse`, window framebuffer
+- [x] New syscalls: `read_key`, `read_mouse`, window framebuffer
       create/blit, file write/seek/list/mkdir, time and sleep,
       heap (brk or mmap), exit status.
-- [ ] Validate every user pointer and cap every size in the
-      syscall layer; host tests for the argument checks.
-- [ ] Update `user/sdk.rs` and `user/README.md` for the new ABI.
-- [ ] Three sample apps built from the SDK: clock, snake, text
-      viewer.
-- [ ] A test mode proving the new syscalls and the sample apps.
+- [x] Validate every user pointer and cap every size in the
+      syscall layer; host tests for the argument checks
+      (`kernel/src/sysargs.rs`).
+- [x] Update `user/sdk.rs` and `user/README.md` for the new ABI.
+- [x] Three sample apps built from the SDK: clock, snake, text
+      viewer (plus `apitest` exercising every syscall).
+- [x] A test mode proving the new syscalls and the sample apps
+      (`cargo run -- test17`).
+
+Notes: the loader applies PIE `R_X86_64_RELATIVE` relocations
+after validating every entry (writable target inside the program,
+checked arithmetic, capped count, RELATIVE only; host tests cover
+malformed `PT_DYNAMIC`). fd 1 is reserved for stdout. `read_key`
+is non-blocking (-1 when the queue is empty); `sleep` blocks the
+process and lets others run. `/apps` installs happen in the main
+loop (one file per pass) so a spawn never waits on slow disk
+writes; the Stage 17 samples are embedded-only.
 
 ## Stage 18 - Sound
 

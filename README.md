@@ -28,6 +28,7 @@ Works today:
 - **Desktop & window manager** — movable/resizable windows, edge snapping, taskbar with tray and hardware clock, two-column Start menu with live search, calendar popup, Show-desktop strip, right-click desktop menu, and an Alt+Tab switcher.
 - **Files & apps** — persistent WinRusFS disk (Explorer with sidebar, list/icon views, copy/cut/paste, multi-select and a working Recycle Bin), Text editor, Terminal, Calculator, Paint + Image Viewer, Minesweeper, Clock, Control Panel and Task Manager. FSv2 adds fragmented file extents, per-file timestamps, free-space accounting and a boot-time `fsck` (report-only); v1 disks migrate in place. The data disk works over IDE or SATA/AHCI (`QEMU_DISK=sata`).
 - **User mode** — real Ring-3 ELF programs with private page tables, `int 0x80` syscalls, a preemptive 100 Hz scheduler, and one window per program; a crashed program is terminated without taking the OS down. Try `run hello` in the Terminal.
+- **App SDK (Stage 17)** — user apps get keyboard/mouse input (`read_key`, `read_mouse`), their own window framebuffer (`fb_create`/`fb_blit`/`fb_present`), file write/seek/list/mkdir, time and blocking sleep, `mmap` heaps and exit status. Sample apps: `clock`, `snake`, `viewer` (see `user/README.md`).
 - **Hardening (Stage 16.5)** — checked ELF loading with rollback, exited processes fully reaped (slots/page tables/stacks freed), crash-safe file writes, per-fd syscall file offsets with `/.config` denied to user programs, interrupts on during syscall disk work, NX on user data/stack pages (NXE when the CPU supports it), and a full-screen panic display (message, RIP/registers, recent serial lines).
 - **Networking (QEMU user-net)** — e1000 NIC driver with ARP/IPv4/ICMP/UDP/TCP, DHCP, DNS, and a text web Browser for plain `http://` pages (no HTTPS/TLS yet): try `ping 10.0.2.2` or open the Browser and visit a site.
 - **Optional login** — accounts created in Control Panel store only a PBKDF2-HMAC-SHA256 hash (10000 rounds, random salt); wrong attempts back off (5s→60s) and changing the password requires the current one. Sign-in is enforced at boot when an account exists. This is hobby-grade single-user protection, **not a security boundary**.
@@ -44,7 +45,7 @@ Not yet / known limits:
 ## Project layout
 
 - `kernel/src/` — the OS: `main.rs` (boot), `memory.rs` (frames + heap), `interrupts.rs` + `gdt.rs` (IDT/PIC/GDT/TSS), `ps2.rs`/`keyboard.rs`/`mouse.rs` (input), `rtc.rs` (hardware clock), `ata.rs` (IDE PIO + block dispatch) + `fs.rs` (WinRusFS FSv2), `pci.rs`/`ahci.rs` (PCI scan + SATA), `display.rs` (framebuffer graphics, wallpaper, fonts), `wm.rs` (window manager + all apps + login + Browser), `process.rs` (Ring-3 processes, syscalls, scheduler) + `elfload.rs` (checked ELF parser), `e1000.rs` + `net.rs` + `netproto.rs` (NIC, network stack, pure packet codec), `sha256.rs` (SHA-256/HMAC/PBKDF2 password hashing), `serial.rs`.
-- `user/` — Ring-3 SDK (`sdk.rs`), example apps (`hello`, `echo`, `iotest`), linker script and ABI documentation.
+- `user/` - Ring-3 SDK (`sdk.rs`), example apps (`hello`, `echo`, `iotest`, `apitest`, `clock`, `snake`, `viewer`), linker script and ABI documentation.
 - `src/main.rs` — host runner: QEMU spawn (BIOS/UEFI, WHPX/TCG) and the headless test harness.
 - `build.rs`, `kernel/build.rs` — boot images and example-program builds.
 - `website/` — the documentation site (Astro Starlight, deployed by GitHub Actions).
@@ -71,6 +72,7 @@ cargo run -- test15       # FSv2 migration + extents/fsck on IDE and SATA/AHCI
 cargo run -- test16       # networking: DHCP, ping, DNS, HTTP, Browser (needs python on PATH)
 cargo run -- test165      # hardening: process reaping (7 spawns) + syscall rules (iotest)
 cargo run -- testiop      # minimal iotest probe (for QEMU_CPU=max QEMU_ACCEL=tcg, SMEP/SMAP on)
+cargo run -- test17       # App SDK: apitest (all syscalls) + clock/viewer/snake apps
 cargo run -- testfix      # punctuation keys + cursor-over-text proof
 cargo run -- testexc      # deliberate page fault + double fault handlers
 cargo run -- testwrap     # word-wrap proof

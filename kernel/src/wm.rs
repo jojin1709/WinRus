@@ -479,6 +479,18 @@ pub struct WindowManager {
     // Output of reaped user processes, kept for their windows after
     // the process slot/page tables/stack have been freed (Stage 16.5).
     exited_outputs: Vec<(u32, Vec<String>)>,
+    // Stage 17: user-app framebuffer surfaces (id, owning window,
+    // size, ARGB pixels) drawn inside the window's client area.
+    surfaces: Vec<Surface>,
+    next_surface: u32,
+}
+
+pub struct Surface {
+    id: u32,
+    window_id: u32,
+    w: i32,
+    h: i32,
+    px: Vec<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -616,6 +628,8 @@ impl WindowManager {
             browser_pending: None,
             in_service_pending: false,
             exited_outputs: Vec::new(),
+            surfaces: Vec::new(),
+            next_surface: 1,
         };
         // Load the persisted wallpaper theme (Stage 11): written by
         // set_wallpaper_theme to /.config/theme.cfg ("theme=N").
@@ -3530,6 +3544,7 @@ fn close_window(wm: &mut WindowManager, id: u32) {
         if wm.windows[pos].kind == WinKind::UserApp {
             crate::process::terminate_by_window(id);
             wm.exited_outputs.retain(|(wid, _)| *wid != id);
+            wm.surfaces.retain(|s| s.window_id != id);
         }
         wm.windows.remove(pos);
         serial_println!("WM close id={id}");
@@ -4437,6 +4452,20 @@ pub fn drain_input() {
     }
 }
 
+/// Stage 17: route a decoded key to the focused user-app process.
+/// Returns true when consumed (the window belongs to a user program).
+fn route_user_key(wm: &WindowManager, code: i64) -> bool {
+    if let Some(fid) = wm.focused {
+        if let Some(w) = wm.windows.iter().find(|w| w.id == fid) {
+            if w.kind == WinKind::UserApp {
+                crate::process::push_key_for_window(fid, code);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn on_key_char(ch: char, ctrl: bool) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
@@ -4451,6 +4480,10 @@ pub fn on_key_char(ch: char, ctrl: bool) {
             }
             wm.login_reset_armed = false;
             compose(d, wm);
+            return;
+        }
+        // Stage 17: focused user-app windows own their keys.
+        if route_user_key(wm, ch as i64) {
             return;
         }
         if ctrl {
@@ -4579,6 +4612,9 @@ pub fn on_key_char(ch: char, ctrl: bool) {
 pub fn on_key_backspace() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if !wm.login_active && route_user_key(wm, 8) {
+            return;
+        }
         if wm.login_active {
             if wm.login_field == 0 {
                 wm.login_user_buf.pop();
@@ -4694,6 +4730,9 @@ pub fn on_key_enter() {
             }
             return;
         }
+        if route_user_key(wm, 10) {
+            return;
+        }
         if focused_kind(wm) == Some(WinKind::ControlPanel) && wm.cp_section == 3 && wm.cp_field.is_some() {
             cp_account_submit(d, wm);
             return;
@@ -4766,6 +4805,15 @@ pub enum Arrow {
 pub fn on_arrow(dir: Arrow) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        let code = match dir {
+            Arrow::Up => 0x100,
+            Arrow::Down => 0x101,
+            Arrow::Left => 0x102,
+            Arrow::Right => 0x103,
+        };
+        if route_user_key(wm, code) {
+            return;
+        }
         match focused_kind(wm) {
             Some(WinKind::Text) | None => {
                 let Some(win) = wm.text_window() else { return };
@@ -4872,6 +4920,9 @@ pub fn on_arrow(dir: Arrow) {
 pub fn on_delete_key() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if route_user_key(wm, 0x104) {
+            return;
+        }
         match focused_kind(wm) {
             Some(WinKind::Text) | None => {
                 let Some(win) = wm.text_window() else { return };
@@ -4913,6 +4964,9 @@ pub fn on_delete_key() {
 pub fn on_escape() {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
+        if !wm.login_active && wm.ctx_menu.is_none() && wm.calendar_open == false && route_user_key(wm, 27) {
+            return;
+        }
         if wm.explorer_prompt.is_some() {
             wm.explorer_prompt = None;
             wm.prompt_buf.clear();
@@ -5264,7 +5318,10 @@ pub fn open_user_app_window(title: &str) -> u32 {
     };
     wm.windows.push(win);
     wm.focused = Some(id);
-    serial_println!("WM open id={id} kind=UserApp");
+    serial_println!(
+        "WM open id={id} kind=UserApp rect={},{},{}x{}",
+        300 + off, 140 + off, 560, 360
+    );
     id
 }
 
@@ -5310,8 +5367,82 @@ pub fn cache_user_app_output(window_id: u32, lines: &[String]) {
     wm.exited_outputs.push((window_id, lines.to_vec()));
 }
 
+// ------------------------------------- Stage 17: user-app framebuffers
+
+/// Create a surface for a user-app window (capped size). None = -1.
+pub fn fb_create(window_id: u32, w: u32, h: u32) -> Option<u32> {
+    if !crate::sysargs::surface_dims_ok(w, h) {
+        return None;
+    }
+    let wm = unsafe { wm_mut() };
+    let id = wm.next_surface;
+    wm.next_surface += 1;
+    wm.surfaces.push(Surface {
+        id,
+        window_id,
+        w: w as i32,
+        h: h as i32,
+        px: alloc::vec![0u32; (w as usize) * (h as usize)],
+    });
+    Some(id)
+}
+
+/// Copy a w x h u32 block into surface `id` at (dst_x, dst_y), clipped.
+pub fn fb_blit(window_id: u32, id: u32, dst_x: i32, dst_y: i32, w: u32, h: u32, src: &[u32]) -> bool {
+    let wm = unsafe { wm_mut() };
+    let Some(s) = wm.surfaces.iter_mut().find(|s| s.id == id && s.window_id == window_id) else {
+        return false;
+    };
+    if (src.len() as u64) < (w as u64) * (h as u64) {
+        return false;
+    }
+    for row in 0..h as i32 {
+        let ty = dst_y + row;
+        if ty < 0 || ty >= s.h {
+            continue;
+        }
+        for col in 0..w as i32 {
+            let tx = dst_x + col;
+            if tx < 0 || tx >= s.w {
+                continue;
+            }
+            s.px[(ty * s.w + tx) as usize] = src[(row as u32 * w + col as u32) as usize];
+        }
+    }
+    true
+}
+
+/// Recompose the desktop so the surface is visible. False if the
+/// surface does not belong to this window.
+pub fn fb_present(window_id: u32, id: u32) -> bool {
+    let owned = unsafe { wm_mut() }
+        .surfaces
+        .iter()
+        .any(|s| s.id == id && s.window_id == window_id);
+    if owned {
+        crate::display::with_display(|d| {
+            let wm = unsafe { wm_mut() };
+            compose(d, wm);
+        });
+    }
+    owned
+}
+
 fn draw_user_app(d: &mut Display, wm: &WindowManager, win: &Window) {
     let (cx, cy, cw, ch) = win.client_rect();
+    // Stage 17: a user-app surface fills the client area first.
+    if let Some(s) = wm.surfaces.iter().find(|s| s.window_id == win.id) {
+        for y in 0..s.h.min(ch) {
+            for x in 0..s.w.min(cw) {
+                let p = s.px[(y * s.w + x) as usize];
+                d.put_pixel(
+                    (cx + x).max(0) as usize,
+                    (cy + y).max(0) as usize,
+                    ((p >> 16) as u8, (p >> 8) as u8, p as u8),
+                );
+            }
+        }
+    }
     match crate::process::output_for_window(win.id).or_else(|| {
         wm.exited_outputs
             .iter()
@@ -5966,9 +6097,9 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
         },
         "run" => {
             if arg.is_empty() {
-                alloc::vec!["usage: run <hello|echo|iotest|/path/to/elf>".into()]
+                alloc::vec!["usage: run <hello|echo|iotest|apitest|clock|snake|viewer|/path/to/elf>".into()]
             } else {
-                let r = if arg == "hello" || arg == "echo" || arg == "iotest" {
+                let r = if matches!(arg, "hello" | "echo" | "iotest" | "apitest" | "clock" | "snake" | "viewer") {
                     crate::process::spawn_embedded(arg)
                 } else {
                     crate::process::spawn_from_file(arg)

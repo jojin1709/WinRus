@@ -22,6 +22,7 @@ mod display;
 mod e1000;
 mod elfload;
 mod fs;
+mod sysargs;
 mod gdt;
 mod interrupts;
 mod keyboard;
@@ -167,6 +168,7 @@ static mut LAST_MINUTE: u8 = 0;
 pub fn service_main_duties() {
     process::main_progress_inc();
     process::maybe_run_user();
+    process::service_apps_install();
     wm::drain_input();
     wm::service_pending();
     if interrupts::take_rtc_tick() {

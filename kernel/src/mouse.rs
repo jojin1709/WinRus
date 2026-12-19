@@ -17,6 +17,9 @@ static mut PKT_COUNT: u64 = 0;
 pub fn last_pos() -> (usize, usize) {
     unsafe { *core::ptr::addr_of!(LAST_POS) }
 }
+pub fn last_buttons() -> u8 {
+    unsafe { *core::ptr::addr_of!(BUTTONS) }
+}
 pub fn pkt_count() -> u64 {
     unsafe { *core::ptr::addr_of!(PKT_COUNT) }
 }
