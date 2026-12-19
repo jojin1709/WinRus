@@ -84,7 +84,25 @@ pub extern "C" fn _start() -> ! {
     line.push_i64(fd);
     line.flush();
 
+    // Kernel-pointer probes: a user program must never be able to make
+    // the kernel dereference a kernel address through a syscall. All
+    // must return -1 (range check), and with SMAP enabled a bug here
+    // would fault instead - so surviving to "IOCHK done" matters.
+    let kptr: u64 = 0xFFFF_9000_0000_0000; // kernel heap (high half)
+    let w = sdk::syscall3(1, 1, kptr, 4); // write(1, kernel ptr, 4)
+    line.push_str("IOCHK write-kptr=");
+    line.push_i64(w);
+    line.flush();
+    let o = sdk::syscall3(2, kptr, 8, 0); // open(kernel ptr, 8)
+    line.push_str("IOCHK open-kptr=");
+    line.push_i64(o);
+    line.flush();
+
     if fd >= 0 {
+        let r = sdk::syscall3(3, fd as u64, kptr, 4); // read(fd, kernel ptr, 4)
+        line.push_str("IOCHK read-kptr=");
+        line.push_i64(r);
+        line.flush();
         let mut a = [0u8; 2];
         let mut b = [0u8; 2];
         let n1 = read(fd, &mut a);

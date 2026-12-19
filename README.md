@@ -70,6 +70,7 @@ cargo run -- test14       # apps from disk: install, launch, terminate, reboot
 cargo run -- test15       # FSv2 migration + extents/fsck on IDE and SATA/AHCI
 cargo run -- test16       # networking: DHCP, ping, DNS, HTTP, Browser (needs python on PATH)
 cargo run -- test165      # hardening: process reaping (7 spawns) + syscall rules (iotest)
+cargo run -- testiop      # minimal iotest probe (for QEMU_CPU=max QEMU_ACCEL=tcg, SMEP/SMAP on)
 cargo run -- testfix      # punctuation keys + cursor-over-text proof
 cargo run -- testexc      # deliberate page fault + double fault handlers
 cargo run -- testwrap     # word-wrap proof
@@ -96,6 +97,13 @@ largest part, so the mono font is parsed lazily on first Terminal
 use and the "bold" font shares the UI font. The harness also runs
 QEMU at above-normal priority so background host load cannot starve
 the guest. Pre-kernel boot time depends on the host machine.
+
+`QEMU_CPU=<model>` overrides the CPU model (e.g. `host` under WHPX,
+`max` under TCG). The default QEMU CPU model reports neither SMEP
+nor SMAP; with `QEMU_CPU=max QEMU_ACCEL=tcg` the kernel enables both
+(logged as `paging hardening: NXE=on SMEP=on SMAP=on`) and
+`testiop` proves user copies still work while kernel-pointer
+arguments are rejected.
 
 ## Roadmap
 

@@ -201,6 +201,16 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
     }
     args.push("-accel".to_string());
     args.push(env::var("QEMU_ACCEL").unwrap_or_else(|_| "whpx".to_string()));
+    // QEMU_CPU=<model> overrides the CPU model (e.g. `host` under WHPX
+    // or `max` under TCG) so guest CPUID can report SMEP/SMAP, which
+    // the default QEMU CPU model does not. The kernel enables them
+    // only when CPUID says they exist and logs what it enabled.
+    if let Ok(cpu) = env::var("QEMU_CPU") {
+        if !cpu.is_empty() {
+            args.push("-cpu".to_string());
+            args.push(cpu);
+        }
+    }
     if let Ok(extra) = env::var("QEMU_EXTRA_ARGS") {
         for a in extra.split_whitespace() {
             args.push(a.to_string());
@@ -877,7 +887,7 @@ fn main() {
     let prog = args.first().cloned().unwrap_or_else(|| "winrus".into());
     let mode = args.get(1).map(|s| s.to_lowercase());
     match mode.as_deref() {
-        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") | Some("test165") | Some("stress") => {}
+        None | Some("dev") | Some("bios") | Some("screenshot") | Some("test2") | Some("testfix") | Some("testexc") | Some("test5") | Some("testwrap") | Some("test6") | Some("test7") | Some("test8") | Some("test9") | Some("test10") | Some("test11") | Some("test12") | Some("test13") | Some("test14") | Some("test15") | Some("test16") | Some("test165") | Some("testiop") | Some("stress") => {}
         Some("uefi") => {
             eprintln!(
                 "UEFI mode is NOT wired up (needs OVMF firmware, not installed).\n\
@@ -2690,8 +2700,13 @@ fn main() {
             for _ in 0..40 {
                 let t = std::fs::read_to_string(&slog).unwrap_or_default();
                 if t.contains("IOCHK done") {
+                    // kptr probes: user cannot make the kernel read a
+                    // kernel pointer (all -1, and the app survived).
                     io_ok = t.contains("open-missing=-1")
                         && t.contains("open-config=-1")
+                        && t.contains("write-kptr=-1")
+                        && t.contains("open-kptr=-1")
+                        && t.contains("read-kptr=-1")
                         && t.contains("reads=2,2")
                         && t.contains("USER OPEN-FAIL")
                         && t.contains("USER DENIED-OPEN");
@@ -2712,6 +2727,55 @@ fn main() {
         let status = child.wait().expect("failed to wait on qemu");
         println!("qemu status={status} proof165={}", ppm.exists());
         println!("test165 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
+        return;
+    }
+
+    // -------------------------------------------------------- testiop mode
+    if mode.as_deref() == Some("testiop") {
+        // Minimal iotest probe (boot -> Terminal -> run iotest).
+        // Used with QEMU_CPU=max QEMU_ACCEL=tcg to exercise the
+        // SMEP/SMAP-enabled path: with SMAP on, a missing STAC/CLAC
+        // around a user copy would fault instead of returning -1.
+        let slog = cwd.join("winrus-serial.log");
+        let _ = std::fs::remove_file(&slog);
+        let serial_arg = format!("file:{}", slog.display());
+        let mut child = spawn_qemu(
+            &qemu,
+            bios_path,
+            &["-serial", &serial_arg, "-monitor", "stdio", "-display", "none"],
+            true,
+        );
+        let mut stdin = child.stdin.take().expect("qemu stdin");
+        let mut all = true;
+        all &= check_step("boot to READY", wait_ready_count(&slog, 1, 300));
+        let (_sw, sh) = screen_size(&slog).unwrap_or((1280, 720));
+        sleep(Duration::from_millis(600));
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        all &= check_step("Terminal opens", wait_log_contains(&slog, "kind=Terminal"));
+        type_text(&mut stdin, &slog, "run iotest");
+        send_line(&mut stdin, "sendkey ret", 700);
+        let mut io_ok = false;
+        // Long budget on purpose: this mode is for slow TCG runs with
+        // SMEP/SMAP enabled; on WHPX it returns almost immediately.
+        for _ in 0..900 {
+            let t = std::fs::read_to_string(&slog).unwrap_or_default();
+            if t.contains("IOCHK done") {
+                io_ok = t.contains("open-missing=-1")
+                    && t.contains("open-config=-1")
+                    && t.contains("write-kptr=-1")
+                    && t.contains("open-kptr=-1")
+                    && t.contains("read-kptr=-1")
+                    && t.contains("reads=2,2");
+                break;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        all &= check_step("iotest probes (kptr -1, chunked reads, config denied)", io_ok);
+        send_line(&mut stdin, "quit", 100);
+        drop(stdin);
+        let _ = child.wait();
+        println!("testiop summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }
 
