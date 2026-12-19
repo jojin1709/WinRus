@@ -113,7 +113,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     fs::init();
-    net::init(); // e1000 if present; DHCP is lazy (first ping/browser use)
+    net::init();
 
     // Display (Milestone 4): the back buffer is heap-allocated, so this
     // comes after heap init. Wallpaper + welcome text draw into the back

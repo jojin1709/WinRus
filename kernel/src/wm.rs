@@ -4337,41 +4337,49 @@ fn focused_kind(wm: &WindowManager) -> Option<WinKind> {
 // single consumer (main loop); indices are monotonic so the full
 // check is a wrapping subtraction. Overflow drops newest + counts.
 
-const KBD_RING_SIZE: usize = 256;
-const MOUSE_RING_SIZE: usize = 512;
-static mut KBD_RING: [u8; KBD_RING_SIZE] = [0; KBD_RING_SIZE];
-static mut KBD_HEAD: usize = 0;
-static mut KBD_TAIL: usize = 0;
-static mut MOUSE_RING: [(i32, i32, u8); MOUSE_RING_SIZE] = [(0, 0, 0); MOUSE_RING_SIZE];
-static mut MOUSE_HEAD: usize = 0;
-static mut MOUSE_TAIL: usize = 0;
+// ONE ring for both devices, in arrival order. Separate keyboard and
+// mouse rings drained keyboard-first reordered fast click-then-type
+// sequences (the click's packet could still be queued while later key
+// bytes were already drained), so typed text went to the previously
+// focused field - the root cause of "misclick/mistype" flakes.
+const INPUT_RING_SIZE: usize = 1024;
+const INPUT_KEY: u8 = 0;
+const INPUT_MOUSE: u8 = 1;
+
+#[derive(Clone, Copy)]
+struct InputEvent {
+    kind: u8,
+    a: i32, // key: scancode byte | mouse: dx
+    b: i32, // mouse: dy
+    c: u8,  // mouse: buttons
+}
+
+static mut INPUT_RING: [InputEvent; INPUT_RING_SIZE] =
+    [InputEvent { kind: 0, a: 0, b: 0, c: 0 }; INPUT_RING_SIZE];
+static mut INPUT_HEAD: usize = 0;
+static mut INPUT_TAIL: usize = 0;
 static mut INPUT_DROPS: u64 = 0;
 static mut INPUT_DROPS_LOGGED: u64 = 0;
 
-pub fn push_scancode(byte: u8) {
+fn push_input(ev: InputEvent) {
     unsafe {
-        let head = *core::ptr::addr_of!(KBD_HEAD);
-        let tail = *core::ptr::addr_of!(KBD_TAIL);
-        if head.wrapping_sub(tail) >= KBD_RING_SIZE {
+        let head = *core::ptr::addr_of!(INPUT_HEAD);
+        let tail = *core::ptr::addr_of!(INPUT_TAIL);
+        if head.wrapping_sub(tail) >= INPUT_RING_SIZE {
             *core::ptr::addr_of_mut!(INPUT_DROPS) += 1;
             return;
         }
-        (*core::ptr::addr_of_mut!(KBD_RING))[head % KBD_RING_SIZE] = byte;
-        *core::ptr::addr_of_mut!(KBD_HEAD) = head + 1;
+        (*core::ptr::addr_of_mut!(INPUT_RING))[head % INPUT_RING_SIZE] = ev;
+        *core::ptr::addr_of_mut!(INPUT_HEAD) = head + 1;
     }
 }
 
+pub fn push_scancode(byte: u8) {
+    push_input(InputEvent { kind: INPUT_KEY, a: byte as i32, b: 0, c: 0 });
+}
+
 pub fn push_mouse_packet(dx: i32, dy: i32, buttons: u8) {
-    unsafe {
-        let head = *core::ptr::addr_of!(MOUSE_HEAD);
-        let tail = *core::ptr::addr_of!(MOUSE_TAIL);
-        if head.wrapping_sub(tail) >= MOUSE_RING_SIZE {
-            *core::ptr::addr_of_mut!(INPUT_DROPS) += 1;
-            return;
-        }
-        (*core::ptr::addr_of_mut!(MOUSE_RING))[head % MOUSE_RING_SIZE] = (dx, dy, buttons);
-        *core::ptr::addr_of_mut!(MOUSE_HEAD) = head + 1;
-    }
+    push_input(InputEvent { kind: INPUT_MOUSE, a: dx, b: dy, c: buttons });
 }
 
 /// Drain queued input events in main-loop context (called from
@@ -4385,38 +4393,46 @@ pub fn drain_input() {
             serial_println!("INPUT: {drops} events dropped (ring full)");
         }
     }
+    // Strict arrival order across BOTH devices.
     loop {
-        let byte = unsafe {
-            let tail = *core::ptr::addr_of!(KBD_TAIL);
-            let head = *core::ptr::addr_of!(KBD_HEAD);
+        let ev = unsafe {
+            let tail = *core::ptr::addr_of!(INPUT_TAIL);
+            let head = *core::ptr::addr_of!(INPUT_HEAD);
             if tail == head {
                 None
             } else {
-                let b = (*core::ptr::addr_of!(KBD_RING))[tail % KBD_RING_SIZE];
-                *core::ptr::addr_of_mut!(KBD_TAIL) = tail + 1;
-                Some(b)
+                let e = (*core::ptr::addr_of!(INPUT_RING))[tail % INPUT_RING_SIZE];
+                *core::ptr::addr_of_mut!(INPUT_TAIL) = tail + 1;
+                Some(e)
             }
         };
-        match byte {
-            Some(b) => crate::keyboard::on_scancode(b),
+        match ev {
+            Some(e) if e.kind == INPUT_KEY => crate::keyboard::on_scancode(e.a as u8),
+            Some(e) => crate::mouse::dispatch_packet(e.a, e.b, e.c),
             None => break,
         }
     }
-    loop {
-        let pkt = unsafe {
-            let tail = *core::ptr::addr_of!(MOUSE_TAIL);
-            let head = *core::ptr::addr_of!(MOUSE_HEAD);
-            if tail == head {
-                None
-            } else {
-                let p = (*core::ptr::addr_of!(MOUSE_RING))[tail % MOUSE_RING_SIZE];
-                *core::ptr::addr_of_mut!(MOUSE_TAIL) = tail + 1;
-                Some(p)
-            }
-        };
-        match pkt {
-            Some((dx, dy, buttons)) => crate::mouse::dispatch_packet(dx, dy, buttons),
-            None => break,
+    // Closed-loop input feedback (test reliability): while packets are
+    // arriving, log the real cursor position at most every ~200ms so
+    // the harness can verify where the guest cursor actually is
+    // instead of trusting its own relative-delta model (dropped
+    // packets under load used to desync clicks). Rate-limited: no
+    // logs when idle.
+    unsafe {
+        static mut LAST_LOG_TSC: u64 = 0;
+        static mut LOGGED_PKTS: u64 = 0;
+        let pkts = crate::mouse::pkt_count();
+        let pos = crate::mouse::last_pos();
+        let lo: u64;
+        let hi: u64;
+        core::arch::asm!("rdtsc", out("rax") lo, out("rdx") hi, options(nomem, nostack));
+        let now = (hi << 32) | lo;
+        if pkts != *core::ptr::addr_of!(LOGGED_PKTS)
+            && now.wrapping_sub(*core::ptr::addr_of!(LAST_LOG_TSC)) > 600_000_000
+        {
+            *core::ptr::addr_of_mut!(LAST_LOG_TSC) = now;
+            *core::ptr::addr_of_mut!(LOGGED_PKTS) = pkts;
+            serial_println!("cursor=({},{})", pos.0, pos.1);
         }
     }
 }

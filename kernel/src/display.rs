@@ -149,8 +149,9 @@ pub struct Display {
     blurred_w: usize,
     blurred_h: usize,
     font_ui: TtfFont,
-    font_bold: TtfFont,
-    font_mono: TtfFont,
+    // Parsed lazily on first mono draw (fontdue's parse walks every
+    // glyph outline; MONO is only needed once the Terminal appears).
+    font_mono: Option<TtfFont>,
     glyph_cache: BTreeMap<(u8, char, u16), Glyph>,
     mouse_x_e8: i32, // fixed-point cursor position (8.8)
     mouse_y_e8: i32,
@@ -163,8 +164,6 @@ static mut DISPLAY: Option<Display> = None;
 impl Display {
     pub fn new(front: &'static mut [u8], info: FrameBufferInfo) -> Self {
         let font_ui = load_font(NOTO_REGULAR);
-        let font_bold = font_ui.clone();
-        let font_mono = load_font(MONO_REGULAR);
         let logical_w = info.width.min(MAX_LOGICAL_W);
         let logical_h = info.height.min(MAX_LOGICAL_H);
         Display {
@@ -183,8 +182,7 @@ impl Display {
             blurred_w: 0,
             blurred_h: 0,
             font_ui,
-            font_bold,
-            font_mono,
+            font_mono: None,
             glyph_cache: BTreeMap::new(),
             mouse_x_e8: (logical_w as i32 / 2) << 8,
             mouse_y_e8: (logical_h as i32 / 2) << 8,
@@ -728,10 +726,13 @@ impl Display {
         // Borrow the font only for the rasterize call (owned results),
         // never clone it: fontdue's Font carries an internal cache and
         // cloning it per glyph is quadratic.
+        if font_id == 2 && self.font_mono.is_none() {
+            self.font_mono = Some(load_font(MONO_REGULAR));
+        }
         let (m, alpha) = {
             let font = match font_id {
-                1 => &self.font_bold,
-                2 => &self.font_mono,
+                1 => &self.font_ui, // bold is a clone of the UI font today
+                2 => self.font_mono.as_ref().unwrap_or(&self.font_ui),
                 _ => &self.font_ui,
             };
             font.rasterize(ch, px as f32)

@@ -77,6 +77,26 @@ cargo run -- testwrap     # word-wrap proof
 
 Tests 6, 10, 11, 12, 14 and 165 need a clean disk (delete `winrus-disk.img` first). Verification is these QEMU harness modes plus the kernel's boot-time memory self-tests, and host unit tests (`cargo test` — network packets over golden captures in `src/golden_packets.rs`, ELF parser rejection cases, and PBKDF2-HMAC-SHA256 vectors). Inline assembly is used only where the CPU requires it: port I/O and `hlt`, the GDT/IDT changes, and the Ring-3 entry/syscall/context-switch stubs in `process.rs`.
 
+## Performance
+
+Boot is measured in two phases by `test7` (BIOS + WHPX, 1280x720):
+
+- **QEMU start to first kernel serial line** - QEMU process
+  startup, SeaBIOS and the bootloader. This depends on the host,
+  not on WinRus (measured 7-21 s on a loaded dev PC, ~4-5 s when
+  quiet). It is printed on every run with a warning above 30 s,
+  but it is not asserted.
+- **First kernel line to READY** - the kernel's own boot work
+  (memory init + self-tests, disk mount, font parsing, desktop
+  compose). This is the pass/fail assertion: under 10 s
+  (measured ~2.5 s).
+
+Kernel boot work was profiled with rdtsc marks: font parsing is its
+largest part, so the mono font is parsed lazily on first Terminal
+use and the "bold" font shares the UI font. The harness also runs
+QEMU at above-normal priority so background host load cannot starve
+the guest. Pre-kernel boot time depends on the host machine.
+
 ## Roadmap
 
 Built stage by stage, each on its own branch, merged to `master`

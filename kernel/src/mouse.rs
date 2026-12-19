@@ -8,6 +8,18 @@ use crate::serial_println;
 static mut PACKET: [u8; 3] = [0; 3];
 static mut PACKET_LEN: usize = 0;
 static mut BUTTONS: u8 = 0;
+/// Last cursor position reported by the WM and a monotonic count of
+/// packets dispatched - read by the main loop to log a rate-limited
+/// "cursor=(x,y)" feedback line (the test harness's closed loop).
+static mut LAST_POS: (usize, usize) = (0, 0);
+static mut PKT_COUNT: u64 = 0;
+
+pub fn last_pos() -> (usize, usize) {
+    unsafe { *core::ptr::addr_of!(LAST_POS) }
+}
+pub fn pkt_count() -> u64 {
+    unsafe { *core::ptr::addr_of!(PKT_COUNT) }
+}
 
 /// Called from the IRQ12 handler via on_byte: translate the raw
 /// packet and queue it for the main loop. No WM/display work here.
@@ -25,6 +37,10 @@ pub fn dispatch_packet(dx: i32, dy: i32, buttons: u8) {
     unsafe { *core::ptr::addr_of_mut!(BUTTONS) = buttons };
 
     let (x, y) = crate::wm::on_mouse_packet(dx, dy, buttons);
+    unsafe {
+        *core::ptr::addr_of_mut!(LAST_POS) = (x, y);
+        *core::ptr::addr_of_mut!(PKT_COUNT) += 1;
+    }
     if crate::serial::VERBOSE && (dx != 0 || dy != 0) {
         serial_println!("MOUSE dx={dx} dy={dy} buttons=0b{buttons:03b} cursor=({x},{y})");
     }
