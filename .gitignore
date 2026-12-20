@@ -14,3 +14,4 @@ winrus-disk.img
 qemu-stdout.log
 net.pcap
 
+sound-record.wav
