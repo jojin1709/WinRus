@@ -14,8 +14,10 @@
 use crate::{serial_println, PHYS_MEMORY_OFFSET};
 use x86_64::instructions::port::Port;
 
-const RATE: u32 = 48000;
+const RATE: u32 = crate::wav::RATE;
 /// Descriptors in the ring (each one 4 KiB frame = 1024 stereo samples).
+/// QEMU's AC'97 wraps CIV/PIV at 32, so the ring is 32 (~0.67 s of
+/// audio at 48 kHz stereo).
 const DESC_COUNT: usize = 32;
 const FRAME_BYTES: usize = 4096;
 const BYTES_PER_SAMPLE: usize = 4; // stereo i16
@@ -177,6 +179,56 @@ pub fn volume() -> u32 {
 }
 
 /// Set the master/PCM volume, 0..100. Returns the applied level.
+/// Same volume, persisted to /.config/sound.cfg for the next boot.
+pub fn set_volume_persisted(level: u32) -> u32 {
+    let v = set_volume(level);
+    save_volume(v);
+    v
+}
+
+/// Write the volume to /.config/sound.cfg (like the theme is saved).
+pub fn save_volume(level: u32) {
+    if !crate::fs::is_mounted() {
+        return;
+    }
+    let cfg = match crate::fs::find_child(0, ".config") {
+        Some(i) => i,
+        None => match crate::fs::create(0, ".config", true) {
+            Ok(i) => i,
+            Err(_) => return,
+        },
+    };
+    let file = match crate::fs::find_child(cfg, "sound.cfg") {
+        Some(i) => i,
+        None => match crate::fs::create(cfg, "sound.cfg", false) {
+            Ok(i) => i,
+            Err(_) => return,
+        },
+    };
+    let _ = crate::fs::write_file(file, alloc::format!("volume={level}\n").as_bytes());
+}
+
+/// Boot: restore the saved volume, logging what was restored.
+pub fn load_volume() {
+    let Some(idx) = crate::fs::resolve("/.config/sound.cfg", 0) else {
+        return;
+    };
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if crate::fs::read_file(idx, &mut buf).is_err() {
+        return;
+    }
+    let text = alloc::string::String::from_utf8_lossy(&buf).into_owned();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("volume=") {
+            if let Ok(level) = v.trim().parse::<u32>() {
+                set_volume(level.min(100));
+                crate::serial_println!("SND: volume restored {}% (from /.config/sound.cfg)", level.min(100));
+                return;
+            }
+        }
+    }
+}
+
 pub fn set_volume(level: u32) -> u32 {
     let level = level.min(100);
     unsafe {
@@ -240,62 +292,144 @@ fn stop() {
     }
 }
 
-/// Play interleaved stereo i16 samples at 48 kHz, chunked through the
-/// descriptor ring. Bounded by a TSC timeout so a stuck device can
-/// never hang the guest.
-pub fn play_pcm(samples: &[i16]) -> usize {
+// Background playback (Stage 18 follow-up): a queued PCM stream is fed
+// to the DMA ring from the main loop AND the timer tick, always kept
+// several descriptors ahead of the hardware so it never underruns.
+// Nothing here blocks, and nothing holds interrupts off for long: a
+// refill copies at most a few frames (memory only) plus a handful of
+// port writes.
+struct Player {
+    data: alloc::vec::Vec<i16>,
+    read_pos: usize, // bytes handed to descriptors
+    wr: u64,         // descriptors written (monotonic)
+    hw: u64,         // descriptors consumed by the hardware
+    last_civ: u8,
+    underruns: u32,
+}
+
+static mut PLAYER: Option<Player> = None;
+
+/// Descriptors kept queued ahead of the hardware (~0.5 s of audio).
+const LEAD: u64 = 24;
+
+/// Queue interleaved stereo i16 samples (appends to whatever is still
+/// playing). Returns the number of i16 samples queued.
+pub fn queue_pcm(samples: &[i16]) -> usize {
     if !present() || samples.is_empty() {
         return 0;
     }
-    let verb = crate::serial::VERBOSE;
-    let total_bytes = samples.len() * 2;
-    let mut done_bytes = 0usize;
-    let t0 = tsc();
-    // ~60 s wall-clock cap at a generous 1 GHz TSC assumption.
-    let timeout = 60u64 * 1_000_000_000;
-    stop();
-    while done_bytes < total_bytes {
-        if tsc().wrapping_sub(t0) > timeout {
-            crate::serial_println!("SND: playback timeout after {done_bytes} bytes");
-            break;
-        }
-        // Fill the whole ring with the next chunk (one frame per desc).
-        for i in 0..DESC_COUNT {
-            unsafe {
-                let Some(a) = (*core::ptr::addr_of_mut!(AC97)).as_mut() else {
-                    return done_bytes;
-                };
-                let dst = a.frames_virt[i] as *mut u8;
-                for b in 0..FRAME_BYTES {
-                    let src_byte = done_bytes + i * FRAME_BYTES + b;
-                    let v = if src_byte + 1 < total_bytes {
-                        let s = samples[src_byte / 2];
-                        s.to_le_bytes()[(src_byte & 1) as usize]
-                    } else {
-                        0
-                    };
-                    core::ptr::write_volatile(dst.add(b), v);
-                }
+    crate::serial::with_disabled(|| unsafe {
+        match (*core::ptr::addr_of_mut!(PLAYER)).as_mut() {
+            Some(pl) => pl.data.extend_from_slice(samples),
+            None => {
+                *core::ptr::addr_of_mut!(PLAYER) = Some(Player {
+                    data: samples.to_vec(),
+                    read_pos: 0,
+                    wr: 0,
+                    hw: 0,
+                    last_civ: 0,
+                    underruns: 0,
+                })
             }
         }
-        program_and_run(0, DESC_COUNT);
-        let chunk_bytes = (DESC_COUNT * FRAME_BYTES).min(total_bytes - done_bytes);
-        done_bytes += chunk_bytes;
-        // Wait for the ring to drain (polling; the device runs in
-        // real time regardless of guest speed).
-        let wait0 = tsc();
-        while !run_finished() {
-            if tsc().wrapping_sub(wait0) > timeout {
-                break;
-            }
-            core::hint::spin_loop();
+    });
+    samples.len()
+}
+
+/// True while queued audio is still playing.
+pub fn playing() -> bool {
+    unsafe { (*core::ptr::addr_of_mut!(PLAYER)).is_some() }
+}
+
+/// Refill from the main loop (interrupts off only for the short refill).
+pub fn service() {
+    crate::serial::with_disabled(service_inner);
+}
+
+/// Refill from the timer tick (already in IRQ context, IF=0).
+pub fn service_tick() {
+    service_inner();
+}
+
+/// The actual refill. Runs with interrupts off (main loop wrapper) or in
+/// IRQ context (timer) - never concurrently with itself.
+fn service_inner() {
+    if !present() {
+        return;
+    }
+    unsafe {
+        let Some(pl) = (*core::ptr::addr_of_mut!(PLAYER)).as_mut() else {
+            return;
+        };
+        let Some(a) = (*core::ptr::addr_of_mut!(AC97)).as_mut() else {
+            return;
+        };
+        let total_bytes = pl.data.len() * 2;
+        // How far the hardware got (CIV moves one descriptor at a time,
+        // wrapping at DESC_COUNT).
+        let civ = nabm_r8(a.nabm, PO_CIV);
+        if civ != pl.last_civ {
+            let delta = (civ as u64 + DESC_COUNT as u64 - pl.last_civ as u64)
+                % DESC_COUNT as u64;
+            pl.hw += delta.max(1);
+            pl.last_civ = civ;
         }
-        if verb {
-            crate::serial_println!("SND: chunk done ({done_bytes}/{total_bytes} bytes)");
+        // CIV from a previous tone can make the hardware counter appear
+        // ahead of what we wrote: never let wr - hw wrap.
+        if pl.hw > pl.wr {
+            pl.hw = pl.wr;
+        }
+        let mut queued = pl.wr - pl.hw;
+        // An underrun is the hardware having eaten everything we wrote
+        // while more audio is still waiting.
+        if queued == 0 && pl.wr > 0 && pl.read_pos < total_bytes && run_finished() {
+            pl.underruns += 1;
+            crate::serial_println!("SND: underrun #{} at {} bytes", pl.underruns, pl.read_pos);
+        }
+        // Keep LEAD descriptors queued ahead.
+        while queued < LEAD && pl.read_pos < total_bytes {
+            let slot = (pl.wr % DESC_COUNT as u64) as usize;
+            let dst = a.frames_virt[slot] as *mut u8;
+            let n = (total_bytes - pl.read_pos).min(FRAME_BYTES);
+            core::ptr::copy_nonoverlapping(
+                (pl.data.as_ptr() as *const u8).add(pl.read_pos),
+                dst,
+                n,
+            );
+            core::ptr::write_bytes(dst.add(n), 0, FRAME_BYTES - n);
+            let d = (a.desc_virt as *mut u32).add(slot * 2);
+            core::ptr::write_volatile(d, a.frames_phys[slot] as u32);
+            // word 2: low 16 = length in 16-bit samples, high 16 = flags.
+            core::ptr::write_volatile(d.add(1), (FRAME_BYTES / 2) as u32);
+            pl.wr += 1;
+            pl.read_pos += n;
+            queued += 1;
+        }
+        if pl.wr > pl.hw {
+            // LVI = last written descriptor; kick the DMA if it halted.
+            nabm_w8(a.nabm, PO_LVI, ((pl.wr - 1) % DESC_COUNT as u64) as u8);
+            let sr = nabm_r16(a.nabm, PO_SR);
+            let cr = nabm_r8(a.nabm, PO_CR);
+            if cr & 0x01 == 0 || sr & 0x0001 != 0 {
+                nabm_w32(a.nabm, PO_BDBAR, a.desc_phys as u32);
+                nabm_w16(a.nabm, PO_SR, 0x001F); // clear DCH/LVBCI
+                nabm_w8(a.nabm, PO_CR, 0x01); // RPBM: run
+            }
+        }
+        // Done only when every byte was queued AND the hardware drained
+        // the ring (otherwise the tail is still playing and a following
+        // reboot would cut it off).
+        if pl.read_pos >= total_bytes && pl.wr == pl.hw && run_finished() {
+            // Do NOT clear CR here: deactivating the voice also stops
+            // host-side audio backends (the wav recorder would capture
+            // only the first tone). The DMA has already halted itself.
+            crate::serial_println!(
+                "SND: playback done (underruns={})",
+                pl.underruns
+            );
+            *core::ptr::addr_of_mut!(PLAYER) = None;
         }
     }
-    stop();
-    done_bytes
 }
 
 fn tsc() -> u64 {
@@ -310,7 +444,7 @@ fn tsc() -> u64 {
 /// Generate and play a triangle-wave tone (fundamental at `freq`).
 pub fn beep(freq: u32, ms: u32) -> usize {
     let freq = freq.clamp(40, 8000);
-    let ms = ms.clamp(20, 4000);
+    let ms = ms.clamp(20, 8000); // playback is non-blocking, long tones are cheap
     let count = (RATE as u64 * ms as u64 / 1000) as usize;
     let mut samples: alloc::vec::Vec<i16> = alloc::vec::Vec::with_capacity(count * 2);
     let period = (RATE / freq).max(2) as u64;
@@ -326,7 +460,7 @@ pub fn beep(freq: u32, ms: u32) -> usize {
         samples.push(v);
         samples.push(v);
     }
-    play_pcm(&samples)
+    queue_pcm(&samples) * 2
 }
 
 /// Parse and play a RIFF WAV file (PCM 8/16-bit, mono/stereo, any
@@ -345,119 +479,14 @@ pub fn play_wav(path: &str) -> i64 {
 /// Pure WAV validation + conversion + playback (called by play_wav;
 /// the parsing half is host-testable).
 pub fn parse_and_play(data: &[u8]) -> i64 {
-    match wav_to_pcm48(data) {
+    match crate::wav::wav_to_pcm48(data) {
         Ok(pcm) => {
-            let n = play_pcm(&pcm);
-            n as i64
+            let n = queue_pcm(&pcm);
+            (n * 2) as i64
         }
         Err(e) => {
             crate::serial_println!("SND: WAV rejected: {e}");
             -1
         }
     }
-}
-
-/// Convert a WAV file to 48 kHz stereo i16. Caps: file <= 16 MiB,
-/// data <= 8 MiB, channels 1-2, bits 8 or 16, rate 8k..96k.
-pub fn wav_to_pcm48(data: &[u8]) -> Result<alloc::vec::Vec<i16>, &'static str> {
-    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return Err("not a RIFF/WAVE file");
-    }
-    let mut pos = 12usize;
-    let mut fmt: Option<(u16, u16, u32, u16)> = None; // format, channels, rate, bits
-    let mut pcm: Option<&[u8]> = None;
-    while pos + 8 <= data.len() {
-        let id = &data[pos..pos + 4];
-        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
-        let body = pos
-            .checked_add(8)
-            .ok_or("chunk overflow")?;
-        let end = body.checked_add(size).ok_or("chunk overflow")?;
-        if end > data.len() {
-            // Truncated chunk: clamp to the file (streaming writers).
-            if id == b"data" {
-                pcm = Some(&data[body..]);
-                break;
-            }
-            return Err("truncated chunk");
-        }
-        match id {
-            b"fmt " => {
-                if size < 16 {
-                    return Err("short fmt chunk");
-                }
-                let format = u16::from_le_bytes([data[body], data[body + 1]]);
-                let channels = u16::from_le_bytes([data[body + 2], data[body + 3]]);
-                let rate = u32::from_le_bytes([data[body + 4], data[body + 5], data[body + 6], data[body + 7]]);
-                let bits = u16::from_le_bytes([data[body + 14], data[body + 15]]);
-                fmt = Some((format, channels, rate, bits));
-            }
-            b"data" => {
-                pcm = Some(&data[body..end]);
-            }
-            _ => {}
-        }
-        pos = end + (size & 1); // chunks are word-aligned
-    }
-    let (format, channels, rate, bits) = fmt.ok_or("missing fmt chunk")?;
-    let pcm = pcm.ok_or("missing data chunk")?;
-    if format != 1 {
-        return Err("only PCM WAV supported");
-    }
-    if channels != 1 && channels != 2 {
-        return Err("channels must be 1 or 2");
-    }
-    if bits != 8 && bits != 16 {
-        return Err("bits must be 8 or 16");
-    }
-    if !(8000..=96000).contains(&rate) {
-        return Err("unsupported sample rate");
-    }
-    if pcm.len() > 8 * 1024 * 1024 {
-        return Err("data too large");
-    }
-    let bytes_per_sample = (bits / 8) as usize;
-    let frame = bytes_per_sample * channels as usize;
-    let frames = pcm.len() / frame;
-    if frames == 0 {
-        return Err("no samples");
-    }
-    let mut out: alloc::vec::Vec<i16> = alloc::vec::Vec::with_capacity(frames * 2);
-    for n in 0..frames {
-        let o = n * frame;
-        let mut l: i16 = 0;
-        let mut r: i16 = 0;
-        for ch in 0..channels as usize {
-            let so = o + ch * bytes_per_sample;
-            let v: i16 = if bits == 8 {
-                ((pcm[so] as i16) - 128) << 8
-            } else {
-                i16::from_le_bytes([pcm[so], pcm[so + 1]])
-            };
-            if ch == 0 {
-                l = v;
-            } else {
-                r = v;
-            }
-        }
-        if channels == 1 {
-            r = l;
-        }
-        out.push(l);
-        out.push(r);
-    }
-    // Resample to 48 kHz by linear interpolation.
-    if rate == RATE {
-        return Ok(out);
-    }
-    let in_frames = out.len() / 2;
-    let out_frames = ((in_frames as u64) * RATE as u64 / rate as u64) as usize;
-    let mut res: alloc::vec::Vec<i16> = alloc::vec::Vec::with_capacity(out_frames * 2);
-    for i in 0..out_frames {
-        let src = (i as u64 * rate as u64) / RATE as u64;
-        let s = (src as usize).min(in_frames - 1);
-        res.push(out[s * 2]);
-        res.push(out[s * 2 + 1]);
-    }
-    Ok(res)
 }

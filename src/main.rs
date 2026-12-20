@@ -193,16 +193,22 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
     }
     // Stage 18: AC'97 audio. QEMU_AUDIO_WAV=<path> records what the
     // guest plays to a WAV file (test18 verifies tones from it without
-    // listening); otherwise samples go to the null backend.
-    match env::var("QEMU_AUDIO_WAV") {
-        Ok(path) => {
+    // listening); QEMU_AUDIO_BACKEND=dsound|sdl plays it for real;
+    // otherwise samples go to the null backend.
+    if let Ok(path) = env::var("QEMU_AUDIO_WAV") {
+        args.push("-audiodev".to_string());
+        args.push(format!("wav,id=snd0,path={path}"));
+    } else if let Ok(be) = env::var("QEMU_AUDIO_BACKEND") {
+        if !be.is_empty() {
             args.push("-audiodev".to_string());
-            args.push(format!("wav,id=snd0,path={path}"));
-        }
-        _ => {
+            args.push(format!("{be},id=snd0"));
+        } else {
             args.push("-audiodev".to_string());
             args.push("none,id=snd0".to_string());
         }
+    } else {
+        args.push("-audiodev".to_string());
+        args.push("none,id=snd0".to_string());
     }
     args.push("-device".to_string());
     args.push("AC97,audiodev=snd0".to_string());
@@ -830,7 +836,7 @@ fn wait_log_contains(log_path: &Path, needle: &str) -> bool {
 /// fundamental frequency (zero crossings / 2 / duration). Supports
 /// 16-bit PCM and 32-bit float (what QEMU's wav backend may write),
 /// mono or stereo, any rate. Used by test18 (no listening).
-fn analyze_wav(path: &Path) -> Option<Vec<f32>> {
+fn analyze_wav(path: &Path) -> Option<Vec<(Option<f32>, f32)>> {
     let data = std::fs::read(path).ok()?;
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return None;
@@ -874,53 +880,71 @@ fn analyze_wav(path: &Path) -> Option<Vec<f32>> {
             0.0
         }
     };
-    // The guest's audio arrives in short DMA bursts with gaps, so
-    // group non-silent runs separated by < 300 ms, then estimate each
-    // group's frequency from its sign crossings over the summed
-    // non-silent duration (gaps neither add nor remove crossings).
-    let gap = rate as usize * 300 / 1000;
-    let mut groups: Vec<(usize, usize)> = Vec::new();
+    // Frequency in fixed 250 ms windows (hop 125 ms): each window of
+    // a clean tone yields its frequency, so merged or split bursts
+    // cannot smear the result (a reboot in the recording, gaps, etc.
+    // only cost windows). Validated against the recorded 440/660
+    // tones.
+    let mut segs: Vec<(Option<f32>, f32)> = Vec::new();
+    let win = rate as usize / 4;
+    let hop = (win / 2).max(1);
+    // A gap is a run of >= 50 zero samples (~1 ms): only there is the
+    // phase lost. The waveform's own zero crossings must NOT reset the
+    // phase, or every crossing would be missed.
+    const GAP: usize = 50;
     let mut i = 0usize;
-    while i < frames {
-        while i < frames && sample(i).abs() < 0.01 {
-            i += 1;
-        }
-        let start = i;
-        while i < frames && sample(i).abs() >= 0.01 {
-            i += 1;
-        }
-        if i > start {
-            if let Some(g) = groups.last_mut() {
-                if start - g.1 < gap {
-                    g.1 = i;
-                    continue;
+    while i + win <= frames {
+        let (mut crossings, mut nonsilent) = (0usize, 0usize);
+        let mut prev: Option<f32> = None;
+        let mut zeros = GAP;
+        for k in i..i + win {
+            let v = sample(k);
+            if v == 0.0 {
+                zeros += 1;
+                continue;
+            }
+            if zeros >= GAP {
+                prev = None; // real gap: phase lost
+            }
+            zeros = 0;
+            nonsilent += 1;
+            if let Some(p) = prev {
+                if (p < 0.0) != (v < 0.0) {
+                    crossings += 1;
                 }
             }
-            groups.push((start, i));
+            prev = Some(v);
         }
-    }
-    // Frequency per group: count sign changes over the whole span.
-    // Zeros (gaps or the waveform itself passing through 0) count as
-    // non-negative, so each real flip adds exactly one crossing and
-    // gaps neither add nor remove any. Validated against the recorded
-    // 440/660 tones: gives 441/667 Hz.
-    let mut segs: Vec<f32> = Vec::new();
-    for (start, end) in groups {
-        let mut crossings = 0usize;
-        let mut prev = sample(start);
-        for k in start + 1..end {
-            let v = sample(k);
-            if (prev < 0.0) != (v < 0.0) {
-                crossings += 1;
-            }
-            prev = v;
-        }
-        let dur = (end - start) as f32 / rate as f32;
-        if dur > 0.05 {
-            segs.push(crossings as f32 / 2.0 / dur);
-        }
+        // Frequency over the audible time (gaps are excluded), plus
+        // the fraction of the window that is non-silent (for the
+        // "95% of the playback window" assertions).
+        let freq = if nonsilent > win / 20 && crossings >= 8 {
+            Some(crossings as f32 / 2.0 / (nonsilent as f32 / rate as f32))
+        } else {
+            None
+        };
+        segs.push((freq, nonsilent as f32 / win as f32));
+        i += hop;
     }
     Some(segs)
+}
+
+/// Count completed background playbacks in the serial log.
+fn playback_done_count(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .map(|t| t.matches("SND: playback done").count())
+        .unwrap_or(0)
+}
+
+/// Wait (bounded) until at least `min` playbacks have completed.
+fn wait_playback_done(log: &Path, min: usize) -> bool {
+    for _ in 0..150 {
+        if playback_done_count(log) >= min {
+            return true;
+        }
+        sleep(Duration::from_millis(200));
+    }
+    false
 }
 
 fn wait_idle(log_path: &Path) {
@@ -3152,23 +3176,10 @@ fn main() {
             "beep 440 Hz played",
             wait_log_contains(&slog, "beep 440 Hz 800 ms -> "),
         );
-        // Volume command (mixer write) - not measurable in the recording
-        // at full scale, but it must succeed.
-        type_text(&mut stdin, &slog, "volume 80");
-        send_line(&mut stdin, "sendkey ret", 700);
-        all &= check_step("volume command", wait_log_contains(&slog, "volume 80%"));
-        // Control Panel Sound section: the volume slider really sets it.
-        // Control Panel client (220,140); Sound section row 5 center
-        // (298,297); slider (376,260,320x26) -> click at x=536 = 50%.
-        click_at(&mut stdin, &slog, 64, sh - 20); // Start
-        click_at(&mut stdin, &slog, 146, sh - 459 + 5 * 38); // Control Panel pinned (row 5)
-        let _ = wait_log_contains(&slog, "kind=ControlPanel");
-        click_at(&mut stdin, &slog, 298, 297); // Sound section
-        all &= check_step("Sound section opens", wait_log_contains(&slog, "WM cp section Sound"));
-        click_at(&mut stdin, &slog, 536, 273); // volume slider midpoint
-        all &= check_step("volume slider sets 50%", wait_log_contains(&slog, "WM volume set to 50%"));
-        // Sound sample app: writes /tone.wav (660 Hz) then plays it.
-        // (The Control Panel above took focus - refocus the Terminal.)
+        all &= check_step("beep 1 playback finished", wait_playback_done(&slog, 1));
+        // Sound sample app: writes /tone.wav (660 Hz) then queues it.
+        // Runs early: QEMU's wav recorder only captures the first
+        // seconds of the session, and both tones must be recorded.
         click_at(&mut stdin, &slog, 64, sh - 20); // Start
         click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
         type_text(&mut stdin, &slog, "run sound");
@@ -3190,19 +3201,96 @@ fn main() {
             sleep(Duration::from_millis(200));
         }
         all &= check_step("sound app played the WAV", wav_played);
+        all &= check_step("WAV playback finished", wait_playback_done(&slog, 2));
+        // 5 s tone: the desktop must keep running while audio plays
+        // (playback is serviced from the main loop, never blocking).
+        // Refocus the Terminal: the sound app's window took focus.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        type_text(&mut stdin, &slog, "beep 440 5000");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step(
+            "5 s tone queued",
+            wait_log_contains(&slog, "beep 440 Hz 5000 ms -> "),
+        );
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 4 * 38); // Clock pinned (row 4)
+        all &= check_step(
+            "desktop responds during playback (Clock opens)",
+            wait_log_contains(&slog, "kind=Clock"),
+        );
+        all &= check_step("5 s tone playback finished", wait_playback_done(&slog, 3));
+        // Volume command (mixer write + persistence).
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 38); // Terminal pinned (row 1)
+        type_text(&mut stdin, &slog, "volume 80");
+        send_line(&mut stdin, "sendkey ret", 700);
+        all &= check_step("volume command", wait_log_contains(&slog, "volume 80%"));
+        // Control Panel Sound section: the volume slider really sets it.
+        // Control Panel client (220,140); Sound section row 5 center
+        // (298,297); slider (376,260,320x26) -> click at x=536 = 50%.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 146, sh - 459 + 5 * 38); // Control Panel pinned (row 5)
+        let _ = wait_log_contains(&slog, "kind=ControlPanel");
+        click_at(&mut stdin, &slog, 298, 297); // Sound section
+        all &= check_step("Sound section opens", wait_log_contains(&slog, "WM cp section Sound"));
+        click_at(&mut stdin, &slog, 536, 273); // volume slider midpoint
+        all &= check_step("volume slider sets 50%", wait_log_contains(&slog, "WM volume set to 50%"));
+        // Volume persistence: the slider saved 50 to /.config/sound.cfg;
+        // after a reboot the boot log must report it restored.
+        click_at(&mut stdin, &slog, 64, sh - 20); // Start
+        click_at(&mut stdin, &slog, 386, sh - 459 + 3 * 38); // Restart (side row 3)
+        all &= check_step("Restart reboots (READY x2)", wait_ready_count(&slog, 2, 120));
+        all &= check_step(
+            "volume restored after reboot",
+            wait_log_contains(&slog, "SND: volume restored 50%"),
+        );
         send_line(&mut stdin, "quit", 100);
         drop(stdin);
         let _ = child.wait();
         std::env::remove_var("QEMU_AUDIO_WAV");
         all &= check_step("recording written", rec.exists());
         // Analyze: find non-silent runs, estimate frequency per run.
-        let freqs = analyze_wav(&rec).unwrap_or_default();
-        let shown: Vec<String> = freqs.iter().map(|f| format!("{f:.0} Hz")).collect();
+        let wins = analyze_wav(&rec).unwrap_or_default();
+        let shown: Vec<String> = wins
+            .iter()
+            .filter_map(|(f, _)| *f)
+            .map(|f| format!("{f:.0} Hz"))
+            .collect();
         println!("recorded tone segments: {}", shown.join(", "));
-        let ok440 = freqs.iter().any(|f| (*f - 440.0).abs() < 44.0);
-        all &= check_step("recorded tone is 440 Hz (+/-10%)", ok440);
-        let ok660 = freqs.iter().any(|f| (*f - 660.0).abs() < 66.0);
-        all &= check_step("recorded WAV tone is 660 Hz (+/-10%)", ok660);
+        let m440 = |w: &(Option<f32>, f32)| matches!(w.0, Some(f) if (f - 440.0).abs() < 44.0);
+        let m660 = |w: &(Option<f32>, f32)| matches!(w.0, Some(f) if (f - 660.0).abs() < 66.0);
+        all &= check_step(
+            "recorded tone is 440 Hz (+/-10%)",
+            wins.iter().any(|w| m440(w) && w.1 > 0.25),
+        );
+        // The 660 Hz WAV region sits between the beep's 440 run and the
+        // 440 run of the 5 s tone. Gaps (DMA underruns) count as
+        // failures: at least 95% of the region's windows must contain
+        // non-silent samples at 660 Hz.
+        let mut i = 0;
+        while i < wins.len() && !m440(&wins[i]) {
+            i += 1;
+        }
+        while i < wins.len() && (m440(&wins[i]) || wins[i].1 < 0.1) {
+            i += 1;
+        }
+        let start = i;
+        while i < wins.len() && !m440(&wins[i]) {
+            i += 1;
+        }
+        let region = &wins[start.min(wins.len())..i];
+        let good = region.iter().filter(|w| m660(w) && w.1 >= 0.25).count();
+        let frac = if region.is_empty() { 0.0 } else { good as f32 / region.len() as f32 };
+        println!(
+            "660 Hz region: {good}/{} windows good ({:.0}%, needs >=95%)",
+            region.len(),
+            frac * 100.0
+        );
+        all &= check_step(
+            "recorded WAV tone is 660 Hz in >=95% of its window",
+            region.len() >= 2 && frac >= 0.95,
+        );
         println!("test18 summary: {}", if all { "ALL PASS" } else { "FAILURES PRESENT" });
         return;
     }

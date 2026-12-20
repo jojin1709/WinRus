@@ -24,6 +24,7 @@ mod ac97;
 mod elfload;
 mod fs;
 mod sysargs;
+mod wav;
 mod gdt;
 mod interrupts;
 mod keyboard;
@@ -117,6 +118,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     fs::init();
     net::init();
     ac97::init(); // Stage 18: AC'97 audio if QEMU provides it
+    ac97::load_volume(); // restore the saved volume from /.config
 
     // Display (Milestone 4): the back buffer is heap-allocated, so this
     // comes after heap init. Wallpaper + welcome text draw into the back
@@ -171,6 +173,8 @@ pub fn service_main_duties() {
     process::main_progress_inc();
     process::maybe_run_user();
     process::service_apps_install();
+    // Stage 18: keep the audio DMA ring filled without ever blocking.
+    ac97::service();
     wm::drain_input();
     wm::service_pending();
     if interrupts::take_rtc_tick() {

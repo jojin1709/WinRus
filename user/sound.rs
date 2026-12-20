@@ -70,7 +70,7 @@ pub extern "C" fn _start() -> ! {
     if fd < 0 {
         exit(1);
     }
-    let _ = write_fd(fd, &hdr);
+    let mut written = write_fd(fd, &hdr).max(0) as usize;
     let period = (RATE / FREQ).max(2) as i32;
     let half = period / 2;
     let mut chunk = [0u8; 128]; // 64 samples per write
@@ -86,10 +86,35 @@ pub extern "C" fn _start() -> ! {
             w += 2;
             n += 1;
         }
-        let _ = write_fd(fd, &chunk[..w]);
+        written += write_fd(fd, &chunk[..w]).max(0) as usize;
     }
     close(fd);
-    write_str("SNDAPP wrote /tone.wav\n");
+    // One line: proves the whole WAV reached the disk (16044 bytes).
+    let mut l = [0u8; 48];
+    let mut li = 0usize;
+    for &b in b"SNDAPP wrote /tone.wav bytes=" {
+        l[li] = b;
+        li += 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut ti = 20;
+    let mut u = written as u64;
+    if u == 0 {
+        ti -= 1;
+        tmp[ti] = b'0';
+    }
+    while u > 0 {
+        ti -= 1;
+        tmp[ti] = b'0' + (u % 10) as u8;
+        u /= 10;
+    }
+    for &b in &tmp[ti..] {
+        l[li] = b;
+        li += 1;
+    }
+    l[li] = b'\n';
+    li += 1;
+    sdk::write_bytes(&l[..li]);
     let played = play_wav("/tone.wav");
     // One write = one serial line (the harness parses this line).
     let mut line = [0u8; 48];

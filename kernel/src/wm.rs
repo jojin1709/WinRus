@@ -1390,7 +1390,7 @@ fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         let vr = cp_volume_rect(&win);
         if in_rect(x, y, (vr.0, vr.1 - 6, vr.2, vr.3 + 12)) {
             let level = (((x - vr.0).max(0) as u32) * 100 / vr.2.max(1) as u32).min(100);
-            crate::ac97::set_volume(level);
+            crate::ac97::set_volume_persisted(level);
             serial_println!("WM volume set to {level}%");
             compose(d, wm);
             return;
@@ -6187,7 +6187,7 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
         }
         "volume" => {
             if let Ok(v) = arg.trim().parse::<u32>() {
-                crate::ac97::set_volume(v.min(100));
+                crate::ac97::set_volume_persisted(v.min(100));
             }
             alloc::vec![alloc::format!("volume {}%", crate::ac97::volume())]
         }

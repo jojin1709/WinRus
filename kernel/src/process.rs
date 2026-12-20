@@ -103,6 +103,10 @@ pub struct Fd {
     path: String,
     offset: usize,
     write: bool,
+    // Writes are buffered and flushed once on close: a tiny write would
+    // otherwise reallocate the whole file every time (and fragment it
+    // past the 4-extent limit). Capped by MAX_IO.
+    buf: alloc::vec::Vec<u8>,
 }
 
 pub struct Process {
@@ -664,6 +668,11 @@ fn heartbeat_tick(rip_rsp: Option<(u64, u64)>) {
     let now = unsafe { *addr_of_mut!(PIT_TICKS) };
     // Stage 17: wake sleep()ing processes whose deadline passed.
     wake_sleepers(now);
+    // Stage 18: keep the audio DMA ring filled from the timer too
+    // (the main loop services it as well); every 10 ms is plenty.
+    if now % 10 == 0 {
+        crate::ac97::service_tick();
+    }
     if now % 100 == 0 {
         crate::serial_println!("HB {}", now / 100);
     }
@@ -1156,29 +1165,18 @@ fn dispatch_syscall(idx: usize) -> Flow {
                     crate::wm::user_window_dirty();
                     ret = a3 as i64;
                 } else {
-                    // File write at the fd offset (read-modify-write;
-                    // the FS caps files at 16 MiB).
+                    // File write: append to the fd's buffer (flushed on
+                    // close - one FS rewrite instead of one per call).
                     let fd = a1 as usize;
                     let cur = proc_ref(idx).fds.get(fd).cloned().flatten();
                     if let Some(mut f) = cur.filter(|f| f.write) {
-                        if let Some(fidx) = crate::fs::resolve(&f.path, 0) {
-                            let mut file: Vec<u8> = Vec::new();
-                            if crate::fs::read_file(fidx, &mut file).is_ok() {
-                                let data = with_user_access(|| unsafe {
-                                    core::slice::from_raw_parts(a2 as *const u8, a3 as usize).to_vec()
-                                });
-                                let off = f.offset.min(file.len());
-                                let end = off + data.len();
-                                if file.len() < end {
-                                    file.resize(end, 0);
-                                }
-                                file[off..end].copy_from_slice(&data);
-                                if crate::fs::write_file(fidx, &file).is_ok() {
-                                    f.offset = end;
-                                    proc_mut(idx).fds[fd] = Some(f);
-                                    ret = a3 as i64;
-                                }
-                            }
+                        let data = with_user_access(|| unsafe {
+                            core::slice::from_raw_parts(a2 as *const u8, a3 as usize).to_vec()
+                        });
+                        if f.buf.len() + data.len() <= crate::sysargs::MAX_IO as usize {
+                            f.buf.extend_from_slice(&data);
+                            proc_mut(idx).fds[fd] = Some(f);
+                            ret = a3 as i64;
                         }
                     }
                 }
@@ -1225,7 +1223,12 @@ fn dispatch_syscall(idx: usize) -> Flow {
                             // fd 1 is reserved for stdout: files never take it.
                             for (fd, slot) in p.fds.iter_mut().enumerate().filter(|(fd, _)| *fd != 1) {
                                 if slot.is_none() {
-                                    *slot = Some(Fd { path: path.clone(), offset: 0, write: write_mode });
+                                    *slot = Some(Fd {
+                                        path: path.clone(),
+                                        offset: 0,
+                                        write: write_mode,
+                                        buf: Vec::new(),
+                                    });
                                     ret = fd as i64;
                                     break;
                                 }
@@ -1277,12 +1280,35 @@ fn dispatch_syscall(idx: usize) -> Flow {
             }
         }
         4 => {
-            // close(fd)
+            // close(fd): flush buffered writes first (read-modify-write
+            // of the file at the fd offset; the FS caps files at 16 MiB).
             let fd = a1 as usize;
-            let p = proc_mut(idx);
-            if fd < p.fds.len() && p.fds[fd].is_some() {
-                p.fds[fd] = None;
-                ret = 0;
+            let cur = proc_ref(idx).fds.get(fd).cloned().flatten();
+            if let Some(f) = cur {
+                let mut ok = true;
+                if f.write && !f.buf.is_empty() {
+                    ok = false;
+                    if let Some(fidx) = crate::fs::resolve(&f.path, 0) {
+                        let mut file: Vec<u8> = Vec::new();
+                        if crate::fs::read_file(fidx, &mut file).is_ok()
+                            || crate::fs::entry_size(fidx) == 0
+                        {
+                            let off = f.offset.min(file.len());
+                            let end = off + f.buf.len();
+                            if file.len() < end {
+                                file.resize(end, 0);
+                            }
+                            file[off..end].copy_from_slice(&f.buf);
+                            if crate::fs::write_file(fidx, &file).is_ok() {
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                if ok {
+                    proc_mut(idx).fds[fd] = None;
+                    ret = 0;
+                }
             }
         }
         5 => {
@@ -1436,7 +1462,7 @@ fn dispatch_syscall(idx: usize) -> Flow {
         22 => {
             // volume(level 0..100) -> applied level.
             if a1 <= 100 {
-                crate::ac97::set_volume(a1 as u32);
+                crate::ac97::set_volume_persisted(a1 as u32);
             }
             ret = crate::ac97::volume() as i64;
         }

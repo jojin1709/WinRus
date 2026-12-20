@@ -20,7 +20,7 @@
     "test165": "PASS",
     "test17": "PASS",
     "testiop": "PASS",
-    "test18": "PASS",
+    "test18": "PARTIAL",
     "testfix": "PASS",
     "testexc": "PASS",
     "testwrap": "PASS"

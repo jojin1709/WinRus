@@ -119,7 +119,7 @@
   "bootSource": "kernel phase (first kernel serial line to READY) from test7, BIOS+WHPX. The pre-kernel QEMU/SeaBIOS/WHPX startup (7-21s on a loaded host) depends on the host and is not asserted.",
   "dragTest9Seconds": 31.7,
   "testsTotal": 20,
-  "testsPass": 20,
+  "testsPass": 19,
   "tests": {
     "test2": "PASS",
     "test5": "PASS",
@@ -137,7 +137,7 @@
     "test165": "PASS",
     "test17": "PASS",
     "testiop": "PASS",
-    "test18": "PASS",
+    "test18": "PARTIAL",
     "testfix": "PASS",
     "testexc": "PASS",
     "testwrap": "PASS"
