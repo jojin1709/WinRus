@@ -17,6 +17,9 @@ mod sha256mod;
 #[path = "../kernel/src/sysargs.rs"]
 mod sysargs;
 
+#[path = "../kernel/src/wav.rs"]
+mod wavmod;
+
 use crate::golden_packets as g;
 use netproto::*;
 
@@ -652,4 +655,105 @@ fn reloc_rejects_bad_tables_and_types() {
             Err(elfload::RelocError::BadTable)
         ),
     }
+}
+
+
+// ---- Stage 18: WAV decoder against hostile files ----
+
+fn make_wav(format: u16, channels: u16, rate: u32, bits: u16, data: &[u8], declared: Option<u32>) -> Vec<u8> {
+    let dlen = declared.unwrap_or(data.len() as u32);
+    let mut b: Vec<u8> = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36u32.wrapping_add(dlen)).to_le_bytes());
+    b.extend_from_slice(b"WAVE");
+    b.extend_from_slice(b"fmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&format.to_le_bytes());
+    b.extend_from_slice(&channels.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    let ba = channels * bits / 8;
+    b.extend_from_slice(&rate.wrapping_mul(ba as u32).to_le_bytes());
+    b.extend_from_slice(&ba.to_le_bytes());
+    b.extend_from_slice(&bits.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&dlen.to_le_bytes());
+    b.extend_from_slice(data);
+    b
+}
+
+#[test]
+fn wav_rejects_hostile_headers() {
+    use wavmod::wav_to_pcm48;
+    assert!(wav_to_pcm48(&[]).is_err(), "empty");
+    assert!(wav_to_pcm48(b"RIFF").is_err(), "short");
+    assert!(wav_to_pcm48(b"XXXX....WAVE").is_err(), "bad magic");
+    assert!(wav_to_pcm48(&make_wav(3, 2, 48000, 16, &[0; 16], None)).is_err(), "float format");
+    assert!(wav_to_pcm48(&make_wav(1, 0, 48000, 16, &[0; 16], None)).is_err(), "0 channels");
+    assert!(wav_to_pcm48(&make_wav(1, 3, 48000, 16, &[0; 16], None)).is_err(), "3 channels");
+    assert!(wav_to_pcm48(&make_wav(1, 2, 48000, 12, &[0; 16], None)).is_err(), "12-bit");
+    assert!(wav_to_pcm48(&make_wav(1, 2, 0, 16, &[0; 16], None)).is_err(), "rate 0");
+    assert!(wav_to_pcm48(&make_wav(1, 2, 7000, 16, &[0; 16], None)).is_err(), "rate too low");
+    assert!(wav_to_pcm48(&make_wav(1, 2, 100000, 16, &[0; 16], None)).is_err(), "rate too high");
+    assert!(wav_to_pcm48(&make_wav(1, 2, 48000, 16, &[0; 3], None)).is_err(), "less than one frame");
+    // no data chunk at all
+    let mut no_data = make_wav(1, 2, 48000, 16, &[], None);
+    no_data.truncate(36);
+    assert!(wav_to_pcm48(&no_data).is_err(), "missing data");
+    // a declared data size far beyond EOF is clamped (streaming writer)
+    assert!(wav_to_pcm48(&make_wav(1, 1, 8000, 16, &[0; 64], Some(1_000_000))).is_ok());
+    // > 8 MiB of PCM is rejected
+    let big = vec![0u8; 8 * 1024 * 1024 + 2];
+    assert!(wav_to_pcm48(&make_wav(1, 2, 48000, 16, &big, None)).is_err(), "data cap");
+    // a non-data chunk whose size overflows the file is rejected
+    // Rename the data chunk (id at 36..40) and give it a huge size:
+    // a non-data chunk whose size overflows the file must be rejected.
+    let mut b = make_wav(1, 2, 48000, 16, &[0; 16], None);
+    b[36..40].copy_from_slice(b"junk");
+    b[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(wav_to_pcm48(&b).is_err(), "chunk size overflow");
+    // a truncated fmt chunk
+    let mut t = make_wav(1, 2, 48000, 16, &[0; 16], None);
+    t[19] = 4; // fmt size 4
+    assert!(wav_to_pcm48(&t).is_err(), "short fmt");
+}
+
+#[test]
+fn wav_accepts_valid_and_resamples() {
+    use wavmod::wav_to_pcm48;
+    // 16-bit stereo 48k: 100 frames -> 200 i16 (unchanged)
+    let pcm = wav_to_pcm48(&make_wav(1, 2, 48000, 16, &vec![0u8; 400], None)).expect("48k stereo");
+    assert_eq!(pcm.len(), 200);
+    // 8-bit mono 8k: 80 frames -> 6x resample -> 80*6 stereo frames
+    let pcm = wav_to_pcm48(&make_wav(1, 1, 8000, 8, &vec![0x80u8; 80], None)).expect("8k mono u8");
+    assert_eq!(pcm.len(), 80 * 6 * 2);
+    // odd rate 11025 stereo 16-bit: exactly one second of output
+    let pcm = wav_to_pcm48(&make_wav(1, 2, 11025, 16, &vec![0u8; 11025 * 4], None)).expect("11k");
+    assert_eq!(pcm.len(), 48000 * 2);
+    // 8-bit is unsigned (0x80 = silence) and 16-bit signed is preserved
+    let pcm = wav_to_pcm48(&make_wav(1, 1, 48000, 8, &[0x00, 0x80, 0xFF], None)).expect("u8");
+    assert_eq!(pcm[0], -32768);
+    assert_eq!(pcm[2], 0);
+    assert_eq!(pcm[4], 32512); // (0xFF - 128) << 8
+
+    // A 660 Hz triangle at 8 kHz survives the 6x resample at ~666 Hz
+    // (period is 8000/660 = 12 samples): count sign crossings.
+    let rate = 8000u32;
+    let period = (rate / 660) as i32;
+    let half = period / 2;
+    let mut mono: Vec<u8> = Vec::new();
+    for n in 0..rate as i32 {
+        let phase = n % period;
+        let tri = if phase < half { phase } else { period - phase };
+        let v = (((tri * 2) - half) * 12000 / half) as i16;
+        mono.extend_from_slice(&v.to_le_bytes());
+    }
+    let pcm = wav_to_pcm48(&make_wav(1, 1, rate, 16, &mono, None)).expect("660 tone");
+    let mut crossings = 0usize;
+    for k in 1..pcm.len() / 2 {
+        if (pcm[(k - 1) * 2] < 0) != (pcm[k * 2] < 0) {
+            crossings += 1;
+        }
+    }
+    let f = crossings as f32 / 2.0 / (pcm.len() as f32 / 2.0 / 48000.0);
+    assert!((f - 666.0).abs() < 30.0, "resampled tone {f} Hz should be ~666");
 }

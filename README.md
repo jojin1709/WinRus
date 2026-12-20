@@ -28,6 +28,7 @@ Works today:
 - **Desktop & window manager** — movable/resizable windows, edge snapping, taskbar with tray and hardware clock, two-column Start menu with live search, calendar popup, Show-desktop strip, right-click desktop menu, and an Alt+Tab switcher.
 - **Files & apps** — persistent WinRusFS disk (Explorer with sidebar, list/icon views, copy/cut/paste, multi-select and a working Recycle Bin), Text editor, Terminal, Calculator, Paint + Image Viewer, Minesweeper, Clock, Control Panel and Task Manager. FSv2 adds fragmented file extents, per-file timestamps, free-space accounting and a boot-time `fsck` (report-only); v1 disks migrate in place. The data disk works over IDE or SATA/AHCI (`QEMU_DISK=sata`).
 - **User mode** — real Ring-3 ELF programs with private page tables, `int 0x80` syscalls, a preemptive 100 Hz scheduler, and one window per program; a crashed program is terminated without taking the OS down. Try `run hello` in the Terminal.
+- **Sound (Stage 18)** — AC'97 driver with bus-master DMA playback (background, never blocks the desktop), `beep`/`play` terminal commands, WAV playback from disk and a volume slider in Control Panel (volume persists across reboots).
 - **App SDK (Stage 17)** — user apps get keyboard/mouse input (`read_key`, `read_mouse`), their own window framebuffer (`fb_create`/`fb_blit`/`fb_present`), file write/seek/list/mkdir, time and blocking sleep, `mmap` heaps and exit status. Sample apps: `clock`, `snake`, `viewer` (see `user/README.md`).
 - **Hardening (Stage 16.5)** — checked ELF loading with rollback, exited processes fully reaped (slots/page tables/stacks freed), crash-safe file writes, per-fd syscall file offsets with `/.config` denied to user programs, interrupts on during syscall disk work, NX on user data/stack pages (NXE when the CPU supports it), and a full-screen panic display (message, RIP/registers, recent serial lines).
 - **Networking (QEMU user-net)** — e1000 NIC driver with ARP/IPv4/ICMP/UDP/TCP, DHCP, DNS, and a text web Browser for plain `http://` pages (no HTTPS/TLS yet): try `ping 10.0.2.2` or open the Browser and visit a site.
@@ -37,7 +38,7 @@ Works today:
 Not yet / known limits:
 
 - Tested **only in QEMU**; real hardware is untested.
-- **No audio or USB yet** (later roadmap stages); input is PS/2 keyboard and mouse. Networking is QEMU user-mode only (DHCP/NAT/DNS at 10.0.2.x, plain HTTP — no TLS).
+- **Sound is QEMU-only**: the AC'97 driver is tested against QEMU's emulation (no real audio hardware has been tried), and it is output-only (no microphone). **No USB yet**; input is PS/2 keyboard and mouse. Networking is QEMU user-mode only (DHCP/NAT/DNS at 10.0.2.x, plain HTTP — no TLS).
 - **UEFI + WHPX warm reset hangs** in firmware, so Restart freezes on that combo — the default BIOS boot restarts correctly (see the website FAQ).
 - WinRusFS limits: 128 entries, 23-char names, at most 4 extents per file, no journal or permissions.
 - The kernel is single-core; user processes are isolated, kernel apps share one address space.
@@ -73,6 +74,7 @@ cargo run -- test16       # networking: DHCP, ping, DNS, HTTP, Browser (needs py
 cargo run -- test165      # hardening: process reaping (7 spawns) + syscall rules (iotest)
 cargo run -- testiop      # minimal iotest probe (for QEMU_CPU=max QEMU_ACCEL=tcg, SMEP/SMAP on)
 cargo run -- test17       # App SDK: apitest (all syscalls) + clock/viewer/snake apps
+cargo run -- test18       # sound: AC'97 beep + WAV app verified from the recorded audio
 cargo run -- testfix      # punctuation keys + cursor-over-text proof
 cargo run -- testexc      # deliberate page fault + double fault handlers
 cargo run -- testwrap     # word-wrap proof

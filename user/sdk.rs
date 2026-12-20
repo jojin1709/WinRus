@@ -132,6 +132,24 @@ pub fn status(pid: i64) -> i64 {
     syscall1(19, pid as u64)
 }
 
+// ---- Stage 18: sound ----
+
+/// Play a triangle-wave tone. Returns PCM bytes sent to the device.
+pub fn beep(freq: u32, ms: u32) -> i64 {
+    syscall3(20, freq as u64, ms as u64, 0)
+}
+
+/// Play a PCM WAV file from disk (any rate, 8/16-bit, mono/stereo).
+/// Returns PCM bytes played, or -1.
+pub fn play_wav(path: &str) -> i64 {
+    syscall3(21, path.as_ptr() as u64, path.len() as u64, 0)
+}
+
+/// Set the output volume (0..100). Returns the applied level.
+pub fn volume(level: u32) -> i64 {
+    syscall1(22, level as u64)
+}
+
 /// Terminate this process with an exit code (never returns).
 pub fn exit(code: i64) -> ! {
     syscall1(0, code as u64);
