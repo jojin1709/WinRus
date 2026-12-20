@@ -15,3 +15,5 @@ qemu-stdout.log
 net.pcap
 
 sound-record.wav
+# Local release artifacts (built by the release workflow, attached to the GitHub release)
+/release/

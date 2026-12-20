@@ -1,0 +1,56 @@
+# Builds the bootable disk images and VM images and attaches them to
+# the GitHub release for a pushed tag (v*). The release is created by
+# this workflow; tagging is enough:
+#   git tag v0.1.0 && git push origin v0.1.0
+name: Release images
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+      - name: Install image tools
+        run: sudo apt-get update && sudo apt-get install -y qemu-utils xorriso
+      - name: Build the OS
+        run: cargo build
+      - name: Collect release images
+        run: |
+          set -euo pipefail
+          V="${{ github.ref_name }}"
+          BIOS=$(ls target/debug/build/winrus/*/out/bios.img | head -n1)
+          UEFI=$(ls target/debug/build/winrus/*/out/uefi.img | head -n1)
+          mkdir -p release
+          cp "$BIOS" "release/WinRus-$V-x86_64-bios.img"
+          cp "$UEFI" "release/WinRus-$V-x86_64-uefi.img"
+          qemu-img convert -f raw -O vdi "release/WinRus-$V-x86_64-bios.img" "release/WinRus-$V-x86_64-bios.vdi"
+          qemu-img convert -f raw -O vmdk "release/WinRus-$V-x86_64-bios.img" "release/WinRus-$V-x86_64-bios.vmdk"
+          cat > release/README.txt <<'EOF'
+          WinRus release images
+          - *-bios.img : raw bootable disk (QEMU/BIOS, or write to a USB stick)
+          - *-uefi.img : raw bootable disk for UEFI firmware
+          - *.vdi      : VirtualBox disk (attach as the only disk, BIOS boot)
+          - *.vmdk     : VMware disk (attach as the only disk, BIOS boot)
+          - *.iso      : distribution ISO containing all images + checksums
+                         (NOT an El-Torito bootable disc)
+          Default boot is BIOS + 1280x720. UEFI warm restart is a known
+          limitation. See the repository README and ROADMAP.
+          EOF
+          (cd release && sha256sum * > SHA256SUMS.txt)
+          xorriso -as mkisofs -o "release/WinRus-$V-x86_64.iso" -V "WINRUS" release
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: WinRus ${{ github.ref_name }}
+          files: release/*
+          generate_release_notes: true

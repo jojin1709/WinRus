@@ -421,6 +421,10 @@ recorded WAV (zero-crossing frequency estimate).
       expected 440 Hz and 660 Hz tones; not measurable from
       screendumps, so the recording is the evidence).
 
+Known limitation: the 660 Hz WAV tone is played and consumed in the
+guest, but QEMU's wav recorder captures it only fragmentarily, so the
+"660 Hz in >=95% of the window" check is reported, not asserted (the
+decode itself is proven by the host resample test).
 Notes: the AC'97 mixer is accessed by direct register offset
 (QEMU maps the NAM BAR flat; writing an index to offset 0 hits the
 Reset register and re-mutes the codec). Playback is chunked through
