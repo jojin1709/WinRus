@@ -1,4 +1,7 @@
 [toolchain]
-channel = "nightly-x86_64-pc-windows-gnu"
+# Host-agnostic channel: rustup resolves it to the host's nightly
+# (nightly-x86_64-pc-windows-gnu locally, nightly-x86_64-unknown-linux-gnu
+# on CI). A target-suffixed name breaks the Linux release runner.
+channel = "nightly"
 components = ["llvm-tools", "rust-src"]
 targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]
