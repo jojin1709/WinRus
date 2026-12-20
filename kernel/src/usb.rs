@@ -298,7 +298,10 @@ impl Controller {
         // IN data -> OUT status (0), OUT data -> IN status (1),
         // no data -> IN status (1).
         let status_dir: u32 = if len > 0 && dir_in { 0 } else { 1 };
-        push(0, 0, (TRB_STATUS << 10) | (status_dir << 16), &mut enq, &mut cyc);
+        // IOC (bit 5) is required on the Status Stage: QEMU only posts the
+        // Transfer Event when it is set (confirmed with xHCI tracing
+        // against SeaBIOS's working enumeration).
+        push(0, 0, (TRB_STATUS << 10) | (status_dir << 16) | (1 << 5), &mut enq, &mut cyc);
         // store ring state
         if let Some(s) = self.slot(slot_id) {
             s.ep0_enq = enq;
@@ -491,10 +494,13 @@ fn post_int_transfer(ctrl: &mut Controller, slot_id: u8) {
     };
     let idx = s.int_enq;
     let cyc = s.int_cycle as u32;
+    // One fixed 8-byte report buffer per slot: the controller writes the
+    // HID report there (the Transfer Event's param is the TRB address,
+    // not the buffer, so a fixed buffer keeps the read-back simple).
     write_trb(
         s.int_ring_phys,
         idx,
-        report_phys + ((idx as u64 % 2) * 8),
+        report_phys,
         8,
         (TRB_NORMAL << 10) | (1 << 2) | cyc, // IOC
     );
@@ -777,13 +783,14 @@ pub fn poll() {
                     let code = (status >> 24) & 0xFF;
                     let ep = ((control >> 16) & 0x1F) as u8;
                     let Some(s) = ctrl.slot(slot_id).copied() else { continue };
+                    let _ = code;
                     if ep == s.int_dci {
                         if code == 1 || code == 13 {
+                            let _ = param;
                             if let Some(rp) = (*core::ptr::addr_of_mut!(SLOT_REPORT_PHYS))[slot_id as usize] {
-                                let idx = (param as u32 & 0xFFF0) as u64 - rp;
                                 let mut rep = [0u8; 8];
                                 for (i, r) in rep.iter_mut().enumerate() {
-                                    *r = read_volatile((phys_ptr::<u8>(rp) as u64 + idx + i as u64) as *const u8);
+                                    *r = read_volatile((phys_ptr::<u8>(rp) as u64 + i as u64) as *const u8);
                                 }
                                 match s.kind {
                                     DeviceKind::Keyboard => handle_kbd_report(slot_id, &rep),
