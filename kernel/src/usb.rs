@@ -411,7 +411,7 @@ fn speed_of(psc: u32) -> u8 {
 }
 
 /// Build the input context for Address Device (slot + ep0).
-fn address_device(ctrl: &mut Controller, slot: u8, speed: u8, port: usize, ep0_ring: u64, max_pkt: u8, bsr: bool) -> bool {
+fn address_device(ctrl: &mut Controller, slot: u8, speed: u8, port: usize, ep0_ring: u64, max_pkt: u16, bsr: bool) -> bool {
     let input = match alloc_zeroed_frame() {
         Some(p) => p,
         None => return false,
@@ -645,7 +645,7 @@ fn setup_device(ctrl: &mut Controller, port: usize) -> Option<(u8, DeviceKind)> 
     let ep0_ring = alloc_zeroed_frame()?;
     // Spec sequence: address with the speed default EP0 size, read the
     // device descriptor, then re-address (BSR) with bMaxPacketSize0.
-    let max_pkt0: u8 = if speed >= 4 { 512 } else { 8 };
+    let max_pkt0: u16 = if speed >= 4 { 512 } else { 8 };
     if !address_device(ctrl, slot_id, speed, port, ep0_ring, max_pkt0, false) {
         return None;
     }
@@ -675,7 +675,7 @@ fn setup_device(ctrl: &mut Controller, port: usize) -> Option<(u8, DeviceKind)> 
         serial_println!("USB: short device descriptor ({})", dev.len());
         return None;
     }
-    let max_pkt = dev[7];
+    let max_pkt = dev[7] as u16;
     serial_println!(
         "USB: device {:04x}:{:04x} class={:02x}/{:02x} maxpkt0={max_pkt}",
         u16::from_le_bytes([dev[8], dev[9]]),
