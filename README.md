@@ -73,6 +73,7 @@ cargo run -- test16       # networking: DHCP, ping, DNS, HTTP, Browser (needs py
 cargo run -- test165      # hardening: process reaping (7 spawns) + syscall rules (iotest)
 cargo run -- testiop      # minimal iotest probe (for QEMU_CPU=max QEMU_ACCEL=tcg, SMEP/SMAP on)
 cargo run -- test17       # App SDK: apitest (all syscalls) + clock/viewer/snake apps
+cargo run -- test18       # sound: AC'97 beep + WAV app verified from the recorded audio
 cargo run -- testfix      # punctuation keys + cursor-over-text proof
 cargo run -- testexc      # deliberate page fault + double fault handlers
 cargo run -- testwrap     # word-wrap proof

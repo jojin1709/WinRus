@@ -9,7 +9,7 @@ fn main() {
     let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let user_dir = manifest.join("..").join("user");
     let linker = user_dir.join("link.ld");
-    for name in ["hello", "echo", "iotest", "apitest", "clock", "snake", "viewer"] {
+    for name in ["hello", "echo", "iotest", "apitest", "clock", "snake", "viewer", "sound"] {
         let src = user_dir.join(format!("{name}.rs"));
         let elf = out_dir.join(format!("{name}.elf"));
         let status = Command::new("rustc")
@@ -39,6 +39,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../user/clock.rs");
     println!("cargo:rerun-if-changed=../user/snake.rs");
     println!("cargo:rerun-if-changed=../user/viewer.rs");
+    println!("cargo:rerun-if-changed=../user/sound.rs");
     println!("cargo:rerun-if-changed=../user/sdk.rs");
     println!("cargo:rerun-if-changed=../user/link.ld");
     println!("cargo:rerun-if-changed=build.rs");

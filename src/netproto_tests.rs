@@ -653,3 +653,4 @@ fn reloc_rejects_bad_tables_and_types() {
         ),
     }
 }
+

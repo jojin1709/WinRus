@@ -1126,9 +1126,15 @@ fn cp_theme_rect(win: &Window, i: i32) -> (i32, i32, i32, i32) {
     (cx + 156, cy + 124 + i * 36, 320, 30)
 }
 
+/// Volume slider rect inside the Control Panel Sound section.
+fn cp_volume_rect(win: &Window) -> (i32, i32, i32, i32) {
+    let (cx, cy, _, _) = win.client_rect();
+    (cx + 156, cy + 120, 320, 26)
+}
+
 fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
     let (cx, cy, _cw, _ch) = win.client_rect();
-    let labels = ["Date & Time", "Display", "System", "Account"];
+    let labels = ["Date & Time", "Display", "System", "Account", "Sound"];
     for (i, label) in labels.iter().enumerate() {
         let r = cp_section_rect(win, i as i32);
         if wm.cp_section as usize == i {
@@ -1187,6 +1193,21 @@ fn draw_control_panel(d: &mut Display, wm: &WindowManager, win: &Window) {
             for (i, line) in lines.iter().enumerate() {
                 d.draw_text(mx.max(0) as usize, (cy + 40 + (i as i32) * 34).max(0) as usize, line, PAPER, 2);
             }
+        }
+        4 => {
+            // Stage 18: Sound - volume slider (clickable) + info.
+            let vol = crate::ac97::volume();
+            d.draw_text(mx.max(0) as usize, (cy + 40).max(0) as usize, "Volume", PAPER, 2);
+            let vr = cp_volume_rect(win);
+            d.fill_rounded_rect(vr.0.max(0) as usize, vr.1.max(0) as usize, vr.2 as usize, vr.3 as usize, 7, (12, 16, 26));
+            let fillw = (vr.2 as u32 * vol / 100) as i32;
+            d.fill_rounded_rect(vr.0.max(0) as usize, vr.1.max(0) as usize, fillw.max(2) as usize, vr.3 as usize, 7, ACCENT);
+            let knob_x = vr.0 + fillw;
+            d.fill_rect(knob_x.max(0) as usize, (vr.1 - 4).max(0) as usize, 4, (vr.3 + 8) as usize, WHITE);
+            d.draw_text((mx + vr.2 + 8).max(0) as usize, (cy + 124).max(0) as usize, &alloc::format!("{vol}%"), PAPER, 2);
+            let dev = if crate::ac97::present() { "AC'97 (48 kHz stereo i16)" } else { "no audio device" };
+            d.draw_text(mx.max(0) as usize, (cy + 170).max(0) as usize, dev, DIM, 1);
+            d.draw_text(mx.max(0) as usize, (cy + 190).max(0) as usize, "Terminal: beep <Hz> <ms> - play <file.wav> - volume <0-100>", DIM, 1);
         }
         _ => {
             // Account (section 3): create/change the login password.
@@ -1333,11 +1354,11 @@ fn cp_account_submit(d: &mut Display, wm: &mut WindowManager) {
 
 fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
     let Some(win) = wm.windows.iter().find(|w| w.kind == WinKind::ControlPanel).cloned() else { return };
-    for i in 0..4i32 {
+    for i in 0..5i32 {
         if in_rect(x, y, cp_section_rect(&win, i)) {
             wm.cp_section = i as u8;
             wm.cp_field = None;
-            let name = ["Date & Time", "Display", "System", "Account"][i as usize];
+            let name = ["Date & Time", "Display", "System", "Account", "Sound"][i as usize];
             serial_println!("WM cp section {name}");
             compose(d, wm);
             return;
@@ -1361,6 +1382,17 @@ fn cp_client_click(d: &mut Display, wm: &mut WindowManager, x: i32, y: i32) {
         }
         if in_rect(x, y, cp_acct_btn_rect(&win, !wm.login_account.is_empty())) {
             cp_account_submit(d, wm);
+            return;
+        }
+    }
+    if wm.cp_section == 4 {
+        // Stage 18: click/drag the volume slider (0..100 along its width).
+        let vr = cp_volume_rect(&win);
+        if in_rect(x, y, (vr.0, vr.1 - 6, vr.2, vr.3 + 12)) {
+            let level = (((x - vr.0).max(0) as u32) * 100 / vr.2.max(1) as u32).min(100);
+            crate::ac97::set_volume(level);
+            serial_println!("WM volume set to {level}%");
+            compose(d, wm);
             return;
         }
     }
@@ -5935,7 +5967,7 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
     let arg = parts.next().unwrap_or("").trim();
     match name {
         "" => Vec::new(),
-        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk ip ping get fill echo clear reboot shutdown".into()],
+        "help" => alloc::vec!["Commands: help ls cd cat mkdir rm run fsck disk ip ping get fill echo beep play volume clear reboot shutdown".into()],
         "ip" => {
             if !crate::net::present() {
                 alloc::vec!["ip: no network interface".into()]
@@ -6099,7 +6131,7 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             if arg.is_empty() {
                 alloc::vec!["usage: run <hello|echo|iotest|apitest|clock|snake|viewer|/path/to/elf>".into()]
             } else {
-                let r = if matches!(arg, "hello" | "echo" | "iotest" | "apitest" | "clock" | "snake" | "viewer") {
+                let r = if matches!(arg, "hello" | "echo" | "iotest" | "apitest" | "clock" | "snake" | "viewer" | "sound") {
                     crate::process::spawn_embedded(arg)
                 } else {
                     crate::process::spawn_from_file(arg)
@@ -6138,6 +6170,27 @@ fn exec_command(wm: &mut WindowManager, cmd: &str) -> Vec<String> {
             }
         }
         "echo" => alloc::vec![arg.to_string()],
+        "beep" => {
+            let mut it = arg.split_whitespace();
+            let f: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(440);
+            let ms: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(300);
+            let n = crate::ac97::beep(f, ms);
+            alloc::vec![alloc::format!("beep {f} Hz {ms} ms -> {n} PCM bytes")]
+        }
+        "play" => {
+            if arg.trim().is_empty() {
+                alloc::vec!["usage: play <file.wav>".into()]
+            } else {
+                let n = crate::ac97::play_wav(arg.trim());
+                alloc::vec![alloc::format!("play {} -> {n} PCM bytes", arg.trim())]
+            }
+        }
+        "volume" => {
+            if let Ok(v) = arg.trim().parse::<u32>() {
+                crate::ac97::set_volume(v.min(100));
+            }
+            alloc::vec![alloc::format!("volume {}%", crate::ac97::volume())]
+        }
         // Debug hook: exercises the Stage 16.5 panic crash screen.
         "panic" => panic!("deliberate panic from terminal (crash-screen test)"),
         "clear" | "reboot" | "shutdown" => Vec::new(), // handled by caller

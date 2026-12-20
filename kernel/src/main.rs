@@ -20,6 +20,7 @@ mod ahci;
 mod ata;
 mod display;
 mod e1000;
+mod ac97;
 mod elfload;
 mod fs;
 mod sysargs;
@@ -115,6 +116,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     fs::init();
     net::init();
+    ac97::init(); // Stage 18: AC'97 audio if QEMU provides it
 
     // Display (Milestone 4): the back buffer is heap-allocated, so this
     // comes after heap init. Wallpaper + welcome text draw into the back

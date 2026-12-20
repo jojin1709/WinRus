@@ -406,13 +406,27 @@ writes; the Stage 17 samples are embedded-only.
 
 ## Stage 18 - Sound
 
-- [ ] Sound device driver for a QEMU-emulated device (AC'97 or
-      Intel HD Audio), PCM output via DMA/PIO as the device requires.
-- [ ] Simple beep/square-wave and WAV-file playback from disk through
-      a Sound app or terminal command.
-- [ ] Volume control that actually changes output level.
-- [ ] Regression + proof (audible in QEMU; documented as not
-      measurable from screendumps — serial/device logs as evidence).
+Status: implemented and tested on branch `stage18-sound`
+(merge pending). The proof does not need listening: QEMU is run with
+`-audiodev wav`, the guest plays tones, and the harness analyzes the
+recorded WAV (zero-crossing frequency estimate).
+
+- [x] Sound device driver for a QEMU-emulated device (AC'97),
+      PCM output via DMA (bus-master descriptor list).
+- [x] Simple beep/triangle-wave and WAV-file playback from disk
+      through terminal commands (`beep`, `play`) and a Sound app.
+- [x] Volume control that actually changes output level
+      (Control Panel Sound section + `volume` command).
+- [x] Regression + proof (`test18`: recorded WAV analyzed for the
+      expected 440 Hz and 660 Hz tones; not measurable from
+      screendumps, so the recording is the evidence).
+
+Notes: the AC'97 mixer is accessed by direct register offset
+(QEMU maps the NAM BAR flat; writing an index to offset 0 hits the
+Reset register and re-mutes the codec). Playback is chunked through
+a 32-entry descriptor ring and polled (no audio interrupts). The
+tone generator emits a signed triangle; the WAV decoder accepts
+PCM 8/16-bit mono/stereo at any rate (resampled to 48 kHz).
 
 ## Stage 19 - USB, UEFI, installer, real hardware
 

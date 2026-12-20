@@ -51,10 +51,11 @@ terminates the program. Exiting (normally or by crashing) is
 reported in the window title and in the Terminal.
 
 The example apps `hello`, `echo`, `iotest`, `apitest`, `clock`,
-`snake` and `viewer` are embedded in the kernel. `hello`, `echo`
-and `iotest` are also auto-installed to `/apps/*.elf` on first run
-(launchable from Files); the Stage 17 samples (`apitest`, `clock`,
-`snake`, `viewer`) are embedded-only and started by name.
+`snake`, `viewer` and `sound` are embedded in the kernel. `hello`,
+`echo` and `iotest` are also auto-installed to `/apps/*.elf` on
+first run (launchable from Files); the Stage 17/18 samples
+(`apitest`, `clock`, `snake`, `viewer`, `sound`) are embedded-only
+and started by name.
 
 ## Syscall ABI (`int 0x80`)
 
@@ -86,6 +87,9 @@ oversized length returns −1, it never faults the kernel.
 | 17 | sleep | ms | 0; other processes keep running |
 | 18 | mmap | size | base address of zeroed RW/NX pages, or −1 |
 | 19 | status | pid | last exit code, or i64::MIN if unknown |
+| 20 | beep | freq Hz, ms | PCM bytes sent to the device |
+| 21 | play_wav | path ptr, len | PCM bytes played, or −1 |
+| 22 | volume | level 0..100 | applied level |
 
 Key codes from `read_key`: printable keys are their ASCII value;
 Enter = 10, Backspace = 8, Esc = 27, arrows = 0x100 (up), 0x101

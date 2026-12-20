@@ -36,6 +36,7 @@ static APITEST_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/apitest.el
 static CLOCK_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/clock.elf"));
 static SNAKE_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/snake.elf"));
 static VIEWER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/viewer.elf"));
+static SOUND_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sound.elf"));
 
 pub const USER_BASE: u64 = 0x4000_0000;
 pub const USER_END: u64 = 0x6000_0000;
@@ -1420,6 +1421,25 @@ fn dispatch_syscall(idx: usize) -> Flow {
             // status(pid) -> last exit code, or i64::MIN if unknown.
             ret = exit_log_get(a1 as u32);
         }
+        20 => {
+            // beep(freq Hz, ms) -> PCM bytes sent to the device.
+            ret = crate::ac97::beep(a1 as u32, a2 as u32) as i64;
+        }
+        21 => {
+            // play_wav(path, len) -> PCM bytes played, or -1.
+            if let Some(path) = user_string(idx, a1, a2) {
+                if crate::sysargs::path_ok(path.as_bytes()) {
+                    ret = crate::ac97::play_wav(&path);
+                }
+            }
+        }
+        22 => {
+            // volume(level 0..100) -> applied level.
+            if a1 <= 100 {
+                crate::ac97::set_volume(a1 as u32);
+            }
+            ret = crate::ac97::volume() as i64;
+        }
         _ => {
             serial_println!("USER BAD-SYSCALL pid={pid} nr={nr}");
         }
@@ -1854,6 +1874,7 @@ pub fn spawn_embedded(name: &str) -> Result<u32, &'static str> {
         "clock" => spawn_elf(CLOCK_ELF, "clock"),
         "snake" => spawn_elf(SNAKE_ELF, "snake"),
         "viewer" => spawn_elf(VIEWER_ELF, "viewer"),
+        "sound" => spawn_elf(SOUND_ELF, "sound"),
         _ => Err("unknown embedded program (try hello/echo)"),
     }
 }
