@@ -2,7 +2,7 @@
 <h1 align="center">WinRus</h1>
 <p align="center"><strong>An operating system written in Rust</strong><br>A hobby x86_64 OS with its own kernel, window manager and apps — booting in QEMU.</p>
 <p align="center">Developer: JOJIN JOHN (<a href="https://github.com/jojin1709">github.com/jojin1709</a>)</p>
-<p align="center"><a href="https://jojin1709.github.io/WinRus/">Website</a> · <a href="https://jojin1709.github.io/WinRus/developer-guide/">Docs</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="LICENSE">Licence</a></p>
+<p align="center"><a href="https://jojin1709.github.io/WinRus/">Website</a> · <a href="https://jojin1709.github.io/WinRus/developer-guide/">Docs</a> · <a href="ROADMAP.md">Roadmap</a> · <a href="https://github.com/jojin1709/WinRus/releases">Releases</a> · <a href="LICENSE">Licence</a></p>
 
 WinRus is an independent hobby operating system for x86_64 PCs, written from scratch in Rust. It has its own kernel, drivers, window manager and applications, booting via a Rust bootloader into a glass desktop with a persistent filesystem on its own virtual disk. It is built with open-source crates and fonts (credited below) and owner-supplied artwork. Details, version history and measured numbers live on the [website](https://jojin1709.github.io/WinRus/) — this README only carries the essentials.
 
@@ -20,6 +20,8 @@ cargo run
 ```
 
 `cargo run` opens the desktop in a QEMU window (BIOS boot, 1280×720, native size). Full setup, options and troubleshooting: [Getting started](https://jojin1709.github.io/WinRus/getting-started/).
+
+Prebuilt images (raw boot disk, UEFI disk, VirtualBox `.vdi`, VMware `.vmdk`, ISO container) are attached to each [GitHub release](https://github.com/jojin1709/WinRus/releases) by the release workflow.
 
 ## Status
 
@@ -45,8 +47,8 @@ Not yet / known limits:
 
 ## Project layout
 
-- `kernel/src/` — the OS: `main.rs` (boot), `memory.rs` (frames + heap), `interrupts.rs` + `gdt.rs` (IDT/PIC/GDT/TSS), `ps2.rs`/`keyboard.rs`/`mouse.rs` (input), `rtc.rs` (hardware clock), `ata.rs` (IDE PIO + block dispatch) + `fs.rs` (WinRusFS FSv2), `pci.rs`/`ahci.rs` (PCI scan + SATA), `display.rs` (framebuffer graphics, wallpaper, fonts), `wm.rs` (window manager + all apps + login + Browser), `process.rs` (Ring-3 processes, syscalls, scheduler) + `elfload.rs` (checked ELF parser), `e1000.rs` + `net.rs` + `netproto.rs` (NIC, network stack, pure packet codec), `sha256.rs` (SHA-256/HMAC/PBKDF2 password hashing), `serial.rs`.
-- `user/` - Ring-3 SDK (`sdk.rs`), example apps (`hello`, `echo`, `iotest`, `apitest`, `clock`, `snake`, `viewer`), linker script and ABI documentation.
+- `kernel/src/` — the OS: `main.rs` (boot), `memory.rs` (frames + heap), `interrupts.rs` + `gdt.rs` (IDT/PIC/GDT/TSS), `ps2.rs`/`keyboard.rs`/`mouse.rs` (input), `rtc.rs` (hardware clock), `ata.rs` (IDE PIO + block dispatch) + `fs.rs` (WinRusFS FSv2), `pci.rs`/`ahci.rs` (PCI scan + SATA), `display.rs` (framebuffer graphics, wallpaper, fonts), `wm.rs` (window manager + all apps + login + Browser), `process.rs` (Ring-3 processes, syscalls, scheduler) + `elfload.rs` (checked ELF parser), `e1000.rs` + `net.rs` + `netproto.rs` (NIC, network stack, pure packet codec), `ac97.rs` + `wav.rs` (sound driver, pure WAV decoder), `sha256.rs` (SHA-256/HMAC/PBKDF2 password hashing), `sysargs.rs` (syscall argument validation), `serial.rs`.
+- `user/` - Ring-3 SDK (`sdk.rs`), example apps (`hello`, `echo`, `iotest`, `apitest`, `clock`, `snake`, `viewer`, `sound`), linker script and ABI documentation.
 - `src/main.rs` — host runner: QEMU spawn (BIOS/UEFI, WHPX/TCG) and the headless test harness.
 - `build.rs`, `kernel/build.rs` — boot images and example-program builds.
 - `website/` — the documentation site (Astro Starlight, deployed by GitHub Actions).
@@ -114,9 +116,9 @@ arguments are rejected.
 Built stage by stage, each on its own branch, merged to `master`
 after the full suite passes — see the [roadmap](ROADMAP.md) for the
 checklists and the [website roadmap page](https://jojin1709.github.io/WinRus/roadmap/)
-for the generated progress list. Next up after the current stage:
-apps from disk polish, better filesystem + SATA, networking,
-sound, USB/UEFI/installer, then a word processor and spreadsheet.
+for the generated progress list. Stages 1-18 are done; next up are
+USB, the UEFI installer and real-hardware support (Stage 19), then a
+word processor and spreadsheet.
 
 ## Credits
 
