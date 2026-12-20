@@ -4498,6 +4498,26 @@ fn route_user_key(wm: &WindowManager, code: i64) -> bool {
     false
 }
 
+/// Stage 19: absolute pointer input from the USB tablet (0..32767
+/// range). Converts to logical coordinates and feeds the SAME mouse
+/// path as PS/2 packets (relative delta), so drag/click handling and
+/// the cursor feedback log are shared.
+pub fn on_tablet_absolute(x: i32, y: i32, buttons: u8) {
+    let pos = crate::display::with_display(|d| {
+        let (w, h) = d.dimensions();
+        let (cx, cy) = d.cursor_pos();
+        (
+            x.max(0) as i64 * (w as i64 - 1) / 32767,
+            y.max(0) as i64 * (h as i64 - 1) / 32767,
+            cx as i64,
+            cy as i64,
+        )
+    });
+    if let Some((tx, ty, cx, cy)) = pos {
+        crate::mouse::dispatch_packet((tx - cx) as i32, (ty - cy) as i32, buttons);
+    }
+}
+
 pub fn on_key_char(ch: char, ctrl: bool) {
     crate::display::with_display(|d| {
         let wm = unsafe { wm_mut() };
