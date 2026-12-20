@@ -22,6 +22,7 @@ mod display;
 mod e1000;
 mod ac97;
 mod elfload;
+mod usb;
 mod fs;
 mod sysargs;
 mod wav;
@@ -119,6 +120,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     net::init();
     ac97::init(); // Stage 18: AC'97 audio if QEMU provides it
     ac97::load_volume(); // restore the saved volume from /.config
+    usb::init(); // Stage 19: xHCI USB host controller (HID keyboard/tablet)
 
     // Display (Milestone 4): the back buffer is heap-allocated, so this
     // comes after heap init. Wallpaper + welcome text draw into the back
@@ -175,6 +177,8 @@ pub fn service_main_duties() {
     process::service_apps_install();
     // Stage 18: keep the audio DMA ring filled without ever blocking.
     ac97::service();
+    // Stage 19: USB event ring (HID reports).
+    usb::poll();
     wm::drain_input();
     wm::service_pending();
     if interrupts::take_rtc_tick() {

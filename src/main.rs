@@ -212,6 +212,18 @@ fn boot_drive_args(qemu: &str) -> Vec<String> {
     }
     args.push("-device".to_string());
     args.push("AC97,audiodev=snd0".to_string());
+    // Stage 19: USB (xHCI + HID keyboard/tablet) - opt-in, because in
+    // QEMU the PS/2 devices receive the same injected events, so having
+    // both would double every keystroke/mouse move in the other tests.
+    if env::var("QEMU_USB").map(|v| v == "1").unwrap_or(false) {
+        for a in [
+            "-device", "qemu-xhci,id=xhci",
+            "-device", "usb-kbd,bus=xhci.0",
+            "-device", "usb-tablet,bus=xhci.0",
+        ] {
+            args.push(a.to_string());
+        }
+    }
     // QEMU_TRACE=<event-or-pattern>: enable QEMU trace events
     // (see `qemu-system-x86_64 -trace help`, e.g. e1000x_rx_*).
     if let Ok(t) = env::var("QEMU_TRACE") {
